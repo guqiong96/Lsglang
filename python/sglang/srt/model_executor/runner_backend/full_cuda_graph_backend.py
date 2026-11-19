@@ -27,8 +27,13 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
-from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
-    BaseCudaGraphBackend,
+from sglang.srt.model_executor.runner_backend.base_graph_backend import (
+    BaseGraphBackend,
+)
+from sglang.srt.model_executor.runner_backend_utils.replay_hooks import (
+    has_replay_hooks,
+    replay_until_settled,
+    save_recurrent_state,
 )
 from sglang.srt.model_executor.runner_utils.pool import (
     GraphPoolPrecarve,
@@ -118,7 +123,7 @@ def _copy_output_to_buffer(output: Any, output_buffer: Any) -> Optional[Any]:
     return None
 
 
-class FullCudaGraphBackend(BaseCudaGraphBackend):
+class FullCudaGraphBackend(BaseGraphBackend):
     """One torch.cuda.CUDAGraph per shape; attention metadata is
     captured inside the graph. Memory-saver-aware.
     """
@@ -132,6 +137,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
     ) -> None:
         self._graphs: Dict[Any, torch.cuda.CUDAGraph] = {}
         self._outputs: Dict[Any, Any] = {}
+        self._capture_inputs: Dict[Any, Any] = {}
         self._pool = None
         self._cuda_graph_runner = cuda_graph_runner
         self._device_module = cuda_graph_runner.device_module
@@ -237,6 +243,8 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
+        # Captured kernels can read tensors owned only by the dummy batch.
+        self._capture_inputs[shape_key] = capture_inputs
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -258,11 +266,25 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             # the copy threads wait on libcuda's rwlock). Capture is already
             # parked (_park_expert_pool); park it around the launch too.
             with _park_expert_pool():
-                # Claimed slots can still have copies in flight on the pump
-                # stream (det_split publishes at fence-record, not at DMA
-                # completion): make the launch stream wait for them.
-                _wait_expert_pool_fences()
-                self._graphs[shape_key].replay()
+                graph = self._graphs[shape_key]
+
+                def launch() -> None:
+                    # Claimed slots can still have copies in flight on the pump
+                    # stream (det_split publishes at fence-record, not at DMA
+                    # completion): make the launch stream wait for them before
+                    # every cuGraphLaunch, hook-driven replays included.
+                    _wait_expert_pool_fences()
+                    graph.replay()
+
+                if not has_replay_hooks():
+                    launch()
+                else:  # a step may need replaying (paged experts' disk tier)
+                    restore = save_recurrent_state(
+                        self._cuda_graph_runner.model_runner.req_to_token_pool,
+                        static_forward_batch.req_pool_indices,
+                    )
+                    launch()
+                    replay_until_settled(launch, restore)
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
@@ -270,5 +292,6 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
             graph.reset()
         self._graphs.clear()
         self._outputs.clear()
+        self._capture_inputs.clear()
         self._output_buffer = None
         self._pool = None

@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-from typing import Optional, Tuple
-
 import torch
 import triton.language as tl
 
-from sglang.kernels.jit.utils import (
-    get_jit_cuda_arch,
-    is_hip_runtime,
-    is_musa_runtime,
-)
+from typing import Optional, Tuple
+
+from sglang.kernels.arch import current_arch
+from sglang.kernels.jit.utils import is_hip_runtime, is_musa_runtime
 
 
 def cuda_capability_uses_fp8_e4b15(cuda_capability: Tuple[int, int]) -> bool:
@@ -26,26 +23,31 @@ def use_fp8_e4b15_for_e4m3fn(
     device: Optional[int] = None,
     cuda_capability: Optional[Tuple[int, int]] = None,
 ) -> bool:
+    """Triton names E4M3 as fp8e4b15 on CUDA architectures before SM89.
+
+    Pass ``cuda_capability`` to ask about a specific chip, or ``device`` to ask
+    about one torch ordinal: on a mixed-arch host an answer taken from device 0
+    silently picks the wrong Triton dtype name for the other ranks. Asked about
+    nothing, the answer comes from the arch sglang already detected.
+    """
     if cuda_capability is None:
         if is_hip_runtime() or is_musa_runtime() or not torch.cuda.is_available():
             return False
         if device is None:
-            arch = get_jit_cuda_arch()
-            cuda_capability = (arch.major, arch.minor)
+            # current_arch() answers from detection already done, so a probe at
+            # import time does not build a CUDA context.
+            arch = current_arch().cuda
+            if arch is None:  # non-CUDA device that still reports CUDA available
+                return False
+            cuda_capability = arch.capability
         else:
             cuda_capability = torch.cuda.get_device_capability(device)
-
     return cuda_capability_uses_fp8_e4b15(cuda_capability)
 
 
-def fp8_dtype_to_triton(
-    fp8_dtype: torch.dtype,
-    *,
-    device: Optional[int] = None,
-    cuda_capability: Optional[Tuple[int, int]] = None,
-):
+def fp8_dtype_to_triton(fp8_dtype: torch.dtype):
     if fp8_dtype == torch.float8_e4m3fn:
-        if use_fp8_e4b15_for_e4m3fn(device, cuda_capability):
+        if use_fp8_e4b15_for_e4m3fn():
             return tl.float8e4b15
         return tl.float8e4nv
     if fp8_dtype == torch.float8_e4m3fnuz:

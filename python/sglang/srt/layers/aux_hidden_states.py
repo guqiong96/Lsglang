@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple, Union
 
 import torch
 
@@ -35,6 +35,9 @@ class AuxHiddenStatePacker:
 
     ``for_batch`` writes into a decode graph runner's buffer when the batch
     carries one, so every graph size aliases it instead of pinning its own.
+
+    Built with ``rows=CAP`` it instead accepts each capture in row bands, for a
+    model whose forward runs inside the super-chunk inner loop.
     """
 
     def __init__(
@@ -58,30 +61,32 @@ class AuxHiddenStatePacker:
 
     @classmethod
     def for_batch(
-        cls, forward_batch: ForwardBatch, num_captures: int
+        cls, forward_batch: ForwardBatch, num_captures: int, rows: Optional[int] = None
     ) -> AuxHiddenStatePacker:
-        return cls(num_captures, out=forward_batch.aux_hidden_states_buffer)
+        return cls(num_captures, out=forward_batch.aux_hidden_states_buffer, rows=rows)
 
-    def append(
-        self, hidden: torch.Tensor, *, rows: Optional[Tuple[int, int]] = None
-    ) -> None:
-        """Store one capture: the whole tensor, or one ``[lo, hi)`` band of it.
+    def slot(
+        self, like: torch.Tensor, *, rows: Optional[Tuple[int, int]] = None
+    ) -> torch.Tensor:
+        """Take the next capture's view of the packed buffer, shaped like ``like``,
+        for a producer that writes it in place.
 
-        The band form lets a model running inside the super-chunk inner loop
-        hand a capture over piece by piece instead of materializing a CAP-shape
-        copy of every captured layer; the destination is the same single column
-        of the packed buffer either way. Bands of one capture have to *tile* it:
-        grouped, in increasing row order, no gaps and no overlap -- which is
-        what a layer loop over one token plan produces.
+        ``rows=(lo, hi)`` instead takes the view of one row band of the capture
+        being filled, for a model running inside the super-chunk inner loop, where
+        a capture arrives piece by piece instead of as one CAP-shape copy per
+        captured layer; the destination is the same single column either way.
+        Bands of one capture have to *tile* it: grouped, in increasing row order,
+        no gaps and no overlap -- which is what a layer loop over one token plan
+        produces.
 
         Tiling is enforced, not assumed. Both ways of breaking it are otherwise
-        silent, and both leave wrong bytes in the draft model's input: a band
-        that skips rows leaves whatever the allocator had there, and one that
-        overlaps rewrites rows that were already right. Either needs only a row
-        count that disagrees with the buffer, which is exactly what a lost or
-        stale super-chunk plan hands over.
+        silent, and both leave wrong bytes in the draft model's input: a band that
+        skips rows leaves whatever the allocator had there, and one that overlaps
+        rewrites rows that were already right. Either needs only a row count that
+        disagrees with the buffer, which is exactly what a lost or stale
+        super-chunk plan hands over.
         """
-        feature_size = int(hidden.shape[-1])
+        feature_size = int(like.shape[-1])
         if rows is None:
             if self._rows is not None:
                 raise RuntimeError(
@@ -91,20 +96,12 @@ class AuxHiddenStatePacker:
                 )
             if self._feature_size is None:
                 self._feature_size = feature_size
-                shape = (*hidden.shape[:-1], feature_size * self._num_captures)
-                if self._buffer is None:
-                    self._buffer = hidden.new_empty(shape)
-                elif (
-                    self._buffer.shape != shape or self._buffer.dtype != hidden.dtype
-                ):
-                    raise ValueError(
-                        f"aux hidden output buffer is {tuple(self._buffer.shape)} "
-                        f"{self._buffer.dtype}, captures need {shape} {hidden.dtype}"
-                    )
+                self._init_buffer(
+                    like, (*like.shape[:-1], feature_size * self._num_captures)
+                )
             start = self._idx * self._feature_size
-            self._buffer[..., start : start + self._feature_size].copy_(hidden)
             self._idx += 1
-            return
+            return self._buffer[..., start : start + self._feature_size]
 
         lo, hi = int(rows[0]), int(rows[1])
         if self._rows is None:
@@ -114,16 +111,7 @@ class AuxHiddenStatePacker:
             )
         if self._feature_size is None:
             self._feature_size = feature_size
-            shape = (int(self._rows), feature_size * self._num_captures)
-            if self._buffer is None:
-                self._buffer = hidden.new_empty(shape)
-            elif (
-                tuple(self._buffer.shape) != shape or self._buffer.dtype != hidden.dtype
-            ):
-                raise ValueError(
-                    f"aux hidden output buffer is {tuple(self._buffer.shape)} "
-                    f"{self._buffer.dtype}, captures need {shape} {hidden.dtype}"
-                )
+            self._init_buffer(like, (int(self._rows), feature_size * self._num_captures))
         elif self._filled == self._rows:
             self._col += 1
             self._filled = 0
@@ -145,17 +133,45 @@ class AuxHiddenStatePacker:
                 f"{self._num_captures}, which holds {self._rows} rows"
             )
         start = self._col * self._feature_size
-        self._buffer[lo:hi, start : start + self._feature_size].copy_(hidden)
         self._filled += hi - lo
+        return self._buffer[lo:hi, start : start + self._feature_size]
+
+    def _init_buffer(self, like: torch.Tensor, shape) -> None:
+        """Aliasing rule shared by both forms: reuse the buffer the batch already
+        owns when it fits, and say so loudly when it does not."""
+        if self._buffer is None:
+            self._buffer = like.new_empty(shape)
+        elif (
+            tuple(self._buffer.shape) != tuple(shape)
+            or self._buffer.dtype != like.dtype
+        ):
+            raise ValueError(
+                f"aux hidden output buffer is {tuple(self._buffer.shape)} "
+                f"{self._buffer.dtype}, captures need {tuple(shape)} {like.dtype}"
+            )
+
+    def append(
+        self, hidden: torch.Tensor, *, rows: Optional[Tuple[int, int]] = None
+    ) -> None:
+        """Store one capture: the whole tensor, or one ``[lo, hi)`` band of it."""
+        self.slot(hidden, rows=rows).copy_(hidden)
+
+    def extend(self, hiddens: Iterable[torch.Tensor]) -> None:
+        for hidden in hiddens:
+            self.append(hidden)
 
     def capture(
-        self, hidden: torch.Tensor, *, owned: bool = False, rows: Optional[Tuple[int, int]] = None
+        self,
+        hidden: torch.Tensor,
+        *,
+        owned: bool = False,
+        rows: Optional[Tuple[int, int]] = None,
     ) -> None:
         """Write directly to the final packed buffer, without an intermediate copy."""
         self.append(hidden, rows=rows)
 
     def _captures_done(self) -> int:
-        """Captures fully stored, in either mode."""
+        """Captures fully stored, in either form."""
         if self._rows is None:
             return self._idx
         return self._col + (1 if self._filled == self._rows else 0)

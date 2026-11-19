@@ -32,6 +32,79 @@ def fp8_native_supported() -> bool:
     return cap >= (8, 9) and cap != (8, 9)
 
 
+# The encoder that pairs with e4m3fn_u8_to_f32, for the store side of a kernel on a
+# GPU where Triton cannot form an fp8e4nv pointer (see fp8_native_supported). Moved
+# here from the DSA act-quant kernel so every in-register e4m3 store shares it.
+#
+@triton.jit
+def f32_to_e4m3fn_u8(x):
+    """Encode f32 -> ``e4m3fn`` (1-4-3, exp bias 7, max 448, no inf) raw uint8
+    bits, for Ampere (SM80/SM86/SM89) where Triton cannot materialize the
+    ``fp8e4nv`` type in a kernel. Round-to-nearest-even (RNE), saturates
+    |x| > 448 to +/-448, and maps a NaN magnitude to zero (a quantizer that
+    saturates never stores a NaN byte).
+
+    NOTE: the upstream vLLM reference (``fp8_utils._f32_to_e4m3_uint8``) derives
+    the exponent via ``tl.log2``, which on our Triton rounds ``log2(v)`` up to
+    the next integer for values just below a power of two (e.g. ``log2(127.99)``
+    -> 7.0), wrongly routing them through the subnormal path and encoding to a
+    tiny value (127.99 -> ~0.0156 instead of ~128). That is a real bug for
+    activation quantization (activations routinely reach ~128). This version
+    derives the exponent exactly from the fp32 bit pattern (no ``tl.log2``), so
+    it is correct at every power-of-two boundary.
+    """
+    x = x.to(tl.float32)
+    # The sign comes from the bit, not from `x < 0`: that comparison is False for
+    # -0.0 and for -NaN, which would store +0 where the hardware cast stores -0.
+    sign = (x.to(tl.int32, bitcast=True) >> 31) & 1
+    a = tl.abs(x)
+    a = tl.where(a != a, 0.0, a)  # NaN -> 0 magnitude
+    a = tl.minimum(a, 448.0)
+    is_zero = a == 0.0
+    a_safe = tl.where(is_zero, 1.0, a)
+    bits = a_safe.to(tl.int32, bitcast=True)
+    exp8 = (bits >> 23) & 0xFF
+    man = bits & 0x7FFFFF
+
+    # ---- fp8 normal output (a >= 2^-6): exact via fp32 bit manipulation ----
+    # value = 2^(exp8-127) * (1 + man/2^23).  e4m3 keeps 4 mantissa bits
+    # (1 implicit + 3), so RNE-round the 24-bit mantissa to a multiple of 2^20.
+    man24 = (1 << 23) | man  # in [2^23, 2^24)
+    low20 = man24 & 0xFFFFF
+    r = man24 + (1 << 19)  # add half ulp (2^19)
+    is_tie = low20 == (1 << 19)
+    bit20 = (man24 >> 20) & 1  # LSB of the kept 4-bit mantissa
+    r = tl.where(is_tie & (bit20 == 0), r - 1, r)  # ties-to-even
+    e4 = exp8 - 120  # e4m3 biased exponent
+    m4 = (r >> 20) - 8  # strip implicit leading 1
+    carry = r >= (1 << 24)
+    m4 = tl.where(carry, 0, m4)
+    e4 = e4 + carry
+    e4 = tl.minimum(e4, 15)  # overflow -> max (a<=448 so e4<=15 normally)
+    byte_n = (sign << 7) | (e4 << 3) | m4
+
+    # ---- fp8 subnormal output (a < 2^-6): value = m * 2^-9, m in [0,7] ----
+    # m = RNE(a * 512).  a*512 in [0, 8); RNE via round-half-to-even.
+    t = a * 512.0
+    ti = tl.floor(t)
+    frac = t - ti
+    rne = ti + tl.where(
+        frac > 0.5,
+        1.0,
+        tl.where(frac == 0.5, tl.where((ti.to(tl.int32) & 1) == 1, 1.0, 0.0), 0.0),
+    )
+    m_s = rne.to(tl.int32)  # in [0, 8]
+    is_promote = m_s >= 8  # rounds up to min normal 2^-6
+    m_s2 = tl.where(is_promote, 0, m_s)
+    byte_s = tl.where(
+        is_promote, (sign << 7) | (1 << 3), (sign << 7) | m_s2
+    )
+
+    byte = tl.where(a >= 0.015625, byte_n, byte_s)  # 2^-6 boundary
+    byte = tl.where(is_zero, (sign << 7), byte)  # +0 -> 0x00, -0 -> 0x80
+    return byte.to(tl.uint8)
+
+
 @triton.jit
 def e4m3fn_u8_to_f32(u):
     """Decode an ``e4m3fn`` byte (1-4-3, exp bias 7) to f32. NaN (S.1111.111)

@@ -3,6 +3,7 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/modelopt.py
 from __future__ import annotations
 
+import copy
 import logging
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
@@ -23,6 +24,7 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
 from sglang.srt.layers.moe.utils import (
     FlashinferA2ADispatchType,
+    RoutingMethodType,
     get_flashinfer_a2a_dispatch_type,
     is_flashinfer_cutedsl_v1_path,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
@@ -42,6 +44,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod, Fp8Mo
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
     apply_fp8_linear_bmm_flashinfer,
+    apply_fp8_linear_deterministic,
     can_auto_enable_marlin_fp8,
     cutlass_fp8_supported,
     flashinfer_per_tensor_fp8_supported,
@@ -65,14 +68,11 @@ from sglang.srt.layers.quantization.utils import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
-from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.common import (
-    get_device_capability,
-    is_cuda,
-    round_up,
-    set_weight_attrs,
-)
+from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.runtime_context import get_exec, get_platform
+from sglang.srt.utils.common import round_up
 from sglang.srt.utils.custom_op import register_custom_op
+from sglang.srt.utils.device import get_device_capability, is_cuda
 from sglang.srt.utils.patch_torch import register_fake_if_exists
 
 if TYPE_CHECKING:
@@ -657,6 +657,17 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 size_k=layer.input_size_per_partition,
                 bias=bias,
             )
+        if (
+            self.use_sm120_fp8
+            and get_exec().deterministic.enable_deterministic_inference
+        ):
+            return apply_fp8_linear_deterministic(
+                input=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                input_scale=layer.input_scale,
+                bias=bias,
+            )
         if self.use_sm120_fp8:
             # In deterministic / batch-invariant mode the SM12x small-M facade
             # (gemv at M==1, skinny-KDA at whitelisted M) is skipped: it is a
@@ -692,6 +703,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                 weight_scale=layer.weight_scale,
                 input_scale=layer.input_scale,
                 bias=bias,
+                pre_quant_output_dtype=layer.orig_dtype,
             )
         return apply_fp8_linear(
             input=x,
@@ -700,6 +712,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             input_scale=layer.input_scale,
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
+            pre_quant_output_dtype=layer.orig_dtype,
         )
 
 
@@ -832,14 +845,17 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
         nvfp4a16_config: ModelOptFp4Config,
         mxfp8_config: Fp8Config,
         fp8_block_config: Fp8Config,
+        mxfp8_linear_config: Optional[Fp8Config] = None,
     ) -> None:
         super().__init__(kv_cache_quant_algo, exclude_modules, packed_modules_mapping)
         self.quantized_layers = quantized_layers
         self.fp8_config = fp8_config
         self.mxfp8_config = mxfp8_config
+        self.mxfp8_linear_config = mxfp8_linear_config or mxfp8_config
         self.fp8_block_config = fp8_block_config
         self.nvfp4_config = nvfp4_config
         self.nvfp4a16_config = nvfp4a16_config
+        self.block_fp8_moe_online_config: Optional[QuantizationConfig] = None
 
     @classmethod
     def override_quantization_method(cls, hf_quant_config, user_quant):
@@ -946,6 +962,13 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             packed_modules_mapping=packed_modules_mapping,
             use_mxfp8=True,
         )
+        # On CUDA GPUs other than Blackwell no dense GEMM takes 1x32 MXFP8 scales
+        # (DeepGEMM asserts on them on Hopper), so dense MXFP8 layers are
+        # converted to block-FP8 [128,128] at load. MoE keeps the MXFP8 config.
+        mxfp8_linear_config = mxfp8_config
+        if is_cuda() and not get_platform().is_blackwell:
+            mxfp8_linear_config = copy.copy(mxfp8_config)
+            mxfp8_linear_config.convert_mxfp8_to_block_fp8 = True
         # Block-FP8 (FP8_PB_WO / FP8_BLOCK_SCALES): fp8 weight with a per-block
         # weight_scale_inv; the block size comes from the checkpoint's
         # group_size (128 by default). One config serves Linear and FusedMoE.
@@ -979,6 +1002,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             fp8_config=fp8_config,
             mxfp8_config=mxfp8_config,
             fp8_block_config=fp8_block_config,
+            mxfp8_linear_config=mxfp8_linear_config,
             nvfp4_config=nvfp4_config,
             nvfp4a16_config=nvfp4a16_config,
         )
@@ -1048,6 +1072,25 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
     def resolve_quant_algo(self, prefix: str) -> Optional[str]:
         return self._resolve_quant_algo(prefix)
 
+    def convert_block_fp8_experts_to_nvfp4(self) -> None:
+        """Quantize block-FP8 MoE experts to NVFP4 while they load.
+
+        An explicit `modelopt_fp4` draft does this for the BF16 MTP experts of
+        NVFP4 checkpoints; MIXED_PRECISION exports that ship block-FP8 MTP
+        experts get the same NVFP4 draft experts.
+        """
+        from sglang.srt.layers.quantization.nvfp4_online import (
+            make_modelopt_fp4_online_config_from_fp8,
+        )
+
+        self.block_fp8_moe_online_config = make_modelopt_fp4_online_config_from_fp8(
+            {
+                "quant_method": "fp8",
+                "weight_block_size": self.fp8_block_config.weight_block_size,
+                "packed_modules_mapping": self.packed_modules_mapping,
+            }
+        )
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
@@ -1070,7 +1113,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             if quant_algo in _BLOCK_FP8_ALGOS:
                 return Fp8LinearMethod(self.fp8_block_config)
             if quant_algo == "MXFP8":
-                return Fp8LinearMethod(self.mxfp8_config)
+                return Fp8LinearMethod(self.mxfp8_linear_config)
             if quant_algo == "NVFP4":
                 return ModelOptFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
@@ -1099,6 +1142,10 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
             if quant_algo == "MXFP8":
                 return Fp8MoEMethod(self.mxfp8_config)
             if quant_algo in _BLOCK_FP8_ALGOS:
+                if self.block_fp8_moe_online_config is not None:
+                    return self.block_fp8_moe_online_config.get_quant_method(
+                        layer, prefix
+                    )
                 return Fp8MoEMethod(self.fp8_block_config)
             if quant_algo == "NVFP4":
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
@@ -1271,14 +1318,14 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             )
 
         # Align FP8 weights to FlashInfer per-tensor kernel layout if enabled
-        if get_moe_runner_backend().is_flashinfer_trtllm():
+        if self._moe_runner_backend.is_flashinfer_trtllm():
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
                 align_fp8_moe_weights_for_flashinfer_trtllm,
             )
 
             # ModelOpt FP8 stores weights in [Up, Gate] order, so we need to swap
             align_fp8_moe_weights_for_flashinfer_trtllm(layer, swap_w13_halves=True)
-        elif get_moe_runner_backend().is_flashinfer_cutlass():
+        elif self._moe_runner_backend.is_flashinfer_cutlass():
             assert (
                 hasattr(layer, "w13_input_scale") and layer.w13_input_scale is not None
             )
@@ -1368,6 +1415,18 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
             )
         else:
             self.runner = MoeRunner(MoeRunnerBackend.TRITON, moe_runner_config)
+        # This per-tensor TRT-LLM adapter only supports logits routing. An
+        # undeclared router keeps Triton's weight layout and local expert IDs.
+        self._moe_runner_backend = (
+            moe_runner_backend
+            if moe_runner_backend.is_flashinfer_trtllm()
+            and moe_runner_config.routing_method_type
+            not in (None, RoutingMethodType.Unspecified)
+            else self.runner.runner_backend
+        )
+
+    def get_moe_runner_backend(self, layer):
+        return self._moe_runner_backend
 
     def apply(
         self,
@@ -1378,10 +1437,18 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
         topk_output = dispatch_output.topk_output
         from sglang.srt.layers.moe.topk import TopKOutputChecker
 
+        if self._moe_runner_backend.is_flashinfer_trtllm() and not (
+            TopKOutputChecker.format_is_bypassed(topk_output)
+        ):
+            raise NotImplementedError(
+                "TRT-LLM per-tensor FP8 cannot consume materialized routing. "
+                "Use --moe-runner-backend triton for this router."
+            )
+
         # Fast path: TRT-LLM FP8 per-tensor MoE using BYPASSED TopK routing
 
         if (
-            get_moe_runner_backend().is_flashinfer_trtllm()
+            self._moe_runner_backend.is_flashinfer_trtllm()
             and TopKOutputChecker.format_is_bypassed(topk_output)
         ):
             from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -1425,7 +1492,7 @@ class ModelOptFp8MoEMethod(FusedMoEMethodBase):
                 dispatch_output, quant_info, self.moe_runner_config
             )
 
-        if get_moe_runner_backend().is_flashinfer_cutlass():
+        if self._moe_runner_backend.is_flashinfer_cutlass():
             activation_str = self.moe_runner_config.activation
             assert activation_str in _SUPPORTED_ACT_STRS, (
                 f"Activation {activation_str!r} is not supported for "
@@ -1645,7 +1712,10 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             if group_size is None and quant_method and "NVFP4" in quant_method:
                 group_size = 16
 
-            exclude_modules = config.get("ignore", [])
+            exclude_modules = config.get(
+                "ignore",
+                config.get("modules_to_not_convert", config.get("exclude_modules", [])),
+            )
         else:
             # Fall back to nested format (hf_quant_config.json - legacy format)
             try:
@@ -2020,7 +2090,7 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
         )
 
         if getattr(layer, "_interleave_for_swiglu_fusion", False):
-            from sglang.kernels.ops.quantization.nvfp4_gemm_swiglu_nvfp4_quant import (
+            from sglang.kernels.ops.gemm.nvfp4_gemm_swiglu_nvfp4_quant import (
                 interleave_linear_and_gate,
                 swizzle_blockscale_2d,
             )
@@ -2379,7 +2449,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         "on SM12x for NVFP4 MoE (sglang#35617 port)"
                     )
         moe_runner_backend = get_moe_runner_backend()
-        if moe_runner_backend.is_auto() and is_cuda():
+        self._lora_marlin = moe_runner_backend.is_lora_marlin()
+        if moe_runner_backend.is_lora() and not self._lora_marlin:
+            raise ValueError(
+                "NVFP4 MoE LoRA requires --moe-runner-backend lora_marlin."
+            )
+        if (moe_runner_backend.is_auto() or moe_runner_backend.is_lora()) and is_cuda():
             capability = get_device_capability()
             use_marlin_fallback = (8, 0) <= capability < (10, 0)
         else:
@@ -2425,7 +2500,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     #
     # "v2" (standard): cutedsl + none/flashinfer a2a.
     #   - MoeRunner fused func calls CuteDslMoEWrapper kernels.
-    #   - Expects W13 in [Up, Gate] order, interleaved in 64-row chunks.
+    #   - Expects W13 in [Up, Gate] order, interleaved in 16-row chunks for
+    #     Blackwell swap-AB, or 64-row chunks for the legacy layout.
     #   - Uses MMA-layout blockscales (w13_blockscale_mma).
 
     @property
@@ -2454,6 +2530,26 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # nvfp4_online overrides this for serialized FP8 source weights.
         return False
 
+    def _trtllm_hidden_alignment(self, layer) -> int:
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            trtllm_nvfp4_hidden_alignment,
+        )
+
+        return trtllm_nvfp4_hidden_alignment(
+            use_per_token_activation=self.quant_config.use_per_token_activation,
+            is_gated=layer.moe_runner_config.is_gated,
+        )
+
+    def _align_fp4_moe_weights_for_flashinfer_trtllm(self, layer) -> None:
+        """Align TRT-LLM weights, allowing model-specific storage layouts."""
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            align_fp4_moe_weights_for_flashinfer_trtllm,
+        )
+
+        align_fp4_moe_weights_for_flashinfer_trtllm(
+            layer, hidden_alignment=self._trtllm_hidden_alignment(layer)
+        )
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -2463,6 +2559,20 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if self.enable_flashinfer_trtllm_moe:
+            alignment = (
+                64
+                if layer.moe_runner_config.is_gated
+                and self.use_flashinfer_trtllm_weight_layout
+                else 128
+            )
+            intermediate_size_per_partition = round_up(
+                intermediate_size_per_partition, alignment
+            )
+            layer.moe_runner_config.intermediate_size_per_partition = (
+                intermediate_size_per_partition
+            )
+
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         device = torch.cuda.current_device()
         if isinstance(layer, FusedMoE) and not layer.is_gpu_resident_layer:
@@ -2477,7 +2587,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         weight_loader = self.prepare_weight_loader(
             layer, extra_weight_attrs.get("weight_loader")
         )
-        if get_moe_runner_backend().is_flashinfer_megamoe():
+        moe_runner_backend = get_moe_runner_backend()
+        if moe_runner_backend.is_flashinfer_megamoe():
             from sglang.srt.layers.moe.flashinfer_megamoe import (
                 make_nvfp4_megamoe_weight_loader,
             )
@@ -2531,18 +2642,24 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w13_weight_scale", w13_weight_scale)
 
-        # TRTLLM replaces blockscale_swizzled with an alias to weight_scale
-        # during process_weights_after_loading, so skip the expensive
-        # swizzle+allocate here to avoid GPU memory fragmentation
-        if isinstance(layer, FusedMoE) and not layer.is_gpu_resident_layer:
-            pass
+        # AUTO is resolved later in create_moe_runner(); process_weights_after_loading()
+        # rebinds the swizzled scales for every backend that reads them. A layer whose
+        # experts stay on the host belongs here too: swizzling here would stage a device
+        # copy of a buffer the host-resident path never reads.
+        skip_swizzled_blockscales = (
+            self.enable_flashinfer_trtllm_moe
+            or moe_runner_backend.is_flashinfer_megamoe()
+            or moe_runner_backend.is_marlin()
+            or moe_runner_backend.is_lora_marlin()
+            or moe_runner_backend.is_auto()
+            or (isinstance(layer, FusedMoE) and not layer.is_gpu_resident_layer)
+        )
+        if skip_swizzled_blockscales:
+            layer.w13_blockscale_swizzled = None
         else:
-            if self.enable_flashinfer_trtllm_moe:
-                layer.w13_blockscale_swizzled = None
-            else:
-                layer.w13_blockscale_swizzled = Parameter(
-                    swizzle_blockscale(layer.w13_weight_scale), requires_grad=False
-                )
+            layer.w13_blockscale_swizzled = Parameter(
+                swizzle_blockscale(layer.w13_weight_scale), requires_grad=False
+            )
 
         w2_weight_scale = ModelWeightParameter(
             data=torch.empty(
@@ -2558,16 +2675,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         )
         layer.register_parameter("w2_weight_scale", w2_weight_scale)
 
-
-        if isinstance(layer, FusedMoE) and not layer.is_gpu_resident_layer:
-            pass
+        if skip_swizzled_blockscales:
+            layer.w2_blockscale_swizzled = None
         else:
-            if self.enable_flashinfer_trtllm_moe:
-                layer.w2_blockscale_swizzled = None
-            else:
-                layer.w2_blockscale_swizzled = Parameter(
-                    swizzle_blockscale(layer.w2_weight_scale), requires_grad=False
-                )
+            layer.w2_blockscale_swizzled = Parameter(
+                swizzle_blockscale(layer.w2_weight_scale), requires_grad=False
+            )
 
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
@@ -2815,6 +2928,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         moe_runner_backend = getattr(
             self, "_moe_runner_backend", get_moe_runner_backend()
         )
+        if moe_runner_backend.is_lora_marlin():
+            moe_runner_backend = MoeRunnerBackend.MARLIN
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_sm12x_nvfp4_bf16():
             self._prepare_sm12x_w4a16_weights(layer)
@@ -2952,6 +3067,22 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 else (runner_config.gemm1_clamp_limit or runner_config.swiglu_limit)
             )
             if gemm1_clamp_limit is not None:
+                # The kernel clamps both raw halves with one limit, so move both onto
+                # the larger alpha by rescaling the smaller half's E4M3 block scales.
+                untied = layer.g1_alphas != layer.g1_alphas_up
+                if untied.any():
+                    shared_alphas = torch.maximum(layer.g1_alphas, layer.g1_alphas_up)
+                    # Block-scale rows are [up, gate] in the TRT-LLM weight layout.
+                    ratios = torch.stack([layer.g1_alphas_up, layer.g1_alphas], dim=1)
+                    ratios = torch.where(
+                        untied[:, None], ratios / shared_alphas[:, None], 1.0
+                    )
+                    block_scales = layer.w13_weight_scale.data.unflatten(1, (2, -1))
+                    block_scales.copy_(
+                        block_scales.float().mul_(ratios[:, :, None, None])
+                    )
+                    copy_or_rebind_param(layer, "g1_alphas", shared_alphas)
+                    copy_or_rebind_param(layer, "g1_alphas_up", shared_alphas)
                 copy_or_rebind_param(
                     layer,
                     "gemm1_clamp_limit",
@@ -2968,6 +3099,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         dtype=torch.float32,
                     ),
                 )
+                # SwiGLU adds beta to the raw up half before dequantization.
                 gemm1_beta = (
                     torch.full_like(
                         layer.g1_alphas,
@@ -2975,7 +3107,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         dtype=torch.float32,
                     )
                     if is_situ
-                    else (1.0 / layer.g1_alphas).to(torch.float32)
+                    else (1.0 / layer.g1_alphas_up).to(torch.float32)
                 )
                 copy_or_rebind_param(layer, "gemm1_beta", gemm1_beta)
 
@@ -2993,10 +3125,17 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 layer.w13_weight.device,
             )
 
+        # The TRT-LLM runner pads a misaligned hidden dim and so needs BF16
+        # activations; FP4 dispatch would quantize them at the unpadded size.
+        trtllm_pads_hidden = (
+            self.enable_flashinfer_trtllm_moe
+            and layer.hidden_size % self._trtllm_hidden_alignment(layer) != 0
+        )
         # TODO: for flashinfer always do MOE_NVFP4_DISPATCH
         use_dispatch_fp4 = (
             not self.quant_config.use_per_token_activation
             and not use_w4a16
+            and not trtllm_pads_hidden
             and (
                 use_nvfp4_dispatch or should_use_flashinfer_cutlass_moe_fp4_allgather()
             )
@@ -3051,19 +3190,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             and reorder_rows_for_gated_act_gemm is not None
             and shuffle_matrix_sf_a is not None
         ):
-            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-                align_fp4_moe_weights_for_flashinfer_trtllm,
-                trtllm_nvfp4_hidden_alignment,
-            )
-
             # FlashInfer TRTLLM processing - handles both w13 and w2
-            align_fp4_moe_weights_for_flashinfer_trtllm(
-                layer,
-                hidden_alignment=trtllm_nvfp4_hidden_alignment(
-                    use_per_token_activation=self.quant_config.use_per_token_activation,
-                    is_gated=layer.moe_runner_config.is_gated,
-                ),
-            )
+            self._align_fp4_moe_weights_for_flashinfer_trtllm(layer)
             # TRTLLM doesn't read *_blockscale_swizzled; alias to free the
             # placeholders from create_weights.
             layer.w13_blockscale_swizzled = layer.w13_weight_scale
@@ -3073,27 +3201,23 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             # CUTLASS processing - handle w13 and w2 separately
 
             if self._is_cutedsl_v2_standard and layer.moe_runner_config.is_gated:
-                # CuteDSL v2 only: interleave the two logical W13 halves in
-                # 64-row chunks for the fused SwiGLU GEMM1 layout expected by
-                # CuteDslMoEWrapper.  The v1 (deepep) path uses
-                # grouped_gemm_nt_masked which expects plain contiguous halves.
+                # Prepare paired [up, gate] weights/scales before swizzling,
+                # using the same layout as CuteDslMoEWrapper. The v1 (deepep)
+                # masked GEMM keeps plain contiguous halves.
+                from flashinfer.fused_moe import interleave_cute_dsl_moe_weights
+
                 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
-                    interleave_w13_halves,
+                    use_cutedsl_moe_swap_ab,
                 )
 
-                copy_or_rebind_param(
-                    layer,
-                    "w13_weight",
-                    interleave_w13_halves(
-                        layer.w13_weight.view(torch.uint8), group_size=64, dim=1
-                    ).contiguous(),
+                w13_weight, w13_weight_scale = interleave_cute_dsl_moe_weights(
+                    layer.w13_weight.view(torch.uint8),
+                    layer.w13_weight_scale,
+                    swap_ab=use_cutedsl_moe_swap_ab(layer.w13_weight.device),
                 )
+                copy_or_rebind_param(layer, "w13_weight", w13_weight.contiguous())
                 copy_or_rebind_param(
-                    layer,
-                    "w13_weight_scale",
-                    interleave_w13_halves(
-                        layer.w13_weight_scale, group_size=64, dim=1
-                    ).contiguous(),
+                    layer, "w13_weight_scale", w13_weight_scale.contiguous()
                 )
 
             # Process w13 weights
@@ -3194,10 +3318,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     @property
     def load_up_proj_weight_first(self) -> bool:
-        # Load W13 as [Up, Gate] for FlashInfer CUTLASS and CuteDSL v2 kernels.
-        # The CuteDSL v1 (deepep) path uses [Gate, Up] -- do NOT flip.
+        # Only weights and block scales follow the kernel's physical row order;
+        # per-tensor global scales always remain [Gate, Up]. MegaMoE and
+        # CuteDSL v1 (deepep) consume canonical [Gate, Up] weights as well.
         return self.moe_runner_config.is_gated and (
-            self.enable_flashinfer_cutlass_moe or self._is_cutedsl_v2_standard
+            self.use_flashinfer_trtllm_weight_layout
+            or self.enable_flashinfer_cutlass_moe
+            or self._is_cutedsl_v2_standard
         )
 
     def create_moe_runner(
@@ -3226,6 +3353,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             self.runner = None
             return
 
+        if moe_runner_backend.is_lora():
+            self.runner = None
+            return
+
         if moe_runner_backend.is_flashinfer_cutedsl():
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl  # noqa: F401 – triggers @register_fused_func
 
@@ -3249,6 +3380,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
 
         self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
+
+    def get_moe_runner_backend(self, layer):
+        return self._moe_runner_backend
 
     def get_marlin_quant_info(self, layer: torch.nn.Module):
         """Marlin payload for the fp4-marlin (W4A16) fallback; the weights were
@@ -3305,6 +3439,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             and (
                 moe_runner_backend.is_flashinfer_trtllm()
                 or moe_runner_backend.is_flashinfer_megamoe()
+                or self._is_cutedsl_v2_standard
             )
         ), f"{activation=} is unsupported by {moe_runner_backend}"
 
@@ -3473,7 +3608,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "apply_router_weight_on_input is not supported for Flashinfer"
             )
             swiglu_alpha, swiglu_beta, swiglu_limit = layer._cutlass_swiglu_params
+            slot = getattr(layer, "_nvfp4_layout_slot", None)
+            pair_weight = slot[0].pair[slot[1]] if slot and slot[0].is_pair else None
             quant_info = FlashInferCutlassMoeQuantInfo(
+                pair_w2_weight=pair_weight,
                 quant_type="fp4",
                 w13_weight=layer.w13_weight,
                 w2_weight=layer.w2_weight,

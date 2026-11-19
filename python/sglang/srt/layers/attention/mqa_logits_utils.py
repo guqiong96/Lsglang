@@ -41,11 +41,25 @@ def mqa_logits_row_bytes(num_cols: int) -> int:
     return aligned_cols * MQA_LOGITS_BYTES_PER_ELEM
 
 
+def _published_mem_fraction_static() -> Optional[float]:
+    """`mem_fraction_static`, or None when no server has published a config.
+
+    `get_schedule()` refuses before the schedule namespace exists, which is the
+    normal state of a process that runs no server (a unit test that calls these
+    budget helpers directly). Such a process has also claimed nothing, so the
+    device-total rule is the one that applies to it.
+    """
+    try:
+        return get_schedule().mem_fraction_static
+    except ValueError:
+        return None
+
+
 def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
     """Budget from configuration alone (no device query); safe during graph capture."""
     total_mem = get_device_module().get_device_properties(device_index).total_memory
     total_mem_budget = int(total_mem * MQA_LOGITS_TOTAL_MEM_FRACTION)
-    mem_fraction_static = get_schedule().mem_fraction_static
+    mem_fraction_static = _published_mem_fraction_static()
     if mem_fraction_static is None:
         budget = total_mem_budget
     else:
