@@ -336,6 +336,8 @@ class Envs:
     # blocks in list order, making logits run-dependent. Set 0 to keep the raw
     # atomic order (faster by one small sort, nondeterministic).
     SGLANG_QSA_SORT_TOPK = EnvBool(True)
+    # Sorting fixes the output ORDER only: the CUDA kernels fill the threshold
+    SGLANG_QSA_DETERMINISTIC_TOPK = EnvBool(True)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)

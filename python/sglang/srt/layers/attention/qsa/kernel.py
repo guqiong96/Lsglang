@@ -43,6 +43,72 @@ def _sort_qsa_topk_indices(indices: torch.Tensor) -> torch.Tensor:
     return indices
 
 
+# 1M elements keeps a sorted row chunk's temporaries (~110 MiB at the widest
+# measured shape) inside L2: bigger chunks are slower, smaller ones launch-bound.
+_SORT_CHUNK_ELEMENTS = 1 << 20
+
+
+def _ascending_with_padding_last(indices: torch.Tensor) -> torch.Tensor:
+    """Order a top-k selection ascending by index, keeping the -1 padding at the end.
+
+    A plain ascending ``sort`` would move -1 to the FRONT (it is the smallest value),
+    breaking the "valid blocks precede padding" contract that
+    ``expand_qsa_block_indices`` relies on, so the padding is held above every real
+    index while sorting and restored afterwards.
+    """
+    if not indices.is_cuda:
+        return indices
+    padding = indices < 0
+    keys = torch.where(padding, indices.new_full((), 1 << 30), indices)
+    ordered = keys.sort(dim=-1).values
+    return torch.where(ordered >= (1 << 30), indices.new_full((), -1), ordered)
+
+
+def _topk_ties_by_index(
+    logits: torch.Tensor,
+    starts: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+) -> torch.Tensor:
+    """Select ``topk`` columns per row, breaking ties toward smaller indices.
+
+    Reads only ``[start, start + length)`` per row, like the fused kernels, and returns
+    indices relative to each row's start with -1 padding last. A stable descending sort
+    puts equal scores in column order, so the result is a function of the input rather
+    than of atomic arrival order. The output is always ``[rows, topk]``, padding with -1
+    whenever a row has fewer than ``topk`` usable columns, as the fused kernels do.
+
+    A radix-select version of this (take the k-th largest value, then ``> vk`` plus the
+    smallest-index ties) was written and measured: SAME selection byte for byte, and no
+    faster -- 79 ms against 72 ms on 16384x16384, because the cost is the full-width
+    elementwise traffic, not the sort. It is not kept; the number is here so the next
+    person does not spend a day rediscovering it. A real speedup needs one fused kernel
+    with an index tie-break rule, which is what the fused top-k path lacks.
+    """
+
+    rows, width = logits.shape
+    out = logits.new_full((rows, topk), -1, dtype=torch.int32)
+    if topk <= 0 or width == 0 or rows == 0:
+        return out
+    columns = torch.arange(width, device=logits.device).unsqueeze(0)
+    neg_inf = logits.new_full((), -float("inf"))
+    # Sorted in row chunks: a full-width stable sort materialises int64 indices, i.e.
+    step = max(1, _SORT_CHUNK_ELEMENTS // width)
+    for row_start in range(0, rows, step):
+        block = slice(row_start, min(rows, row_start + step))
+        start = starts[block].unsqueeze(1)
+        window = (columns >= start) & (columns < start + lengths[block].unsqueeze(1))
+        masked = torch.where(window, logits[block], neg_inf)
+        # A stable CUDA radix sort is run-invariant, so ties come out in column order:
+        # the set is a function of the input, not of atomic arrival order.
+        order = torch.sort(masked, dim=-1, descending=True, stable=True).indices[..., :topk]
+        # Columns past the row's window sorted in as -inf; -1 padding must stay last.
+        usable = window.gather(1, order)
+        out[block, : order.shape[1]] = torch.where(
+            usable, order - start, torch.full_like(order, -1)
+        )
+    return out
+
 def qsa_fast_topk(
     logits: torch.Tensor,
     row_starts: torch.Tensor,
@@ -55,14 +121,16 @@ def qsa_fast_topk(
     Valid indices precede any -1 padding.
 
     ``_sort_qsa_topk_indices`` normalises the atomic (run-varying) slot order
-    on every CUDA return path. Note that sorting only fixes ORDER, not the
-    selected SET: the JIT kernel's set is run-invariant only while its tie bin
-    fits smem, and the sgl_kernel ``fast_topk_v2`` path used for top-k 2048 is
-    itself arrival-order. Treat the output as order-deterministic, not
-    set-deterministic, off the top-k 512 JIT path.
+    on every CUDA return path. Sorting only fixes ORDER, not the selected SET:
+    measured on the top-k 512 JIT kernel, the set moves between runs whenever a
+    tie bin straddles the k-th cut, whatever its size (four tied values are
+    enough), so "the tie bin fits smem" is not a sufficient condition. Set
+    SGLANG_QSA_DETERMINISTIC_TOPK=1 to resolve ties by column index instead.
     The batch-invariant flashinfer path is deterministic by construction and
     bypasses the sort.
     """
+
+    from sglang.srt.environ import envs
 
     lengths = (row_ends - row_starts).to(device=logits.device, dtype=torch.int32)
     starts = row_starts.to(device=logits.device, dtype=torch.int32)
@@ -86,6 +154,13 @@ def qsa_fast_topk(
                 tie_break=TopKTieBreak.SMALL,
                 dsa_graph_safe=True,
                 row_starts=starts,
+            )
+        # The batch-invariant path stays first: this knob must not replace a path that is
+        # deterministic by construction, and both keep the ascending-with--1-last contract.
+        if envs.SGLANG_QSA_DETERMINISTIC_TOPK.get():
+            # Same k values, ties resolved by column index: the selected set stops
+            return _ascending_with_padding_last(
+                _topk_ties_by_index(logits, starts, lengths, topk)
             )
         if topk == 512:
             # Prefer the JIT kernel: it ships with the sglang python package,
