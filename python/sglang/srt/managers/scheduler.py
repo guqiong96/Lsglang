@@ -429,7 +429,11 @@ from sglang.srt.utils import (
     suppress_other_loggers,
     triton_load_watch,
 )
-from sglang.srt.utils.common import TypeBasedDispatcher, get_super_chunk_size
+from sglang.srt.utils.common import (
+    TypeBasedDispatcher,
+    get_forward_token_width,
+    get_super_chunk_size,
+)
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -4743,11 +4747,9 @@ class Scheduler(
                 chunked_prefill_size = dynamic_size
 
         # Super-chunk prefill (LK_GPU_PREFILL_SUB_M, the MoE big-segment knob):
-        # raise the per-forward token budget to it; attention iterates the
-        # super-chunk at chunked_prefill_size, MoE gets it whole in one call.
-        super_chunk_size = get_super_chunk_size()
-        if super_chunk_size > 0:
-            chunked_prefill_size = max(chunked_prefill_size or 0, super_chunk_size)
+        # attention iterates the super-chunk at chunked_prefill_size, MoE gets it whole.
+        if get_super_chunk_size() > 0:
+            chunked_prefill_size = get_forward_token_width(chunked_prefill_size)
             max_prefill_tokens = max(self.max_prefill_tokens, chunked_prefill_size)
         else:
             max_prefill_tokens = self.max_prefill_tokens

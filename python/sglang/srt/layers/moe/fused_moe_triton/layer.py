@@ -112,7 +112,7 @@ _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 
 logger = logging.getLogger(__name__)
 
-from sglang.srt.utils.common import is_lk_moe_feature_enabled, is_lk_pool_enabled, get_pool_log, get_verify_pump, get_verify_resident, get_hf_mbox, get_pool_inflight, is_lk_prefill_debug, is_lk_moe_gpu_resident_layer, get_gpu_prefill_min_tokens, get_gpu_prefill_engine, get_pool_window, get_super_chunk_size, get_bool_env_var, is_lk_gpu_prefill_enabled, get_model_type_from_layer_name, is_lk_pool_layer, get_pool_slots, is_lk_pool_decode_layer, lk_route_probe_enabled, is_pool_mbox_split, get_prefill_wave_experts, get_prefill_d_slots, is_prefill_w4a4, get_pool_member_layers, regist_lk_pool_member, lk_pool_id, is_draft_layer, get_draft_pool_slots, get_pp_debug_every, is_lk_pool_det_split, is_lk_pool_split_probe
+from sglang.srt.utils.common import is_lk_moe_feature_enabled, is_lk_pool_enabled, get_pool_log, get_verify_pump, get_verify_resident, get_hf_mbox, get_pool_inflight, is_lk_prefill_debug, is_lk_moe_gpu_resident_layer, get_gpu_prefill_min_tokens, get_gpu_prefill_engine, get_pool_window, get_forward_token_width, get_bool_env_var, is_lk_gpu_prefill_enabled, get_model_type_from_layer_name, is_lk_pool_layer, get_pool_slots, is_lk_pool_decode_layer, lk_route_probe_enabled, is_pool_mbox_split, get_prefill_wave_experts, get_prefill_d_slots, is_prefill_w4a4, get_pool_member_layers, regist_lk_pool_member, lk_pool_id, is_draft_layer, get_draft_pool_slots, get_pp_debug_every, is_lk_pool_det_split, is_lk_pool_split_probe, is_lk_pool_publish_age
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsFusedMoEMethod
 from sglang.srt.model_executor.runner import get_is_capture_mode
 if is_lk_moe_feature_enabled():
@@ -533,6 +533,21 @@ class FusedMoE(torch.nn.Module):
 
     _skip_aiter_moe_shuffle: bool = False
 
+    # Defaults for the lk_moe block that __init__ installs. Instances built without
+    lk_moe = None
+    lk_moe_config = None
+    lk_weight_format = ""
+    model_type = "main"
+    is_gpu_resident_layer = True
+    is_gpu_prefill_layer = False
+    is_pool_layer = False
+    route_probe = False
+    pool_det_split = False
+    pool_publish_age = False
+    pool_split_probe = False
+    mbox_split = False
+    _pool_verify_all_rows = False
+
     def __init__(
         self,
         num_experts: int,
@@ -760,8 +775,9 @@ class FusedMoE(torch.nn.Module):
         self.max_running_requests = server_args.max_running_requests
         self.speculative_num_draft_tokens = server_args.speculative_num_draft_tokens
 
-        self.max_num_batched_tokens = max(server_args.chunked_prefill_size or 0,
-                                          get_super_chunk_size())
+        # The ONE forward width (super-mix prefill): both the MoE and dense take this
+        self.max_num_batched_tokens = get_forward_token_width(
+            server_args.chunked_prefill_size)
         self.speculative_dspark_block_size = server_args.speculative_dspark_block_size
         self.max_num_seqs = self._get_max_num_seqs() 
         self.gpu_prefill_min_tokens = get_gpu_prefill_min_tokens()
@@ -796,7 +812,11 @@ class FusedMoE(torch.nn.Module):
         self._pool_layer_info = None
    
         self.cpu_prefill_group_max_len = self.get_cpu_prefill_group_max_len()
-        model_arch = server_args._model_config.hf_config.architectures[0]
+        # The architecture is on ServerArgs only once the model config is resolved, so a
+        # layer built without a server falls back to upstream's behaviour for both knobs.
+        model_config = getattr(server_args, "_model_config", None)
+        hf_config = getattr(model_config, "hf_config", None)
+        model_arch = (getattr(hf_config, "architectures", None) or [None])[0]
         self.check_nan_in_output = (model_arch in ["MiniMaxM2ForCausalLM", "Step3p5ForCausalLM", "KimiK25ForConditionalGeneration"])
         self.has_gate_proj  = not (model_arch == "NemotronHForCausalLM")
         
@@ -1091,10 +1111,9 @@ class FusedMoE(torch.nn.Module):
             "load_up_proj_weight_first",
             False,
         )
-        # A host-resident expert is staged into the pool in the layout the pool's
-        # own kernels read, so the w1/w3 swap the device kernels want does not
-        # apply to it.
-        if not self.is_gpu_resident_layer:
+        # A pool-staged expert is filled in the pool's own layout, so the w1/w3 swap the
+        # device kernels want does not apply - and no pool at all means the swap does.
+        if is_lk_pool_layer(getattr(self, "layer_name", "")):
             switch_w13 = False
         if (
             (switch_w13 and shard_id == "w1") or (not switch_w13 and shard_id == "w3")
@@ -2262,12 +2281,8 @@ class FusedMoE(torch.nn.Module):
 
     def get_cpu_prefill_group_max_len(self) -> int:
         # Buffer ceiling for the CPU prefill group path (feeds
-        # cfg.group_max_len): super-chunk sized, never GPU staging.
-        max_num_batched_tokens = get_server_args().chunked_prefill_size
-    
-        group_batch_size = min(4096, max(max_num_batched_tokens, get_super_chunk_size()))
-            
-        return group_batch_size
+        # cfg.group_max_len): super-chunk sized, never GPU staging. Reads the ONE
+        return min(4096, self.max_num_batched_tokens)
     
     def global_to_local_expert_ids(self, topk_ids): 
         expert_map = self._expert_map.to(topk_ids.device)
@@ -2463,7 +2478,6 @@ class FusedMoE(torch.nn.Module):
         cfg.pool_inflight = get_pool_inflight()
         cfg.pool_log = get_pool_log()
         cfg.prefill_dbg = is_lk_prefill_debug()
-        cfg.super_batch_size = get_super_chunk_size()
                 
     def _get_quant_params(self, w13_weight, w13_weight_scale, w2_weight, w2_weight_scale, pack_ratio):
         unpack_factor = 1 if pack_ratio == 1 else 2  # FP8=1, 4bit=2

@@ -2401,7 +2401,7 @@ class TestSWARequestCapSuperChunk(CustomTestCase):
         with (
             mock_cpu_env(swa_eviction_interval=self.INTERVAL),
             patch(
-                "sglang.srt.model_executor.pool_configurator.get_super_chunk_size",
+                "sglang.srt.utils.lk_moe_env.get_super_chunk_size",
                 return_value=sub_m,
             ),
         ):

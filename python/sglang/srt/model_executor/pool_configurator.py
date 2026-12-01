@@ -63,7 +63,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     max_speculative_num_draft_tokens,
 )
-from sglang.srt.utils.common import ceil_align, ceil_div, get_super_chunk_size
+from sglang.srt.utils.common import ceil_align, ceil_div, get_forward_token_width
 from sglang.srt.utils.device import is_float4_e2m1fn_x2, is_hip, is_npu
 
 _is_hip = is_hip()
@@ -1212,14 +1212,9 @@ def compute_swa_request_cap(
         )
     else:
         chunks_in_flight = 1 if get_schedule().disable_overlap_schedule else 2
-        # The super-chunk raises the per-forward token budget above
-        # chunked_prefill_size (scheduler._get_new_batch_prefill_raw), so the
-        # transient one in-flight chunk needs is the larger of the two. It reads
-        # 0 wherever GPU prefill is off or unset, which leaves the old arithmetic
-        # untouched.
-        chunk_tokens = max(
-            get_schedule().chunked_prefill_size or 0, get_super_chunk_size()
-        )
+        # A super-chunk makes one in-flight chunk bigger than chunked_prefill_size, so
+        # the transient one chunk needs is priced by the larger of the two.
+        chunk_tokens = get_forward_token_width(get_schedule().chunked_prefill_size)
         return (
             per_request * num_reqs
             + chunks_in_flight * chunk_tokens
