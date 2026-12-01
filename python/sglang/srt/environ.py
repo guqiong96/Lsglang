@@ -1386,6 +1386,12 @@ class Envs:
     # enabling full deterministic inference (which also taxes attention). Gates
     # the SM86 w8a16 split_k pin and the SM12x facade bypass.
     SGLANG_DETERMINISTIC_FP8 = EnvBool(False)
+    # Combine Marlin's split-K partial sums with a fixed-order global reduce
+    # instead of atomicAdd. atomicAdd wins on tiny M with a long K, but its
+    # accumulation order is scheduled by the GPU, so the same input returns
+    # different bits from call to call; every W4A16_NVFP4 dense linear with
+    # k >= 2048 and n < 2048 is on that path. Off by default, as upstream.
+    SGLANG_MARLIN_USE_ATOMIC_ADD = EnvBool(False)
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Optional
 import numpy
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.utils import (
     get_scalar_types,
     pack_cols,
@@ -468,16 +469,14 @@ def maybe_warn_marlin_atomic_add(device, dtype):
 def maybe_warn_marlin_atomic_add_env():
     if torch.compiler.is_dynamo_compiling():
         return
-    # TODO(yiyun): Need to add sglang's MARLIN_USE_ATOMIC_ADD: bool = False
-    if True:
+    if envs.SGLANG_MARLIN_USE_ATOMIC_ADD.get():
         return
-    # if envs.VLLM_MARLIN_USE_ATOMIC_ADD:
-    #     return
     logger.info_once(
         "Marlin kernel can achieve better performance for small size_n "
-        "with experimental use_atomic_add feature. "
-        "You can consider set environment variable "
-        "VLLM_MARLIN_USE_ATOMIC_ADD to 1 if possible."
+        "with the experimental use_atomic_add feature. Set the environment "
+        "variable SGLANG_MARLIN_USE_ATOMIC_ADD=1 to enable it; note that "
+        "atomicAdd leaves the order of the split-K partial sums to the "
+        "scheduler, so a given input no longer returns the same bits."
     )
 
 
@@ -489,10 +488,14 @@ def should_use_atomic_add_reduce(
     if n >= 2048 or k < 2048 or device.type != "cuda":
         return False
 
-    # disable atomicAdd reduce by default,
-    # one can enable it with VLLM_MARLIN_USE_ATOMIC_ADD=1
-    # TODO: Need to add sglang's MARLIN_USE_ATOMIC_ADD: bool = False
-    if not True:
+    # Disable atomicAdd reduce by default, as upstream does: the order in which
+    # atomically accumulated partial sums land is decided by the GPU, so the
+    # same input gives different bits on every call. The port left this opt-in
+    # check in place but hardcoded it (`if not True:`), which silently put every
+    # W4A16_NVFP4 dense linear with k >= 2048 and n < 2048 on the
+    # non-reproducible path. SGLANG_MARLIN_USE_ATOMIC_ADD=1 restores the
+    # experimental behaviour for anyone who wants the throughput.
+    if not envs.SGLANG_MARLIN_USE_ATOMIC_ADD.get():
         maybe_warn_marlin_atomic_add_env()
         return False
 
