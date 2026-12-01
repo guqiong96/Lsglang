@@ -1271,10 +1271,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         with_bias: bool = False,
         **extra_weight_attrs,
     ):
-        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-        device = torch.cuda.current_device()
-        if isinstance(layer, FusedMoE) and not layer.is_gpu_resident_layer:
-            device = "cpu"
+        from sglang.srt.utils.lk_moe_env import expert_weight_alloc_device
+
+        # Only a GPU-resident FusedMoE allocates on the device; a holder that is not a
+        # FusedMoE keeps framework behaviour, which is its borrowed-weight contract.
+        device = expert_weight_alloc_device(layer)
         self.with_bias = with_bias
 
         # XPU only: the sgl-kernel-xpu grouped GEMM honours the weights' row

@@ -91,11 +91,9 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
-        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-        device = torch.cuda.current_device()
-        if isinstance(layer, FusedMoE) and not layer.is_gpu_resident_layer:
-            device = "cpu"
-            
+        from sglang.srt.utils.lk_moe_env import expert_weight_alloc_device
+
+        device = expert_weight_alloc_device(layer)
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
         params_dtype = torch.float8_e4m3fn
