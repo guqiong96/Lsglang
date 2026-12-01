@@ -1330,6 +1330,21 @@ def _pool_kernel_geometry(H, I, k, caps):
     NGK = next(cand for cand in (16, 8, 4, 2, 1)
                if total_iters % cand == 0
                and k * NB_GATEUP * cand <= 2048)
+    # Instrument only. The row contract is a CONTRACT, not a value: both halves
+    # stage a row in NGK chunks of KS iterations, so any NGK that divides
+    # total_iters is deterministic -- it just names a different number, and the
+    # closed gate's digest does not carry over. It prices one specific question:
+    # the chunk planes are k * NB_GATEUP * NGK rows of fp32 written and read
+    # every layer, so dropping NGK to 1 turns the staging traffic off while
+    # leaving the compensated arithmetic in place. LK_POOL_KERNEL_NGK=0 (the
+    # default) never changes anything.
+    force = int(os.environ.get("LK_POOL_KERNEL_NGK", "0") or 0)
+    if force:
+        if total_iters % force:
+            raise ValueError(
+                f"LK_POOL_KERNEL_NGK={force} does not divide total_iters="
+                f"{total_iters}")
+        NGK = force
     return {"NB_GATEUP": NB_GATEUP, "NB_DOWN": NB_DOWN,
             "NGK": NGK, "KS": total_iters // NGK, "ITERS": ITERS}
 
@@ -1420,6 +1435,50 @@ def _pool_rowmajor_swizzled_addrs(info):
                 [int(v) for v in info["scale_addr"]], rb[1], "rowmajor_swizzled")
     return ([int(v) for v in info["weight_addr"]],
             [int(v) for v in info["scale_addr"]], 0, "native")
+
+
+# ---------------------------------------------------------------------------
+# Pool routing trace (LK_POOL_TRACE=<prefix>): the offline replay tools consume
+# the routed expert IDs, never timings. ONE hook point, _cpu_prefill: every
+# eager decode-shaped batch -- INCLUDING the speculative verify rows -- passes
+# there; capture mode goes to _cpu_decode, where CUDA graphs replay the ids
+# blind, so a capture run must pass --disable-decode-cuda-graph (a host hook
+# never fires inside a captured graph; that is how the first two captures came
+# out 0 bytes). Record: [i32 pool][i32 rows][i32 rpt][rows*k i32 eids].
+# rpt is the rows one REQUEST occupies in this call: a verify batch carries
+# 1+num_draft_tokens rows per request and the pump ledger (verify_pump off)
+# only counts every rpt-th of them -- the replay slices real-token rows with
+# the same rule (moe_v2_cpu_decode.cu picks rows r*rows_per_token).
+# A record where the rows guard failed degrades to rpt=1, never to a lie.
+_LK_POOL_TRACE_FD = None
+
+
+def _lk_pool_trace_record(layer, topk_ids):
+    global _LK_POOL_TRACE_FD
+    path = os.environ.get("LK_POOL_TRACE")
+    if not path:
+        return
+    try:
+        k = topk_ids.shape[-1]
+        rows = topk_ids.numel() // k
+        if rows == 0 or rows > 512:          # prefill input is not the decode ledger
+            return
+        pid = lk_pool_id(str(layer.layer_name))
+        if pid < 0:
+            return
+        if _LK_POOL_TRACE_FD is None:
+            _LK_POOL_TRACE_FD = open(f"{path}.{os.getpid()}", "wb", buffering=0)
+        rpt = 1
+        if not is_draft_layer(layer.model_type):
+            r = layer._draft_tokens_per_req()
+            if r > 1 and rows % r == 0:
+                rpt = r
+        ids = topk_ids.detach().to("cpu", non_blocking=False).reshape(-1).to(torch.int32)
+        import struct
+        _LK_POOL_TRACE_FD.write(struct.pack("<iii", pid, rows, rpt))
+        _LK_POOL_TRACE_FD.write(ids.numpy().tobytes())
+    except Exception:
+        pass                                # a probe never changes what it probes
 
 
 class FusedMoE(torch.nn.Module):
