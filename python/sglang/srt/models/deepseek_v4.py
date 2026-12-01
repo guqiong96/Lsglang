@@ -3,7 +3,6 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
-import os
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -87,6 +86,7 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateList,
     AuxHiddenStatePacker,
     AuxHiddenStates,
+    pack_aux_hidden_states,
 )
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
 from sglang.srt.layers.cp.utils import (
@@ -242,6 +242,10 @@ from sglang.srt.utils import (
     log_info_on_rank0,
 )
 from sglang.srt.utils.common import is_lk_engram_nvme_enabled
+from sglang.srt.utils.common import (
+    is_super_chunk_debug,
+    super_chunk_loop_disabled,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 # NPU-only: bind torch_npu here so _compute_q_b / _forward_prepare can call
@@ -307,7 +311,7 @@ logger = logging.getLogger(__name__)
 
 # One-shot super-chunk diagnostics (which plan the hc path took). Off by
 # default: noise in a production boot log, useful while chasing a layout bug.
-_SC_DEBUG = os.environ.get("LK_SC_DEBUG", "0") not in ("", "0")
+_SC_DEBUG = is_super_chunk_debug()
 
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
 _FP8_WO_A_UE8M0 = _FP8_WO_A_GEMM and DEEPGEMM_SCALE_UE8M0
@@ -358,8 +362,8 @@ def _super_chunk_hc_bounds(forward_batch, rows: int, name: str = "hc"):
     monolithic pass — slicing by a stale plan is never sound. Capture forwards
     never carry a plan (wrapper gate), checked here only as a cheap belt.
 
-    ``name`` only picks the diagnostic off-switch (LK_SC_NO_<NAME>); the plan
-    itself is the wrapper's single token plan, shared by every caller.
+    ``name`` only picks the diagnostic off-switch (LK_SUPER_CHUNK_NO_<NAME>); the
+    plan itself is the wrapper's single token plan, shared by every caller.
     """
     if forward_batch is None or get_is_capture_mode():
         return None
@@ -429,6 +433,10 @@ def _dspark_capture(
         # values.mean(dim=1) where the kernel applies, torch's otherwise.
         collector.capture(mhc_stream_mean(values), owned=True)
         return
+    if not collector.banded:
+        # A CAP-shaped packer: one mean for the whole tensor, into the next
+        collector.capture(mhc_stream_mean(values), owned=True)
+        return
     bounds = _super_chunk_aux_bounds(forward_batch, values.shape[0])
     if bounds is None:
         raise RuntimeError(
@@ -461,7 +469,7 @@ def _super_chunk_attn_plan(forward_batch, rows: int, x_quant=None):
         return None
     if is_in_breakable_cuda_graph():
         return None
-    if os.environ.get("LK_SC_NO_PLAN", "0") not in ("", "0"):
+    if super_chunk_loop_disabled("plan"):
         # Diagnostic: keep the attention wrapper's own sub-chunk loop but run
         # this model's projection/compressor loops monolithically, to tell the
         # two layers apart.
@@ -4174,13 +4182,13 @@ def _finalize_dspark_aux(
     """
     if not isinstance(aux, AuxHiddenStatePacker):
         # The list path a forward without a super-chunk plan takes: one tensor
-        # per capture, so the scatter runs per capture.
+        # per capture. Pack it into the same [tokens, K * hidden] payload a
+        packed = pack_aux_hidden_states(aux)
         if not cuda_cp_tail:
-            return aux
-        return [
-            _scatter_tail_rows(tail=tail, rows=a, num_tokens=num_tokens, zero=True)
-            for a in aux
-        ]
+            return packed
+        return _scatter_tail_rows(
+            tail=tail, rows=packed, num_tokens=num_tokens, zero=True
+        )
     packed = aux.finalize()
     if not cuda_cp_tail:
         return packed
@@ -4392,6 +4400,8 @@ class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level default for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
+    # Same reason: the bounded-replay decision (_builds_late_layer_tail) is asked
+    late_layer_start: Optional[int] = None
 
     def __init__(
         self,
@@ -4401,6 +4411,11 @@ class DeepseekV4Model(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        # Whether the pre-engram vision select can fire at all. Decided here rather
+        self._vision_engram_select_ok = bool(
+            getattr(config, "model_type", None) == "deepseek_v41"
+            and getattr(config, "vision_n_layers", 0) > 0
+        )
         self.pp_group = get_parallel().pp_group
         self.hidden_size = config.hidden_size
         if self.pp_group.is_first_rank:
@@ -4639,9 +4654,9 @@ class DeepseekV4Model(nn.Module):
         # The vision select below needs the pre-engram rows. A text prompt in a
         # vision-capable model has no image token, so skip both the select and
         # the second CAP-wide buffer (checked once per eager extend forward).
-        vision_engram_select = (
-            self.config.model_type == "deepseek_v41" and self.config.vision_n_layers > 0
-        )
+        # The capability comes from the checkpoint and was decided in __init__; the
+        # getattr only covers stand-ins that never ran it, which have no vision select.
+        vision_engram_select = getattr(self, "_vision_engram_select_ok", False)
         engram_has_images = None
         if (
             vision_engram_select

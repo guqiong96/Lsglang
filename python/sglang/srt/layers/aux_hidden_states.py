@@ -25,6 +25,27 @@ class AuxHiddenStateList(list):
         """
         self.append(hidden if owned else hidden.clone())
 
+    def slot(
+        self, like: torch.Tensor, *, rows: Optional[Tuple[int, int]] = None
+    ) -> torch.Tensor:
+        """The list form of AuxHiddenStatePacker.slot: hand back a private tensor
+        shaped like ``like`` for the producer to write in place.
+
+        Producers that fill their destination through ``slot`` (the DSPARK tap
+        does) must not care which accumulator they were given: the packer writes
+        into its packed buffer, the list allocates one tensor per capture. Same
+        bytes either way; the list is the cheap form when the capture rows are a
+        fraction of the batch (see deepseek_v4._dspark_capture).
+        """
+        if rows is not None:
+            raise ValueError(
+                "AuxHiddenStateList cannot take a capture in row bands; a banded "
+                "producer needs an AuxHiddenStatePacker built with rows=CAP"
+            )
+        fresh = torch.empty_like(like)
+        self.append(fresh)  # already private storage, so nothing to clone
+        return fresh
+
 
 class AuxHiddenStatePacker:
     """Drop-in for the ``[]`` a model collects Eagle3/DFlash captures into.
@@ -175,6 +196,13 @@ class AuxHiddenStatePacker:
         if self._rows is None:
             return self._idx
         return self._col + (1 if self._filled == self._rows else 0)
+
+    @property
+    def banded(self) -> bool:
+        """Whether captures arrive in row bands (built with ``rows=CAP``, i.e. the
+        model runs its forward inside the super-chunk inner loop), or one whole
+        CAP-shaped tensor at a time."""
+        return self._rows is not None
 
     def __len__(self) -> int:
         return self._captures_done()
