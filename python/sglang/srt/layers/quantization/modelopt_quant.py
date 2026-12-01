@@ -3638,7 +3638,17 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
 
 def _diag_missing_g1_scale_c(layer):
-    sc = layer.w2_input_scale_quant * layer.g1_alphas
+    """g1_scale_c is produced by the TRT-LLM prep step. A layer that reaches apply()
+    without it is rebuilt from the two terms it is made of; when even those are gone,
+    the error has to name the field the prep step failed to produce -- that is the one
+    thing a caller can act on, and it is what upstream's own case pins."""
+    try:
+        sc = layer.w2_input_scale_quant * layer.g1_alphas
+    except AttributeError as exc:
+        raise AttributeError(
+            "g1_scale_c is missing: the TRT-LLM MoE weight preparation did not run on "
+            f"this layer, and its inputs are missing as well ({exc})"
+        ) from exc
     from sglang.srt.layers.utils import copy_or_rebind_param
     copy_or_rebind_param(layer, "g1_scale_c", sc.to(torch.float32))
     return layer.g1_scale_c.data
