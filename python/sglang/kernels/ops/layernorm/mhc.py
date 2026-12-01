@@ -1332,13 +1332,36 @@ def mhc_post(
     residual: torch.Tensor,
     post_layer_mix: torch.Tensor,
     comb_res_mix: torch.Tensor,
+    *,
+    residual_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """``out[i] = post[i] * x + sum_j comb[j][i] * residual[j]``.
+
+    ``residual_out`` may be ``residual`` itself: the kernel copies one residual
+    tile into shared memory and only then writes that same tile of the output,
+    so every tile it overwrites has already been read. Without it each call
+    allocates another ``[rows, hc, hidden]`` bf16 buffer -- 42 MiB at the
+    1024-row prefill sub-chunk, 402 MiB for a whole 10k-row extend. The fused
+    prefill boundary writes in place for exactly this reason, but it only exists
+    on Blackwell; every other device keeps this path.
+    """
     if is_dsa_prefill_cp_interleave():
         x = strict_contiguous(x)
         residual = strict_contiguous(residual)
         post_layer_mix = strict_contiguous(post_layer_mix)
         comb_res_mix = strict_contiguous(comb_res_mix)
-    out = torch.empty_like(residual)
+    if residual_out is None:
+        out = torch.empty_like(residual)
+    else:
+        assert residual_out.shape == residual.shape, (
+            f"residual_out has shape {tuple(residual_out.shape)}, expected "
+            f"{tuple(residual.shape)}"
+        )
+        # A shard view is legitimate and may be strided; the kernel addresses rows
+        # directly, so that one allocates instead. Still correct, just not free.
+        out = (
+            residual_out if residual_out.is_contiguous() else torch.empty_like(residual)
+        )
     hidden_size = residual.shape[-1]
     # Small batches need more parallelism than one CTA per token.
     num_h_blocks = (

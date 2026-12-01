@@ -637,8 +637,16 @@ def post(
     residual: torch.Tensor,
     post_mix: torch.Tensor,
     comb: torch.Tensor,
+    *,
+    residual_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``R'[i] = post[i] * x + sum_j comb[j][i] * R[j]``, by whichever kernel fits."""
+    """``R'[i] = post[i] * x + sum_j comb[j][i] * R[j]``, by whichever kernel fits.
+
+    ``residual_out`` asks the kernel to write its result over that buffer instead
+    of allocating one; pass ``residual`` when the combine is its last reader.
+    A branch that cannot honour it returns a fresh tensor, so callers must still
+    use the return value.
+    """
     if x.shape[0] == 0:
         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
 
@@ -660,9 +668,12 @@ def post(
     if plan is not None:
         for lo, hi, _child_fb in plan:
             tok = slice(lo, hi)
-            residual[tok].copy_(
-                post(cfg, x[tok], residual[tok], post_mix[tok], comb[tok])
+            view = residual[tok]
+            updated = post(
+                cfg, x[tok], view, post_mix[tok], comb[tok], residual_out=view
             )
+            if updated is not view:
+                view.copy_(updated)
         global _SC_POST_LOGGED
         if _SC_DEBUG and not _SC_POST_LOGGED:
             _SC_POST_LOGGED = True
@@ -719,7 +730,7 @@ def post(
 
         from sglang.kernels.ops.layernorm.mhc import mhc_post
 
-        return mhc_post(x, residual, post_mix, comb)
+        return mhc_post(x, residual, post_mix, comb, residual_out=residual_out)
 
     if _is_hip:
         from aiter.ops.mhc import mhc_post
@@ -916,7 +927,13 @@ def _post_fusion(
             residual_out=residual,
         )
         return HcState(updated, pre, HcNormed(normalized))
-    return HcState(post(cfg, y, residual, post_mix, comb), pre)
+    # The combine is residual's last reader here (HcState.release only drops
+    # references), so let the kernel overwrite it instead of paying a second
+    # [tokens, 4, 5120] copy at every boundary -- the same contract the fused
+    # Blackwell branch above relies on.
+    return HcState(
+        post(cfg, y, residual, post_mix, comb, residual_out=residual), pre
+    )
 
 
 def run_attn_post(
