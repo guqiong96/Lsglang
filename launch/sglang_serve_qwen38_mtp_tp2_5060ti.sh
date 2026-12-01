@@ -24,6 +24,28 @@ fi
 # 2026-11-15: that is exactly the allocation that killed the server at
 # --mem-fraction-static 0.82 (OOM with 544 MiB free), so the gate could not run at
 # all. 256 rows is 242 MiB and the numbers are unchanged -- it is a staging size.
+#
+# LK_GPU_PREFILL_ENGINE=cutlass: the flashinfer SM12x tier combines its top-k rows
+# with an unguarded fp32 atomic_add in its second GEMM, so the last bits follow the
+# order the expert tiles arrive in -- the same prompt on the same idle server is not
+# byte-reproducible (top_k 10 moved 33 of 1024 rows across two identical launches;
+# top_k 1, which has no combine and therefore no atomic, was byte-identical and
+# launch-order independent: ledger S227/S230). cutlass combines in a fixed order,
+# and on it this recipe's gate (32000 prompt / 1024 generated, temperature 0, CUDA
+# graphs on) is bit-identical run alone and run beside a neighbour: nine executions
+# over seven boots (S232/S233/S236/S237/S238/S239). This undoes the cutlass part of
+# 5d3985b429, which reverted 0a8db3de9f for routing around a bug instead of fixing
+# it. The bugs behind the other three reverted knobs now have root fixes: the two
+# expert halves can sum in a fixed order and join in fp64 with one rounding
+# (that compensation is off by default), the mailbox row loop reads
+# each row's own bytes whatever the batch width (lk_moe), and the trtllm sparse
+# kernel's KV split stops depending on how many rows shared the step
+# (SGLANG_QSA_TRTLLM_MIN_ROWS, default 12).
+#
+# Do not put a comment line inside the env chain below: a line ending in `\` joins
+# with the next before comments are parsed, so a `#` there ENDS the command and
+# sglang starts without every assignment above it -- it then lands on a 3090 by
+# default device order and OOMs during weight load (hit twice, 2026-11-28).
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 GLIBC_TUNABLES=glibc.malloc.thp_enabled=0 \
@@ -36,7 +58,7 @@ LK_THREADS=48 \
 OMP_NUM_THREADS=1 \
 LK_THREAD_BINDING=NUMA_NODE \
 LK_GPU_PREFILL_MIN_TOKENS=1024 \
-LK_GPU_PREFILL_ENGINE=flashinfer \
+LK_GPU_PREFILL_ENGINE=cutlass \
 LK_GPU_PREFILL_QUANT=w4a4 \
 LK_GPU_PREFILL_SUB_M=32768 \
 LK_GPU_PREFILL_D_SLOTS=16384 \
