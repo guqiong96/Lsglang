@@ -8,47 +8,40 @@ checkpoint cannot be named (`_select_finished_checkpoint -> None`) lands here.
 Needs the unified-cache fixture (CUDA), but no serving process.
 """
 
-import importlib.util
-from pathlib import Path
+import sys
 from array import array
 from unittest import mock
 
 import pytest
 import torch
 
+from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-import sys
+from sglang.test.kits.unified_radix_cache.config import CacheConfig
+from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-PATH = str(Path(__file__).with_name("test_unified_radix_cache_unittest.py"))
-
-
-@pytest.fixture(scope="module")
-def uc():
-    spec = importlib.util.spec_from_file_location("uc", PATH)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="cache fixture needs CUDA")
-def test_zero_cache_len_skips_the_insert(uc):
-    CT = uc.ComponentType
-    cfg = uc.CacheConfig(
+def test_zero_cache_len_skips_the_insert():
+    CT = ComponentType
+    cfg = CacheConfig(
         components=(CT.FULL, CT.MAMBA),
         mamba_cache_size=11,
         enable_mamba_extra_buffer=True,
         kv_size=8192,
         max_context_len=4096,
     )
-    cache, alloc, rtp = uc.build_fixture(cfg)
+    cache, alloc, rtp = build_fixture(cfg)
 
-    req = uc.Req(
+    req = Req(
         rid="zero",
         origin_input_text="",
         origin_input_ids=array("q", list(range(1, 257))),
-        sampling_params=uc.SamplingParams(temperature=0, max_new_tokens=1),
+        sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
     )
     rtp.alloc([req])
     tokens = list(range(1, 257))

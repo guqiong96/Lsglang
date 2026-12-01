@@ -27,6 +27,7 @@ Run: python -m unittest -v test_dsv4_thinking_history
 """
 
 import importlib.util
+import os
 import unittest
 
 from sglang.srt.parser import deepseek_recipe_renderer as renderer
@@ -50,7 +51,19 @@ def _recipe_available() -> bool:
 
 
 def _tokenizer_file():
-    """The V4.1 tokenizer; only outside CI does an unreachable Hub skip the test."""
+    """The V4.1 tokenizer; only outside CI does an unreachable Hub skip the test.
+
+    SGLANG_TEST_TOKENIZER_JSON points at a local tokenizer.json for machines that
+    hold the checkpoint on disk and cannot reach the Hub -- without it this test
+    silently skips there, and a skipped test is the reason the call below was
+    written against an API the package never had.
+    """
+    local = os.environ.get("SGLANG_TEST_TOKENIZER_JSON")
+    if local:
+        if not os.path.exists(local):
+            raise unittest.SkipTest(f"SGLANG_TEST_TOKENIZER_JSON={local} does not exist")
+        return local
+
     from huggingface_hub import hf_hub_download
 
     try:
@@ -100,33 +113,96 @@ class TestRecipeEncodesThinkingTurns(CustomTestCase):
     """The real thing, when the renderer and the tokenizer are installed."""
 
     def _encode(self, recipe, messages):
-        return recipe.encode_conversation(messages, thinking_mode=True)
+        """The real entry point: `encode` takes the request body `pre_normalize`
+        produced, and the thinking flag lives in that body. (This line used to
+        call `encode_conversation(messages, thinking_mode=True)`, an API the
+        package never had -- it was written against the in-tree encoder upstream
+        deleted in e22a530859, and went unnoticed because the test skipped on
+        every machine that lacked the package.)"""
+        return recipe.encode({"messages": messages, "thinking": True})
 
-    def test_second_turn_contains_the_first(self):
+    def _recipe(self):
         if not _recipe_available():
             raise unittest.SkipTest(
                 "the deepseek-recipe package is not installed; V4/V4.1 prompts are"
                 " rendered by it since upstream e22a530859"
             )
-
         from tokenizers import Tokenizer
 
-        recipe = renderer.DeepSeekRecipe(
-            "dsv41", Tokenizer.from_file(_tokenizer_file())
+        return renderer.DeepSeekRecipe("dsv41", Tokenizer.from_file(_tokenizer_file()))
+
+    def test_second_turn_contains_the_first(self):
+        """The prefix property the radix cache needs, on real V4.1 ids."""
+        recipe = self._recipe()
+        assistant = {
+            "role": "assistant",
+            "content": ANSWER,
+            "reasoning_content": REASONING,
+        }
+        # What turn 1 leaves in the tree is its prompt with the answer replayed as
+        turn1_gen = self._encode(recipe, [SYSTEM, U1])
+        turn1_stored = self._encode(recipe, [SYSTEM, U1, assistant])[:-2]
+        second = self._encode(recipe, [SYSTEM, U1, assistant, U2])
+
+        self.assertEqual(
+            self._encode(recipe, [SYSTEM, U1, assistant])[-2:],
+            turn1_gen[-2:],
+            "the tail being cut off is the assistant opener plus the open thinking "
+            "marker -- if that changes, the -2 above is wrong",
         )
-        first = self._encode(recipe, [SYSTEM, U1])
-        second = self._encode(
+        self.assertTrue(
+            second[: len(turn1_stored)] == turn1_stored,
+            "turn 2's ids must start with the ids turn 1 put in the tree",
+        )
+        self.assertTrue(
+            second[: len(turn1_gen) - 1] == turn1_gen[:-1],
+            "turn 2 must share everything before turn 1's generation marker",
+        )
+        # Non-vacuous: the assertion above is about positions, so prove the ids do
+        # change when the replayed text changes.
+        other = self._encode(
+            recipe, [SYSTEM, U1, {"role": "assistant", "content": "Nine."}, U2]
+        )[:-2]
+        self.assertNotEqual(other[: len(turn1_stored)], turn1_stored)
+
+    def test_history_reasoning_is_not_rendered_by_the_recipe(self):
+        """MEASURED, 2026-11-20, deepseek-recipe 0.2.0: the reasoning of a replayed
+        assistant turn does not reach the prompt at all.
+
+        sglang's own part is correct -- `pre_normalize` hands the package the message
+        with `reasoning_content` intact (pinned by
+        TestRecipePayloadKeepsReasoning above), but `recipe.ChatCompletionRequest(...).
+        convert(...)` renders the turn as content only: identical ids with and without
+        the field, and the reasoning text absent from the decoded prompt. The cache
+        property above therefore holds trivially here (both turns render the same ids),
+        and the reasoning-replay bug this fork fixed in the in-tree encoder is not
+        reachable from this repository any more -- it is a property of the external
+        package (upstream e22a530859 moved the rendering out).
+
+        Pinned as a test rather than a comment because it is the kind of thing that
+        silently changes with a recipe version bump: when a version DOES render it, the
+        first assertion below fails and the property test above starts meaning more.
+        """
+        recipe = self._recipe()
+        with_r = self._encode(
             recipe,
             [SYSTEM, U1, {"role": "assistant", "content": ANSWER, "reasoning_content": REASONING}, U2],
         )
-        self.assertTrue(
-            second[: len(first)] == first,
-            "turn 2's ids must start with turn 1's ids",
-        )
-        control = self._encode(
+        without_r = self._encode(
             recipe, [SYSTEM, U1, {"role": "assistant", "content": ANSWER}, U2]
         )
-        self.assertNotEqual(second, control, "nothing was rendered from the reasoning")
+        self.assertEqual(
+            with_r, without_r,
+            "deepseek-recipe now renders replayed reasoning: re-check the prefix test "
+            "above -- it stops being trivial and must compare the reasoning too",
+        )
+        # Control: the same body with different ANSWER text does change the ids, so the
+        # equality above is about the reasoning field and not a dead encoder.
+        different = self._encode(
+            recipe,
+            [SYSTEM, U1, {"role": "assistant", "content": ANSWER + " Approximately."}, U2],
+        )
+        self.assertNotEqual(without_r, different)
 
 
 if __name__ == "__main__":

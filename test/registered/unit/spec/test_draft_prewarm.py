@@ -24,6 +24,9 @@ from unittest import mock
 import torch
 
 from sglang.srt.speculative import eagle_worker_common as common
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 class TestCoverageSet(unittest.TestCase):
@@ -149,10 +152,11 @@ class TestServedPathUsesTheSameLauncher(unittest.TestCase):
         return found
 
     def test_the_kernel_is_launched_in_exactly_one_place(self):
+        # Upstream moved the Triton launch of this kernel behind the platform
         launches = [
             n
             for name, n in self._kernel_launches(self.tree)
-            if name == "assign_draft_cache_locs_contiguous"
+            if name.startswith("assign_draft_cache_locs_contiguous")
         ]
         self.assertEqual(
             len(launches),

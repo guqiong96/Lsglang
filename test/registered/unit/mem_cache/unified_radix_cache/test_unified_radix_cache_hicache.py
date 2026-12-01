@@ -675,10 +675,22 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
             node_host_value(cache, node, ComponentType.SWA),
             "SWA KV demoted to host, not dropped",
         )
+        # "The full prefix stays servable" is a claim about the Full KV, and it is
         self.assertEqual(
-            m.device_prefix_len + m.host_hit_length,
+            m.full_kv_hit_length,
             len(seq_a),
             "the full prefix stays servable",
+        )
+        self.assertEqual(
+            cache.full_load_back_tokens(node),
+            0,
+            "nothing here needs an H2D: the tail is Full-resident",
+        )
+        self.assertEqual(
+            m.host_hit_length,
+            m.full_kv_hit_length,
+            "the coverage counts the resident tail too, or the admission would "
+            "charge device rows for tokens it already holds",
         )
         self.assertGreaterEqual(
             m.window_host_hit_lengths.get(
@@ -891,6 +903,8 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
                 tokens = self._match_tokens_for_chain(cache, chain)
                 self._backup_node(cache, chain[-1])
                 host_tail, swa_host = 0, 0
+                full_host_tail = 0
+                resident_and_backed = 0
                 if victim is not None:
                     self._evict_device_component(
                         cache, chain[victim], ComponentType.SWA
@@ -898,9 +912,38 @@ class UnifiedRadixCacheHiCacheSuite(UnifiedRadixCacheHiCacheFixtures):
                 if name == "tombstone_in_window":
                     host_tail = sum(node_key_length(cache, n) for n in chain[victim:])
                     swa_host = node_key_length(cache, chain[victim])
+                    # The device match still stops at the tombstone, which is what
+                    for n in chain[victim:]:
+                        device = node_device_value(cache, n, ComponentType.FULL)
+                        host = node_host_value(cache, n, ComponentType.FULL)
+                        if host is None:
+                            continue
+                        if device is None:
+                            full_host_tail += len(host)
+                        else:
+                            resident_and_backed += len(host)
                 result = match_prefix(cache, tokens)
                 self.assertEqual(result.device_prefix_len, len(tokens) - host_tail)
-                self.assertEqual(result.host_hit_length, host_tail)
+                if name == "tombstone_in_window":
+                    self.assertGreater(
+                        resident_and_backed,
+                        0,
+                        "the tail has to really be resident-and-host-backed, or "
+                        "the promise assertion below tests nothing",
+                    )
+                self.assertEqual(
+                    result.host_hit_length,
+                    full_host_tail + resident_and_backed,
+                    "host_hit_length is the coverage the admission prices: every node "
+                    "with a host copy, resident device value or not",
+                )
+                if name == "tombstone_in_window":
+                    # The all-or-none guard's own yardstick. Counting a resident node's
+                    self.assertEqual(
+                        cache.full_load_back_tokens(result.best_match_node),
+                        full_host_tail,
+                        "the H2D is the device-evicted run, not the coverage",
+                    )
                 self.assertEqual(
                     result.window_host_hit_lengths.get(
                         cache.window_sub_pool_of_slot(ComponentType.SWA), 0

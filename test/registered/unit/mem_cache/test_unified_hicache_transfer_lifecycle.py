@@ -156,10 +156,21 @@ class _Rows:
         )
 
 
-class _Stream:
-    """Stands in for `torch.cuda.current_stream()` and records what it waits on."""
+# Event.record() and Tensor.record_stream() type-check the stream they are given,
+# so a two-method stand-in is rejected as soon as CUDA is visible.
+_STREAM_BASE = torch.cuda.Stream if torch.cuda.is_available() else object
+
+
+class _Stream(_STREAM_BASE):
+    """Stands in for `torch.cuda.current_stream()` and records what it waits on.
+
+    The waits are only logged, never performed: what these cases ask is which stream
+    the cache believed it was on, not what CUDA was told to do.
+    """
 
     def __init__(self, log: list):
+        if _STREAM_BASE is not object:
+            super().__init__()
         self.log = log
 
     def wait_event(self, event) -> None:

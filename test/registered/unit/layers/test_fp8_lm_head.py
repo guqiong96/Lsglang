@@ -26,8 +26,11 @@ class _Head(torch.nn.Module):
     def __init__(self, n: int, k: int, dtype: torch.dtype):
         super().__init__()
         g = torch.Generator().manual_seed(0)
+        # device is spelled out on purpose: some neighbours in this suite call
         self.weight = torch.nn.Parameter(
-            torch.randn(n, k, generator=g, dtype=torch.float32).to(dtype).cuda(),
+            torch.randn(n, k, generator=g, dtype=torch.float32, device="cpu")
+            .to(dtype)
+            .cuda(),
             requires_grad=False,
         )
 

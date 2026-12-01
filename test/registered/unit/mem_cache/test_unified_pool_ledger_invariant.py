@@ -37,11 +37,13 @@ from sglang.srt.mem_cache.base_prefix_cache import (
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -155,7 +157,10 @@ class TestUnifiedPoolLedger(unittest.TestCase):
                 req_to_token_pool=None,
                 token_to_kv_pool_allocator=alloc,
                 page_size=1,
-                tree_components=(ComponentType.FULL, ComponentType.SWA),
+                # Upstream moved the component list into typed tree slots
+                tree_slots=tree_slots_of(
+                    (ComponentType.FULL, ComponentType.SWA), window=self.window
+                ),
                 sliding_window_size=self.window,
                 decoder_swa_bounded_replay=True,
                 # The python core owns the counter dicts this file reads (and the
@@ -231,9 +236,11 @@ class TestUnifiedPoolLedger(unittest.TestCase):
         # have to be credited or the pool reads over-full right afterwards.
         cache, alloc = self._cache()
         self._insert(cache, alloc, range(8))
-        cache.evict_for_alloc(EvictParams(num_tokens=4))
+        # evict_for_alloc takes what an allocation will TAKE (KVDemand), not
+        # what to evict (EvictParams) -- upstream's split.
+        cache.evict_for_alloc(KVDemand(full_tokens=4))
         self._check(cache, alloc, "evict_for_alloc")
-        cache.evict_for_alloc(EvictParams(num_tokens=4))
+        cache.evict_for_alloc(KVDemand(full_tokens=4))
         self._check(cache, alloc, "evict_for_alloc (drained)")
 
     def test_backup_to_host_and_load_back_conserve(self):

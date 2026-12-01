@@ -31,7 +31,9 @@ class _Req:
     owner_list = None
 
     def __init__(self, holds_row):
-        self.kv = SimpleNamespace(holds_kv=holds_row)
+        # The scheduler asks the KV record for BOTH resources it can hold; this
+        # fixture only exercises the row, so the mamba state reads as not held.
+        self.kv = SimpleNamespace(holds_kv=holds_row, holds_mamba=False)
         self.beam_group = None
         self.token_indices_to_pool = None
 
@@ -101,7 +103,10 @@ class TestHeldRowAdmission(CustomTestCase):
         s.request_retirer = None
         s.page_size = 1
         s.tree_cache = SimpleNamespace(
-            buffer_pipeline=None, storage_prefetch_retries=None
+            buffer_pipeline=None,
+            storage_prefetch_retries=None,
+            # Matches s.is_hybrid_swa = False below; schedule_batch asks the cache.
+            supports_swa=lambda: False,
         )
         s.token_to_kv_pool_allocator = SimpleNamespace(
             state_slots=None, pools_share_memory=False

@@ -434,6 +434,8 @@ class TestShardedFullPoolInvariant(CustomTestCase):
         self.assertEqual(checker._get_total_uncached_sizes(), (self.PAGE_SIZE, {}))
         with (
             envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.override(1),
+            # Whether a reported LEAK raises is keyed on the strict-IDLE switch
+            envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE.override(True),
             self.assertRaisesRegex(StateCheckError, "Full Pool Mem Leak Detected"),
         ):
             checker.run(CheckPhase.BUSY, MagicMock())

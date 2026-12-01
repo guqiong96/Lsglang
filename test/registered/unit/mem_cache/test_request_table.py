@@ -34,6 +34,8 @@ class _Kv:
     def __init__(self):
         self.req_pool_idx = None
         self.kv_allocated_len = 1
+        # The fork's deferred mamba track-slot clear queues the recycled slot on
+        self.mamba_slot_clear_queue = None
 
     @property
     def holds_kv(self):

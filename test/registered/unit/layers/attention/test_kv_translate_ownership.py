@@ -36,6 +36,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 from sglang.srt.layers.attention.minimax_sparse_backend import (
     MiniMaxHybridAttnBackend,
 )
+from sglang.srt.layers.attention.super_chunk_backend import SuperChunkAttnBackend
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
@@ -126,6 +127,8 @@ class _Inner(AttentionBackend):
         self.token_to_kv_pool = None
         self.req_to_token_pool = None
         self.needs_cpu_seq_lens = False
+        # SuperChunkAttnBackend reads these two off its inner.
+        self.kv_index_translator = None
         self.max_context_len = 8
         self.dense_layer_ids = []
 
@@ -163,6 +166,7 @@ def _build_wrappers(runner_ids):
             carrier, _Inner(), [0]
         ),
         "MiniMaxHybridAttnBackend": MiniMaxHybridAttnBackend(carrier, _Inner(), [0]),
+        "SuperChunkAttnBackend": SuperChunkAttnBackend(carrier, 4),
         "TboAttnBackend": TboAttnBackend(carrier, [_Inner()]),
     }
 
@@ -205,6 +209,7 @@ def _variant_wrappers(owner, other):
         "HybridLinearAttnBackend": HybridLinearAttnBackend(owner, other, [0]),
         "ShortConvHybridAttnBackend": ShortConvHybridAttnBackend(owner, other, [0]),
         "MiniMaxHybridAttnBackend": MiniMaxHybridAttnBackend(owner, other, [0]),
+        "SuperChunkAttnBackend": SuperChunkAttnBackend(owner, 4),
         "TboAttnBackend": TboAttnBackend(owner, [other, other]),
         "DotsSWAMLAAttnBackend": DotsSWAMLAAttnBackend(other),
         "DotsHybridAttnBackend": DotsHybridAttnBackend(other, other),
