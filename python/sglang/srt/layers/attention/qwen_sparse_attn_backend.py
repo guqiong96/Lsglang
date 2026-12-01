@@ -7,6 +7,7 @@ linear-attention layers continue to use GDN.
 from __future__ import annotations
 
 import logging
+import os
 import math
 from copy import copy
 from functools import lru_cache
@@ -62,9 +63,20 @@ from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_spec, get_stream
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip, is_npu, is_sm100_supported, is_sm120
 
 logger = logging.getLogger(__name__)
+
+# Optional KV/selection probe (LK_KV_PROBE); a no-op unless the knob is set.
+try:
+    from sglang.srt.layers.attention.lk_kv_probe import lk_kv_probe_qsa as _KV_PROBE
+except Exception as _e:                         # pragma: no cover
+    _KV_PROBE = None
+    if os.environ.get("LK_KV_PROBE"):
+        raise RuntimeError("LK_KV_PROBE is set but the QSA-side KV probe failed to "
+                           "import (%r): refusing to run a probe run that probes "
+                           "nothing" % (_e,)) from _e
 
 _is_npu = is_npu()
 
@@ -102,6 +114,41 @@ def _npu_sparse_attention(
     k_cache = _flatten_qsa_kv_cache(k_cache, "k_cache")
     v_cache = _flatten_qsa_kv_cache(v_cache, "v_cache")
     return sparse_attention(q, k_cache, v_cache, token_slots, softmax_scale)
+
+
+def _pad_trtllm_rows(query, tables, counts, page, min_rows):
+    """Run trtllm-gen's sparse decode at a fixed row count, whatever the batch is.
+
+    The kernel splits each row's KV axis across CTAs and reduces the partial
+    results in the order that split produces, and it sizes the split from the ROW
+    COUNT of the call -- so a row's output depends on how many other rows shared
+    the step. That is the whole batch-context bug, in one call. Measured at this
+    model's geometry (24 query heads, 2 kv heads, head dim 256, page 64, 2051
+    positions per row) on this box's 36 SMs, row 0 against itself:
+
+        rows      1 = 2    3      4     5 = 6    7 = 8    12..64
+        differ      0    3116   3580    3673     3723     3600 (all one group)
+
+    out of its 6144 bf16 elements, with the control that running the identical
+    call twice is bit-identical and that changing a real row does change it. The
+    groups say the split stops shrinking at 12 rows here, and padding every call
+    into that stable range makes one row alone give the bits it gives inside a
+    two- or four-row batch -- measured, with the padded rows' lengths varied
+    (64/256/1024/2051 tokens) and their content rewritten, 0 differing, and the
+    control that the neighbour's own row does move.
+
+    The padding rows read one page of row 0's own KV, an address every call
+    already owns, so no new memory and no out-of-range page index is involved.
+    ``min_rows`` 0 -- the default -- returns its arguments untouched.
+    """
+    rows = query.shape[0]
+    if min_rows <= rows:
+        return rows, query, tables, counts
+    extra = min_rows - rows
+    query = torch.cat([query, query.new_zeros((extra,) + tuple(query.shape[1:]))])
+    tables = torch.cat([tables, tables[:1].expand(extra, tables.shape[1])], 0)
+    counts = torch.cat([counts, counts.new_full((extra,), page)], 0)
+    return min_rows, query, tables, counts
 
 
 @lru_cache(maxsize=1)
@@ -1699,6 +1746,8 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
+        if _KV_PROBE:
+            _KV_PROBE(self, layer, forward_batch, topk_indices)
         if getattr(
             forward_batch, "attn_cp_metadata", None
         ) is not None and is_cp_active(forward_batch):
@@ -2128,28 +2177,35 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
 
-        key = (batch, q.shape[1], device)
+        # One numeric point for every batch width, or none of them: see
+        # _pad_trtllm_rows. The record ring blamed the first full-attention layer
+        # of the long request's step 0, and this kernel runs in those layers only.
+        query = q.contiguous()
+        rows, query, tables, counts = _pad_trtllm_rows(
+            query, block_tables, valid_counts, page,
+            envs.SGLANG_QSA_TRTLLM_MIN_ROWS.get())
+        key = (rows, query.shape[1], device)
         if key not in self._trtllm_counters:
             size = get_trtllm_gen_multi_ctas_kv_counter_bytes(
-                batch,
-                q.shape[1],
+                rows,
+                query.shape[1],
                 torch.cuda.get_device_properties(device).multi_processor_count,
             )
             self._trtllm_counters[key] = torch.zeros(
                 size, dtype=torch.uint8, device=device
             )
         output = trtllm_decode(
-            query=q.contiguous(),
+            query=query,
             kv_cache=(kc, vc),
             workspace_buffer=self._trtllm_workspace,
-            block_tables=block_tables,
-            seq_lens=valid_counts,
+            block_tables=tables,
+            seq_lens=counts,
             max_seq_len=stride,
             bmm1_scale=layer.scaling,
             bmm2_scale=1.0,
             multi_ctas_kv_counter_buffer=self._trtllm_counters[key],
         )
-        return output.reshape(q.shape[0], -1)
+        return output[: q.shape[0]].reshape(q.shape[0], -1)
 
     def forward_decode(
         self,
@@ -2164,6 +2220,8 @@ class QwenSparseAttnBackend(AttentionBackend):
     ) -> torch.Tensor:
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
+        if _KV_PROBE:
+            _KV_PROBE(self, layer, forward_batch, topk_indices)
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
                 q, k, v, layer, forward_batch, topk_indices

@@ -338,6 +338,24 @@ class Envs:
     SGLANG_QSA_SORT_TOPK = EnvBool(True)
     # Sorting fixes the output ORDER only: the CUDA kernels fill the threshold
     SGLANG_QSA_DETERMINISTIC_TOPK = EnvBool(True)
+    # trtllm-gen, the kernel the QSA sparse attention calls on SM100/SM120, takes
+    # the number of CTAs that split a row's KV axis from the ROW COUNT of the call,
+    # and that split is the order in which the row's partial results are reduced:
+    # a row's output therefore depends on how many other rows shared the step.
+    # Measured at this model's geometry (24 query heads, 2 kv heads, head dim 256,
+    # page 64, 2051 positions per row) on a 36-SM card -- row 0 alone against
+    # itself at 3, 4, 5-6 and 7+ rows differs in 3116, 3580, 3673 and 3723 of its
+    # 6144 bf16 elements, while every width from 12 up agrees with every other.
+    # Padding each call up to a row count in that stable range removes it: padded
+    # to 12 rows, one row alone gives the bits it gives inside a two- or four-row
+    # batch, and the padded rows' lengths and contents do not matter (both
+    # measured, with the control that changing a real row does change it).
+    # The cost is that a small batch runs the kernel over 12 rows instead of its
+    # own 1-2; the padded rows read row 0's own pages, so they add no numbers.
+    # 12 is the default. 0 leaves every call exactly as it was, and reopens this:
+    # a 32000-token greedy question then forks from the run with a neighbour at
+    # generated token #1 (ledger S229).
+    SGLANG_QSA_TRTLLM_MIN_ROWS = EnvInt(12)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
