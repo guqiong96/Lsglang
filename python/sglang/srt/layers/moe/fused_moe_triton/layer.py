@@ -125,13 +125,908 @@ if is_lk_moe_feature_enabled():
         from lk_moe._hybrid_gemv_16b import moe_gateup_16, moe_down_16
     except ImportError:          # old wheel: no 16-bit pool GEMV at all
         moe_gateup_16 = moe_down_16 = None
+    # A wheel older than the split-free join has no join kernel and no lane
+    # output on reduce_down; _pool_lane_join() declines for those.
+    try:
+        from lk_moe._hybrid_gemv_kernel import join_split
+    except ImportError:
+        join_split = None
 else:
     logger.debug(
         "lk_moe hybrid MoE path disabled (LK_MOE_HYBRID_ENABLED not set); "
         "using the regular fused MoE implementation"
     )
 
+# Row contract: the host gemv sums a row in the same stages the decode kernel
+# does (tile -> split-K chunk -> chunk sum), each stage a compensated sum, so a
+# row is the same bits whichever half computes it. Which half owns an expert
+# follows the DMA completion order of the H2D copies, so without this a row that
+# happens to land on both halves is not reproducible: measured on this model, a
+# 32000-token question with a neighbour running alongside forked from the
+# ALONE run at generated token #7 (ledger S229, 13:01 arm). The arithmetic it
+# costs is one compensated fold per row on the host side.
+# Default OFF: the compensated fold costs ~23 tok/s of decode and no recipe ships
+# with it. Turning it on is what buys batch invariance, so the cost of the
+# default is exactly the measurement above -- a row that shares its step with a
+# neighbour can fork. LK_POOL_LANE_JOIN follows it (it has no residual worth
+# joining), which is what ledger S229's "lane join alone barely moves the
+# numbers" arm measured.
+_POOL_ROW_CONTRACT = get_bool_env_var("LK_POOL_ROW_CONTRACT", "false")
+# Instrument only: the compensated fold ON or OFF by itself, with the rest of the
+# contract (the published NGK/KS staging) left alone. This is NOT a valid
+# configuration -- a row whose halves round separately is order-dependent again,
+# so the closed gate's digest does not hold. It exists to answer one question:
+# how much of the contract's measured cost is this arithmetic and how much is
+# the staging. Empty (the default) means "follow LK_POOL_ROW_CONTRACT".
+_ES_ENV = os.environ.get("LK_POOL_EXPLICIT_SUM", "")
+_POOL_EXPLICIT_SUM = _POOL_ROW_CONTRACT if _ES_ENV == "" else _ES_ENV != "0"
+# Per-decode-step split log ("how many rows each half took"), for telling a moved
+# value from a moved split. Off by default: it costs a pool_stats() dict per step.
+_POOL_STEP_LOG = get_bool_env_var("LK_POOL_STEP_LOG", "false")
+# Coverage cross-check: does each half count the SAME number of slots? A logit
+# that moved and a split that moved are different defects, and with the row
+# contract in place the only way one expert's contribution can go wrong is a
+# slot BOTH halves added or NEITHER did. Step logs cannot say (they cost a
+# sync, and a replayed graph runs no python at all), so this counts on each
+# side and lets the device publish the difference into pinned host memory --
+# the host then reads it with a plain load, inside or outside a replay.
+_POOL_COVERAGE = get_bool_env_var("LK_POOL_COVERAGE", "false")
+# Split-free join: each half keeps its compensated fold SPLIT -- acc in fp32
+# and the fp32 two-sum's exact residual in fp64 -- and the two halves are
+# joined in fp64 with ONE rounding. Otherwise each half rounds first and a
+# single plain add follows, which is order-free but NOT partition-free:
+# measured on 4.1e7 (element, partition) pairs it moved 3.6e-01 of them, and
+# on the service one fixed 32000-token question changed by 100 rows after an
+# unrelated prompt ran in between (ledger S185). Needs the row contract: with
+# it off neither half keeps a residual worth carrying.
+#
+# Off by default, together with the row contract. Read this before turning it
+# on again: it changes the numbers, and for a while it looked WORSE than the
+# problem it fixes -- six
+# repeats of one 32000/1024 request with the server idle gave rep1 == rep2 but
+# rep3..rep6 differing by 165-441 rows, first fork at out idx=15, while the same
+# six repeats with this knob off were bit-identical. That reading was a symptom,
+# not a property of this knob: the mailbox row loop was stroding its INPUT by the
+# slot's per-row capacity while the doorbell publishes rows packed at
+# hidden_size, so with a batch wider than one every row but row 0 decoded bytes
+# nobody had published for it (fixed in lk_moe, ledger S218/S224). With that
+# fixed, the gate is closed by these two knobs together: a 32000-token/1024-token
+# greedy request is bit-identical run alone and run beside a neighbour, nine
+# executions over seven server starts, and dropping either knob reopens it --
+# contract off at generated token #7, this one off at #12 (ledger S229).
+# Needs LK_POOL_ROW_CONTRACT, and a wheel with the join kernel and the lane
+# output on reduce_down; older wheels decline.
+_POOL_LANE_JOIN = get_bool_env_var("LK_POOL_LANE_JOIN", "false")
+
+
+# ----------------------------------------------------------------------------
+# Row recorder (LK_MOE_ROW_DUMP=<dir>): what was each decode row made of?
+#
+# Both halves are bit-identical per expert (measured at production geometry,
+# ledger S194.1), and the join is partition-free, so the only remaining way for
+# one row to change is that a term was folded TWICE or by NOBODY. Nothing so far
+# can see that: the [cov] counters compare two totals, and a term both halves
+# skip leaves them equal. This records, per layer per decode step, the k expert
+# ids, which of them the GPU half owned (its snapshot slot >= 0) and fp64
+# checksums of both halves' rows, so a missing or doubled term shows up as
+# (sum_total - sum_gpu) and sum_gpu both moving while the ids stay put, or as a
+# snapshot that covers an id twice.
+#
+# It cannot be python: decode is a replayed graph. The two kernels below are
+# captured, so they run on every replay, and the step index comes from a device
+# counter they advance themselves.
+_LK_ROW_DUMP = os.environ.get("LK_MOE_ROW_DUMP", "") or ""
+_LK_RING_CAP = int(os.environ.get("LK_MOE_ROW_DUMP_STEPS", "2048"))
+_LK_RING_ROWS = 192        # 0.. MoE, 64+L attention input, 128+L attention output
+_LK_RING_LAYERS = _LK_RING_ROWS
+_LK_GATE_BASE = 64
+_LK_RING_NAMES = {}
+_LK_RING_IDX = {}
+_LK_RING_SEEN = set()
+_LK_RING_SEQ = 0
+
+
+try:                                            # triton is imported only with lk_moe on
+    # `import triton.language as tl` binds tl, NOT triton, and the @triton.jit
+    # below reads the plain name. It only worked because some other module had
+    # already put `triton` in this module's globals by way of an earlier import;
+    # imported first in a clean interpreter, the decorator raised NameError and
+    # this whole probe silently recorded nothing.
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def _row_record(src, inp, ids, slot_tab, ctr, ring_ids, ring_snap, ring_sum,
+                    k, H, NROWS, RING_CAP, LAYER, MODE: tl.constexpr,
+                    BLOCK_K: tl.constexpr, BLOCK: tl.constexpr,
+                    RING_W: tl.constexpr, src3, HI, HS, HC: tl.constexpr):
+        # MODE 0: the resident half's row (gout), arms the step, writes ids/snap.
+        # MODE 1: the joined row (output_gpu) for the step the MODE 0 call armed.
+        # MODE 3: what the FFN stage's combine was handed, for the step the
+        #         stage-"b" record armed (see lk_row_record_combine).
+        # MODE 4: how many tokens that step's attention was told to read, into
+        #         the column a decoder-layer record leaves empty (see
+        #         lk_row_record_length).
+        # MODE 5: the KV slots that step wrote, as individual addresses.
+        if MODE == 1 or MODE == 3 or MODE == 4 or MODE == 5:
+            # the record belongs to the step the arming call counted
+            n = tl.atomic_add(ctr + LAYER, 0) - 1
+        else:
+            # MODE 0 (MoE resident half) and MODE 2 (a decoder-layer activation)
+            # own their row's counter themselves
+            n = tl.atomic_add(ctr + LAYER, 1)
+        row = n % RING_CAP + LAYER * RING_CAP
+        off = tl.arange(0, BLOCK_K)
+        m = off < k
+        if MODE == 0 or MODE == 1:
+            # the id/snap ring is RING_W wide, so a cell is (layer, step) *
+            # RING_W; addressing it by * k silently wrote one layer's ids into
+            # another layer's cells (caught by the offline gate, 11-27).
+            # MODE 0 covers the slots the resident kernels were handed, MODE 1
+            # every row of the batch (speculative decode: k * draft_rows), so the
+            # later MODE 1 write is the step's full routing list.
+            tl.store(ring_ids + row * RING_W + off,
+                     tl.load(ids + off, mask=m, other=-1), mask=m)
+            # and everything past this call's slots says "not this step", because
+            # a leftover id from an earlier step reads exactly like an expert
+            # whose order changed (seen in the data on the first v3 run).
+            tail = tl.arange(0, RING_W) + k
+            tl.store(ring_ids + row * RING_W + tail,
+                     tl.full([RING_W], -1, tl.int32), mask=tail < RING_W)
+        if MODE == 0:
+            sv = tl.load(slot_tab + off, mask=m, other=-1)
+            tl.store(ring_snap + row * RING_W + off, sv, mask=m)
+            tail2 = tl.arange(0, RING_W) + k
+            tl.store(ring_snap + row * RING_W + tail2,
+                     tl.full([RING_W], -1, tl.int32), mask=tail2 < RING_W)
+            tl.store(ring_sum + row * 17 + 2,
+                     tl.sum(tl.where(sv >= 0, 1.0, 0.0), 0))
+        if MODE == 3:
+            # What the FFN stage's combine was handed, in the same cell as the
+            # stage-"b" record. col 2 is the attention output AFTER the cross-rank
+            # sum: the stage-"b" column is this rank's half BEFORE that sum (each
+            # rank records its own, and the two numbers differ, which is how that
+            # was found), so the summed tensor was the one input to this combine
+            # that had never been recorded. col 3 is the residual streams, col 4
+            # their normalization, col 5..7 the streams branch by branch -- a
+            # branch whose gate is ~0 can move without moving the total, and the
+            # last branch is the total minus these three.
+            acc = tl.zeros([BLOCK], dtype=tl.float64)
+            for start in range(0, H, BLOCK):
+                oo = start + tl.arange(0, BLOCK)
+                acc += tl.load(src + oo, mask=oo < H, other=0.0).to(tl.float64)
+            tl.store(ring_sum + row * 17 + 2, tl.sum(acc, 0))
+            acc = tl.zeros([BLOCK], dtype=tl.float64)
+            for start in range(0, HI, BLOCK):
+                oo = start + tl.arange(0, BLOCK)
+                acc += tl.load(inp + oo, mask=oo < HI, other=0.0).to(tl.float64)
+            tl.store(ring_sum + row * 17 + 3, tl.sum(acc, 0))
+            acc = tl.zeros([BLOCK], dtype=tl.float64)
+            for start in range(0, HI, BLOCK):
+                oo = start + tl.arange(0, BLOCK)
+                acc += tl.load(src3 + oo, mask=oo < HI, other=0.0).to(tl.float64)
+            tl.store(ring_sum + row * 17 + 4, tl.sum(acc, 0))
+            for b in range(0, 3):
+                # THREE branches, not HC: this row's branch columns start at 5 and
+                # only three of them fit before column 8. A fourth store would
+                # land at row*16 + 8 -- row 0's per-row sum. (With the eight-column
+                # ring it landed on the NEXT step's column 0 instead; measured, it
+                # did exactly that, and the length column of the following step
+                # read back as branch 3.) The fourth branch is r3 - r5 - r6 - r7,
+                # which is what the dump says.
+                accb = tl.zeros([BLOCK], dtype=tl.float64)
+                for start in range(0, HI, BLOCK):
+                    oo = start + tl.arange(0, BLOCK)
+                    v = tl.load(inp + oo, mask=(oo < HI) & (oo // HS % HC == b),
+                                other=0.0).to(tl.float64)
+                    accb += v
+                tl.store(ring_sum + row * 17 + 5 + b, tl.sum(accb, 0))
+        elif MODE == 4:
+            # One number: what the attention was told to attend over. The sums
+            # that every other column holds cannot tell "one token more was read"
+            # from "one stale cache entry was read" -- the first moves 58% of the
+            # output elements, the second 0.3% (both measured offline at this
+            # geometry), and they land in the same checksum. This column says
+            # which question to ask. int32 lengths, summed in fp64.
+            acc = tl.zeros([BLOCK], dtype=tl.float64)
+            for start in range(0, H, BLOCK):
+                oo = start + tl.arange(0, BLOCK)
+                acc += tl.load(src + oo, mask=oo < H, other=0).to(tl.float64)
+            tl.store(ring_sum + row * 17 + 0, tl.sum(acc, 0))
+        elif MODE == 5:
+            # The addresses, not a sum of them. The question this answers is
+            # "did two rows of this step write the SAME slot" -- two equal values
+            # in one cell say yes, and a sum cannot say it either way. Six
+            # columns is more than this model's rows per step (1 decode row,
+            # 5 verify rows); anything past the end stays NaN so a short step
+            # cannot read back as "several rows wrote slot 0".
+            for c in range(0, 6):
+                v = tl.load(src + c, mask=c < H, other=0).to(tl.float64)
+                tl.store(ring_sum + row * 17 + 2 + c,
+                         tl.where(c < H, v, float("nan")))
+        else:
+            acc = tl.zeros([BLOCK], dtype=tl.float64)
+            total = H * NROWS
+            for start in range(0, total, BLOCK):
+                oo = start + tl.arange(0, BLOCK)
+                acc += tl.load(src + oo, mask=oo < total, other=0.0).to(tl.float64)
+            tl.store(ring_sum + row * 17 + (0 if MODE == 0 else 1), tl.sum(acc, 0))
+            if MODE == 0:
+                # And the same for what came IN to this layer. With outputs only,
+                # "the MoE changed the row" and "the row already arrived different"
+                # look identical -- that is the difference between an expert
+                # problem and a router / attention problem.
+                acc2 = tl.zeros([BLOCK], dtype=tl.float64)
+                for start in range(0, total, BLOCK):
+                    oo = start + tl.arange(0, BLOCK)
+                    acc2 += tl.load(inp + oo, mask=oo < total,
+                                    other=0.0).to(tl.float64)
+                tl.store(ring_sum + row * 17 + 3, tl.sum(acc2, 0))
+            # The same number PER ROW, in the eight columns this record used to
+            # leave empty. Comparing a 4-row step with an 8-row step needs this:
+            # the sums above fold every row of the batch into one fp64 run, so a
+            # step two requests share holds both requests at once and says
+            # nothing about either one (ledger 201.4's second defect). Column
+            # 8+r is row r's own sum, and rows past this step's batch stay NaN,
+            # so a short step cannot read back as "a row that summed to zero".
+            # How many rows the writing forward had, in the one column no other
+            # record type uses. A record's WIDTH is its identity: without this,
+            # a 1024-row prefill record fills all eight per-row cells and reads
+            # back as an 8-row shared decode step, and the draft's 1-row
+            # layer-0 record sits in the same ring row as the target's 4-row
+            # one. Both were measured in the dumps on 11-27.
+            nr = tl.zeros([1], dtype=tl.float64) + NROWS
+            tl.store(ring_sum + row * 17 + 16, tl.sum(nr, 0))
+            for r in range(0, 8):
+                accr = tl.zeros([BLOCK], dtype=tl.float64)
+                for start in range(0, H, BLOCK):
+                    oo = start + tl.arange(0, BLOCK)
+                    accr += tl.load(src + r * H + oo,
+                                    mask=(oo < H) & (r < NROWS),
+                                    other=0.0).to(tl.float64)
+                tl.store(ring_sum + row * 17 + 8 + r,
+                         tl.where(r < NROWS, tl.sum(accr, 0), float("nan")))
+except Exception:                               # noqa: BLE001 - a probe never boots a server
+    _row_record = None
+
+
+def _lk_row_ring_alloc(dev):
+    if not _LK_ROW_DUMP or getattr(FusedMoE, "ring_ids", None) is not None:
+        return
+    FusedMoE.ring_ids = torch.full((_LK_RING_LAYERS, _LK_RING_CAP, 64), -1,
+                                   dtype=torch.int32, device=dev)
+    FusedMoE.ring_snap = torch.full((_LK_RING_LAYERS, _LK_RING_CAP, 64), -1,
+                                    dtype=torch.int32, device=dev)
+    # NaN in an untouched cell: a step that was never recorded must not read
+    # back as "a row that summed to zero". Columns: 0 the resident half's sum,
+    # 1 the row / activation's sum, 2 the GPU-owned expert count (MoE rows) or
+    # the summed attention output (a combine record), 3 the layer's input,
+    # 4 the normalized streams and 5..7 the streams branch by branch.
+    # 8..15 are ROW r's own sum, r = 0..7. Columns 0..3 have always summed the
+    # WHOLE batch (H * NROWS elements in one fp64 run), so a step shared by two
+    # requests holds both requests in one number and a step 4 rows wide cannot be
+    # compared with a step 8 rows wide at all -- the fork question needs one
+    # number PER ROW. Rows past this step's batch stay NaN, so a short step
+    # cannot read back as "a row that summed to zero".
+    # 16 is how many rows the forward that wrote this record had. It exists
+    # because "how many cells are not NaN" is NOT a record identity: the draft's
+    # layer-0 forward writes the same ring row as the target's layer 0 (250
+    # one-row records against 250 four-row ones in one run, same read lengths,
+    # i.e. the same steps), and a 1024-row prefill fills all eight cells with the
+    # first eight PREFILL rows' sums, which then reads back as an 8-row shared
+    # decode step.
+    FusedMoE.ring_sum = torch.full((_LK_RING_LAYERS, _LK_RING_CAP, 17),
+                                   float("nan"), dtype=torch.float64, device=dev)
+    FusedMoE.ring_ctr = torch.zeros(_LK_RING_LAYERS, dtype=torch.int64, device=dev)
+    FusedMoE.ring_k = 0
+    FusedMoE._ring_nlayers = 0
+    logger.warning("[rowdump] recording each decode layer/step into a %d x %d "
+                   "device ring, files in %s", _LK_RING_LAYERS, _LK_RING_CAP,
+                   _LK_ROW_DUMP)
+
+
+def _lk_row_ring_slot(layer_name):
+    """This layer's ring row (0-based, assigned in init order)."""
+    if not _LK_ROW_DUMP:
+        return -1
+    _lk_row_ring_alloc(torch.cuda.current_device())
+    if layer_name not in _LK_RING_IDX:
+        _LK_RING_IDX[layer_name] = getattr(FusedMoE, "_ring_nlayers", 0)
+        FusedMoE._ring_nlayers = _LK_RING_IDX[layer_name] + 1
+    _LK_RING_NAMES[_LK_RING_IDX[layer_name]] = "moe:" + str(layer_name)
+    return _LK_RING_IDX[layer_name]
+
+
+def _lk_row_record_launch(row_ptr, inp_ptr, ids, slot_tab, n_ids, H, nrows,
+                          layer, mode):
+    global _LK_ROW_DUMP
+    if _row_record is None:
+        _LK_ROW_DUMP = ""
+        return
+    width = FusedMoE.ring_ids.shape[-1]
+    if n_ids > width:            # a wider batch than the ring can fingerprint
+        n_ids = width            # (the sums below still cover every row)
+    FusedMoE.ring_k = max(getattr(FusedMoE, "ring_k", 0), n_ids)
+    _row_record[(1,)](
+        row_ptr, inp_ptr, ids, slot_tab, FusedMoE.ring_ctr, FusedMoE.ring_ids,
+        FusedMoE.ring_snap, FusedMoE.ring_sum, n_ids, H, nrows, _LK_RING_CAP,
+        layer, MODE=mode, BLOCK_K=max(16, triton.next_power_of_2(n_ids)),
+        BLOCK=1024, RING_W=width, src3=FusedMoE.ring_ids, HI=0, HS=1, HC=1)
+
+
+_LK_GATE_SKIPS = 0
+_LK_GATE_RECORDS = 0
+
+
+def _lk_gate_tensor(obj):
+    """The tensor behind what a decoder layer hands back at a stage boundary.
+
+    ``attn_boundary.finish`` can return an OwedOutput -- a handle whose
+    contribution carries the producer's tensor -- rather than a tensor, and
+    calling tensor methods on that killed the scheduler on the first run of this
+    probe. Unwrap one level of handle; None means there is no value to record.
+    """
+    t = obj
+    for _ in range(3):
+        if isinstance(t, torch.Tensor):
+            return t
+        t = getattr(t, "contribution", None)
+        if t is None:
+            return None
+        t = getattr(t, "value", None)
+    return t if isinstance(t, torch.Tensor) else None
+
+
+_LK_DBG_DUMP = os.environ.get("LK_DBG_DUMP", "0") != "0"
+_LK_DBG_LINES = 0
+_LK_DBG_MAX = int(os.environ.get("LK_DBG_DUMP_MAX", "400000"))
+
+
+def lk_dbg_dump(obj, layer_id, stage, forward_batch=None):
+    """Print the numbers a decoder layer was actually handed and produced.
+
+    Why a print, when the ring already checksums the same tensors. The ring's
+    per-row columns are only readable once "which row is which request" is
+    known, and for the DRAFT that mapping has now been guessed wrong twice: a
+    row that read exactly 0.0 (an unwritten column), and relative differences of
+    1e-2 where a reduction-order change has to be ~1e-6. Both showed up in the
+    2026-11-27 runs. What this prints cannot be misread: the request ids come
+    out of the batch alongside the numbers.
+
+    Needs LK_DBG_DUMP=1 and CUDA graphs OFF (--disable-cuda-graph): a print and
+    a .tolist() are both illegal inside a capture, so this stays silent during
+    replay rather than pretending to have run.
+    """
+    global _LK_DBG_LINES
+    if not _LK_DBG_DUMP or _LK_DBG_LINES >= _LK_DBG_MAX:
+        return
+    if torch.cuda.is_current_stream_capturing():
+        return
+    t = _lk_gate_tensor(obj)
+    if t is None or t.dim() < 2:
+        return
+    try:
+        w = int(t.shape[-1])
+        n = int(t.numel() // w)
+        rows = t.reshape(n, w)
+        # fp64 over the row: the same reduction the ring does, so the two
+        # instruments can be cross-checked against each other.
+        sums = rows.double().sum(-1)[:8].tolist()
+        head = rows[:2, :3].float().reshape(-1).tolist()
+        mode = req = ""
+        rd = ""
+        if forward_batch is not None:
+            fb = forward_batch
+            mode = str(getattr(getattr(fb, "forward_mode", None), "name", "?"))
+            sl = getattr(fb, "seq_lens", None)
+            if isinstance(sl, torch.Tensor):
+                rd = str(int(sl.sum().item()))
+            ri = getattr(fb, "req_pool_indices", None)
+            if isinstance(ri, torch.Tensor):
+                req = ",".join(str(v) for v in ri[:8].tolist())
+        _LK_DBG_LINES += 1
+        logger.warning(
+            "[dump] #%d %s stage=%s L=%s rows=%d w=%d mode=%s req=[%s] rd=%s "
+            "sums=%s head=%s",
+            _LK_DBG_LINES,
+            "DRAFT " if getattr(FusedMoE, "lk_draft_depth", 0) else "target",
+            stage, layer_id, n, w, mode, req, rd,
+            " ".join("%.17g" % v for v in sums),
+            " ".join("%.9g" % v for v in head),
+        )
+    except Exception as e:                        # noqa: BLE001
+        if not getattr(FusedMoE, "_dbg_dump_warned", False):
+            FusedMoE._dbg_dump_warned = True
+            logger.warning("[dump] printing turned off after %r", e)
+
+
+def lk_row_record_gate(tensor, layer_id, stage):
+    """Checksum one decoder-layer activation, from inside the CUDA graph.
+
+    stage "a": what the attention of this layer was given (after the
+    hyper-connection mix). stage "b": what came back once the attention result was
+    written into the residual streams. Together with the MoE records, the first
+    differing record says which of the three pieces of a layer moved: the mix that
+    feeds attention, the attention itself, or the mix that feeds the FFN.
+    """
+    global _LK_GATE_RECORDS, _LK_GATE_SKIPS
+    if not _LK_ROW_DUMP or _row_record is None or layer_id is None:
+        return
+    if _LK_GATE_RECORDS is None:                 # switched off by an earlier error
+        return
+    tensor = _lk_gate_tensor(tensor)
+    if tensor is None:
+        _LK_GATE_SKIPS += 1                      # counted, warned once below
+        return
+    # The draft's decoder layer is the same class as the target's layer 0, so
+    # without this it wrote the SAME ring row the target's layer 0 writes: the
+    # dumps showed rows 64 and 128 holding 1-row, 2-row, 4-row and 8-row records
+    # side by side, and only the MoE rows can be told apart by their layer name.
+    # The draft's forward is already marked (lk_draft_min2_rows), so use that:
+    # a draft record moves to its own pair of rows. 112 and 176 are free --
+    # the target's layers fill 64..111 and 128..175 -- and the row count column
+    # (1) says which of the draft's forwards wrote it.
+    if getattr(FusedMoE, "lk_draft_depth", 0):
+        row = 112 + (64 if stage != "a" else 0) + int(layer_id)
+        name = "draft_"
+    else:
+        row = _LK_GATE_BASE + (0 if stage == "a" else 64) + int(layer_id)
+        name = ""
+    if row >= _LK_RING_ROWS:
+        return
+    if getattr(FusedMoE, "ring_ctr", None) is None:
+        _lk_row_ring_alloc(torch.cuda.current_device())
+        if getattr(FusedMoE, "ring_ctr", None) is None:
+            return
+    _LK_RING_NAMES[row] = name + (
+        ("attn_in%d" if stage == "a" else "attn_out%d") % int(layer_id))
+    if _LK_GATE_SKIPS and not getattr(FusedMoE, "_gate_skip_warned", False):
+        FusedMoE._gate_skip_warned = True
+        logger.warning("[rowdump] %d decoder-layer activations were not tensors "
+                       "(a boundary handle with no value yet): those records are "
+                       "MISSING, everything else still records", _LK_GATE_SKIPS)
+    try:
+        t = tensor if tensor.is_contiguous() else tensor.contiguous()
+        # H and NROWS are the tensor's REAL row count and row width: the
+        # whole-tensor sum uses H * NROWS, so that stays exactly what it was, but
+        # the per-row columns need to know where one row ends and the next does.
+        _lk_row_w = int(t.shape[-1]) if t.dim() >= 2 else int(t.numel())
+        _lk_row_n = int(t.numel() // _lk_row_w)
+        if _lk_row_n > 8:
+            # A prefill forward. Its record would fill all eight per-row columns
+            # with the first eight PREFILL rows' sums, and those are exactly the
+            # columns a shared 8-row decode step is read from -- so a prefill
+            # record silently impersonates a shared step. lk_row_record_combine
+            # has had this guard from the start; this path did not, and the
+            # dumps showed the result (one 8-cell record per row at step 0).
+            _LK_GATE_SKIPS += 1
+            return
+        _row_record[(1,)](
+            t, t, FusedMoE.ring_ids, FusedMoE.ring_snap, FusedMoE.ring_ctr,
+            FusedMoE.ring_ids, FusedMoE.ring_snap, FusedMoE.ring_sum, 0,
+            _lk_row_w, _lk_row_n, _LK_RING_CAP, row, MODE=2, BLOCK_K=16, BLOCK=1024,
+            RING_W=FusedMoE.ring_ids.shape[-1], src3=FusedMoE.ring_ids,
+            HI=0, HS=1, HC=1)
+    except Exception as e:                        # noqa: BLE001
+        # A probe that can take the scheduler down is not a probe. Say so once,
+        # then stop recording, and let the run finish.
+        if not getattr(FusedMoE, "_gate_err_warned", False):
+            FusedMoE._gate_err_warned = True
+            logger.warning("[rowdump] decoder-layer records failed (%r): turning "
+                           "them off, MoE records continue", e)
+        _LK_GATE_RECORDS = None                  # off for the rest of the run
+
+
+# Free ring rows, for labelled points inside ONE forward. The MoE census fills
+# 0..48, the target's layers own 64..111 and 128..175, and the draft's two gates
+# are 112 and 176; 177..191 have no owner. Unlike the gate rows, these are named by
+# the caller, which is the point: two probes in the same stage cannot land in one
+# cell. That has already cost a reading -- the draft's row 176 is written both by
+# the stage-"b" gate and by lk_row_record_combine below, with different MODEs, so
+# its per-row columns are the combine's branch sums and not per-request rows.
+_LK_POINT_BASE = 180
+_LK_POINT_IDX: dict = {}
+_LK_POINT_RECORDS: Optional[list] = []
+
+
+def lk_row_record_point(tensor, name, draft_only=True):
+    """Per-row sums for one labelled point inside a forward, from inside the graph.
+    MODE=2, the same mode lk_row_record_gate uses, so r8..r15 mean exactly one
+    thing here: row 0 .. row 7 of the tensor as it stands at that point. The stage
+    gates give two numbers per layer; "the graph was handed the same rows and gave
+    back a different one" needs the stage taken apart -- for the draft, whose
+    decode forward carries one row per request, that means what the FFN mix handed
+    the experts, what the experts gave back, and what the layer handed the next
+    replay.
+
+    Draft-only by default: the target's 48 layers would need 48 times the rows, and
+    its records already exist as gates.
+    """
+    global _LK_POINT_RECORDS
+    if not _LK_ROW_DUMP or _row_record is None or _LK_POINT_RECORDS is None:
+        return
+    if draft_only and not getattr(FusedMoE, "lk_draft_depth", 0):
+        return
+    t = _lk_gate_tensor(tensor)
+    # None is a boundary handle with no value yet.
+    if t is None or t.dim() < 2:
+        return
+    w = int(t.shape[-1])
+    nrows = int(t.numel() // w) if w else 0
+    if not 0 < nrows <= 8:
+        return                # prefill: those rows are not comparable with a step's
+    if name not in _LK_POINT_IDX:
+        _LK_POINT_IDX[name] = _LK_POINT_BASE + len(_LK_POINT_IDX)
+    row = _LK_POINT_IDX[name]
+    if row >= _LK_RING_ROWS:                    # out of rows: record nothing
+        return
+    if getattr(FusedMoE, "ring_ctr", None) is None:
+        _lk_row_ring_alloc(torch.cuda.current_device())
+        if getattr(FusedMoE, "ring_ctr", None) is None:
+            return
+    _LK_RING_NAMES[row] = "point:" + name
+    try:
+        _row_record[(1,)](
+            t, t, FusedMoE.ring_ids, FusedMoE.ring_snap, FusedMoE.ring_ctr,
+            FusedMoE.ring_ids, FusedMoE.ring_snap, FusedMoE.ring_sum, 0,
+            w, nrows, _LK_RING_CAP, row, MODE=2, BLOCK_K=16, BLOCK=1024,
+            RING_W=FusedMoE.ring_ids.shape[-1], src3=FusedMoE.ring_ids,
+            HI=0, HS=1, HC=1)
+    except Exception as e:                        # noqa: BLE001
+        _LK_POINT_RECORDS = None
+        logger.warning("[rowdump] point records failed (%r): turning them off, "
+                       "every other record continues", e)
+
+
+_LK_COMBINE_SKIPS = 0
+_LK_COMBINE_RECORDS = 0
+
+
+def lk_row_record_combine(block_output, residual, normed, layer_id):
+    """What the FFN stage's combine was handed, for this layer and step.
+
+    The fork is between "attention output" and "the row the MoE got", and every
+    tensor recorded there is one the combine *wrote*. Its own inputs were never
+    recorded, and this records them: the attention output after the cross-rank
+    sum (the stage-"b" record is this rank's half BEFORE that sum -- both ranks
+    record it and their numbers differ, which is how that was noticed), the
+    residual streams, and their normalization.
+
+    The streams are also summed branch by branch. A branch whose gate is near
+    zero can hold a different value without moving either the mixed input or the
+    total, and the mixed input is what the earlier records compare: with the
+    total only, that difference is invisible, and it is exactly the kind of thing
+    that would look like "the same input gave a different output".
+
+    Rows are cut into 4 equal parts, which for this model's hc_count=4 are the
+    branches; a model with another count still gets a fixed, comparable split.
+    """
+    global _LK_COMBINE_SKIPS, _LK_COMBINE_RECORDS
+    if not _LK_ROW_DUMP or _row_record is None or layer_id is None:
+        return
+    if _LK_COMBINE_RECORDS is None:              # switched off by an earlier error
+        return
+    block_output = _lk_gate_tensor(block_output)
+    if (block_output is None or not isinstance(residual, torch.Tensor)
+            or not isinstance(normed, torch.Tensor)):
+        _LK_COMBINE_SKIPS += 1
+        return
+    if residual.shape[0] > 8:
+        return            # prefill: this would walk 10M elements in one CTA
+                          # for records nobody compares (decode is what forks)
+    # Same cell as this layer's stage-"b" record, so the draft's share has to move
+    # with it (see lk_row_record_gate for why the draft needs rows of its own).
+    row = (176 if getattr(FusedMoE, "lk_draft_depth", 0)
+           else _LK_GATE_BASE + 64) + int(layer_id)
+    if row >= _LK_RING_ROWS:
+        return
+    if getattr(FusedMoE, "ring_ctr", None) is None:
+        _lk_row_ring_alloc(torch.cuda.current_device())
+        if getattr(FusedMoE, "ring_ctr", None) is None:
+            return
+    _LK_RING_NAMES[row] = "attn_out%d" % int(layer_id)   # one row, more columns
+    try:
+        b = block_output if block_output.is_contiguous() else block_output.contiguous()
+        r = residual if residual.is_contiguous() else residual.contiguous()
+        nrm = normed if normed.is_contiguous() else normed.contiguous()
+        _row_record[(1,)](
+            b, r, FusedMoE.ring_ids, FusedMoE.ring_ids, FusedMoE.ring_ctr,
+            FusedMoE.ring_ids, FusedMoE.ring_snap, FusedMoE.ring_sum, 0,
+            b.numel(), 1, _LK_RING_CAP, row, MODE=3, BLOCK_K=16, BLOCK=1024,
+            RING_W=FusedMoE.ring_ids.shape[-1], src3=nrm, HI=r.numel(),
+            HS=r.numel() // (r.shape[0] * 4), HC=4)
+    except Exception as e:                        # noqa: BLE001
+        if not getattr(FusedMoE, "_combine_err_warned", False):
+            FusedMoE._combine_err_warned = True
+            logger.warning("[rowdump] combine-input records failed (%r): turning "
+                           "them off, every other record continues", e)
+        global _LK_GATE_RECORDS
+        _LK_GATE_RECORDS = None
+
+
+_LK_LEN_SKIPS = 0
+
+
+def lk_row_record_length(forward_batch, layer_id):
+    """How many tokens this step's attention was told to read, one fp64 number.
+
+    Why this is the question worth asking: at the fork the layer's input and the
+    attention's output are recorded, and between them every op has been shown
+    bit-reproducible offline at production geometry (the FP8 block projections,
+    the bf16 output projection, flashinfer's tensor-core decode and prefill
+    wrappers, plan/replan and graph replay, the hyper-connection combine). What
+    is left is what the attention READ, and the two remaining stories are not
+    separable from checksums alone -- measuring them at this geometry:
+
+        one token more read          1783/3072 output elements move  (58%)
+        one entry's K a bit off        38/3072                       ( 1.2%)
+        the service's fork            about           8/2560         ( 0.3%)
+
+    So "the length differed" and "the length was right but one cache entry held
+    something else" look different in the output and identical in a sum. This
+    column decides between them: equal at the fork cell means the read length was
+    the same and the contents were not.
+
+    It records forward_batch.seq_lens, which is what the paged-KV index rail is
+    built from. Like every other column here it is written by a captured kernel,
+    so a replayed step records the buffer the replay actually read from.
+    """
+    global _LK_LEN_SKIPS
+    if not _LK_ROW_DUMP or _row_record is None or layer_id is None:
+        return
+    seq_lens = getattr(forward_batch, "seq_lens", None)
+    if not isinstance(seq_lens, torch.Tensor) or seq_lens.dim() != 1:
+        _LK_LEN_SKIPS += 1
+        return
+    row = _LK_GATE_BASE + int(layer_id)
+    if row >= _LK_RING_ROWS or seq_lens.shape[0] > 8:
+        return                       # prefill: a length record nobody compares
+    if getattr(FusedMoE, "ring_ctr", None) is None:
+        _lk_row_ring_alloc(torch.cuda.current_device())
+        if getattr(FusedMoE, "ring_ctr", None) is None:
+            return
+    try:
+        _row_record[(1,)](
+            seq_lens, seq_lens, FusedMoE.ring_ids, FusedMoE.ring_ids,
+            FusedMoE.ring_ctr, FusedMoE.ring_ids, FusedMoE.ring_snap,
+            FusedMoE.ring_sum, 0, seq_lens.numel(), 1, _LK_RING_CAP, row,
+            MODE=4, BLOCK_K=16, BLOCK=1024, RING_W=FusedMoE.ring_ids.shape[-1],
+            src3=FusedMoE.ring_ids, HI=0, HS=1, HC=1)
+    except Exception as e:                        # noqa: BLE001
+        global _LK_GATE_RECORDS
+        if not getattr(FusedMoE, "_len_err_warned", False):
+            FusedMoE._len_err_warned = True
+            logger.warning("[rowdump] length records failed (%r): turning them "
+                           "off, every other record continues", e)
+        _LK_GATE_RECORDS = None
+
+
+_LK_LOC_SKIPS = 0
+
+
+def lk_row_record_write(forward_batch, layer_id):
+    """Which KV slots this step wrote, as up to six individual addresses.
+
+    The last story left standing: identical input rows, an identical read length,
+    every op in between shown bit-reproducible offline, and yet the two ranks of
+    the SAME request part company INDEPENDENTLY of each other (rank0's attention
+    output moved in one repeat, rank1's in two -- no shared state can do that).
+    One shape fits: a slot written twice, where which write wins is not pinned
+    down. Then the token's K/V is whatever arrived last, which is worth about one
+    cache entry's difference -- the size actually measured.
+
+    Addresses are recorded individually for exactly that reason: a sum says
+    nothing about two rows landing on the same slot, whereas two equal values in
+    one cell say it outright, and the same cell across two runs says whether the
+    addresses themselves moved. They go on the attention-input row's r2..r7,
+    which its own record (r1) and the length record (r0) never touch, so nothing
+    already recorded moves. Rows past the sixth are not shown; this model has one
+    decode row or five verify rows.
+    """
+    global _LK_LOC_SKIPS
+    if not _LK_ROW_DUMP or _row_record is None or layer_id is None:
+        return
+    loc = getattr(forward_batch, "out_cache_loc", None)
+    if not isinstance(loc, torch.Tensor) or loc.dim() != 1 or loc.numel() > 64:
+        _LK_LOC_SKIPS += 1
+        return                       # prefill: 1024 rows, none of them comparable
+    row = _LK_GATE_BASE + int(layer_id)
+    if row >= _LK_RING_ROWS:
+        return
+    if getattr(FusedMoE, "ring_ctr", None) is None:
+        _lk_row_ring_alloc(torch.cuda.current_device())
+        if getattr(FusedMoE, "ring_ctr", None) is None:
+            return
+    if loc.dtype != torch.int64:
+        loc = loc.to(torch.int64)
+    try:
+        _row_record[(1,)](
+            loc, loc, FusedMoE.ring_ids, FusedMoE.ring_ids, FusedMoE.ring_ctr,
+            FusedMoE.ring_ids, FusedMoE.ring_snap, FusedMoE.ring_sum, 0,
+            loc.numel(), 1, _LK_RING_CAP, row, MODE=5, BLOCK_K=16, BLOCK=1024,
+            RING_W=FusedMoE.ring_ids.shape[-1], src3=FusedMoE.ring_ids,
+            HI=0, HS=1, HC=1)
+    except Exception as e:                        # noqa: BLE001
+        global _LK_GATE_RECORDS
+        if not getattr(FusedMoE, "_loc_err_warned", False):
+            FusedMoE._loc_err_warned = True
+            logger.warning("[rowdump] write-slot records failed (%r): turning "
+                           "them off, every other record continues", e)
+        _LK_GATE_RECORDS = None
+
+
+def _lk_row_prefill_tick(ring_layer):
+    """A new request began: ship what the previous one recorded, then re-arm.
+
+    Fires on the FIRST pool layer only. Waiting for every layer to be seen looks
+    tidier but silently never fires when some member layer takes no prefill (the
+    MTP draft tier), and a run whose dumps never land looks like a run with no
+    divergence. The first layer runs on every forward, so the reset always lands
+    between requests and every recorded step belongs to exactly one request.
+    """
+    if not _LK_ROW_DUMP or get_is_capture_mode() or ring_layer != 0:
+        return
+    _lk_row_dump_now()
+
+
+def _lk_next_seq(dump_dir, seq, rank):
+    """First run index whose file is still free, starting at ``seq`` + 1.
+
+    The sequence restarts at every service boot, so two boots into one directory
+    used to land on the same names and the later one silently replaced the
+    earlier -- "which file is which request?" stopped having an answer, which is
+    how a cross-run comparison came to be reading the wrong boot's data.
+    """
+    seq += 1
+    while os.path.exists(os.path.join(dump_dir, "run%03d_rank%d.txt" % (seq, rank))):
+        seq += 1
+    return seq
+
+
+def _lk_row_dump_now():
+    global _LK_RING_SEQ
+    torch.cuda.synchronize()
+    n_layers = _LK_RING_ROWS
+    if FusedMoE.ring_ctr is None:
+        return
+    counts = FusedMoE.ring_ctr[:n_layers].tolist()
+    steps = max(counts)
+    if steps == 0:
+        return
+    os.makedirs(_LK_ROW_DUMP, exist_ok=True)
+    try:
+        import torch.distributed as dist
+        rank = dist.get_rank() if dist.is_initialized() else 0
+    except Exception:                               # noqa: BLE001
+        rank = torch.cuda.current_device()
+    # One file per rank: both tensor-parallel ranks share a filesystem, and with
+    # the device number in the name they overwrote each other (torch reports the
+    # same current_device() in both scheduler processes), so a "run" was really
+    # whichever rank wrote last.
+    _LK_RING_SEQ = _lk_next_seq(_LK_ROW_DUMP, _LK_RING_SEQ, rank)
+    path = os.path.join(_LK_ROW_DUMP, "run%03d_rank%d.txt" % (_LK_RING_SEQ, rank))
+    k = FusedMoE.ring_k
+    take = min(steps, _LK_RING_CAP)
+    ids = FusedMoE.ring_ids[:n_layers, :take, :k].cpu()
+    snap = FusedMoE.ring_snap[:n_layers, :take, :k].cpu()
+    sums = FusedMoE.ring_sum[:n_layers, :take].cpu()
+    with open(path, "w") as f:
+        f.write("# run=%d rank=%d steps=%d layers=%d k=%d truncated=%d\n"
+                % (_LK_RING_SEQ, rank, steps, n_layers, k,
+                   int(steps > _LK_RING_CAP)))
+        f.write("# L step r0 r1 r2 r3 ids snap r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15\n"
+                "#  one line per (record row, decode step); r0..r7 are the ring's "
+                "first eight fp64 columns,\n"
+                "#  r8..r15 are the SAME sum for one row each: r8 is row 0, r15 is "
+                "row 7, and a row this step\n"
+                "#  did not have is nan. r0..r3 add up the WHOLE batch, so a step "
+                "two requests share\n"
+                "#  holds both requests in one number; the per-row columns are "
+                "what makes a 4-row\n"
+                "#  step comparable with an 8-row one.\n"
+                "#  MoE row:       r1 the layer's output, r2 how many experts this "
+                "half owns, r3 the input.\n"
+                "#  attention-in:  r0 the step's seq_lens sum (how far it read), "
+                "r1 the activation handed\n"
+                "#                 the attention, r2..r7 the KV slots it wrote, as "
+                "up to six addresses.\n"
+                "#  attention-out: r1 this rank's half BEFORE the cross-rank sum, "
+                "r2 that half plus\n"
+                "#                 the other's, r3 the residual streams the FFN "
+                "combine mixed, r4 their\n"
+                "#                 norm, r5..r7 the first three branches (the "
+                "fourth is r3-r5-r6-r7).\n")
+        for r in sorted(_LK_RING_NAMES):
+            f.write("# ring %d = %s\n" % (r, _LK_RING_NAMES[r]))
+        for lay in range(n_layers):
+            for st in range(min(counts[lay], take)):
+                # every column is written as a float: a decoder-layer record
+                # has no "experts on the GPU half" count, and int(NaN) killed the
+                # scheduler at the first flush (measured 11-27). The expert count
+                # used to be written as %.0f, which also threw away every decimal
+                # of a combine record's summed-attention checksum.
+                f.write("%d %d %.17g %.17g %.17g %.17g %s %s %s %s %s\n" % (
+                    lay, st, sums[lay, st, 0].item(), sums[lay, st, 1].item(),
+                    sums[lay, st, 2].item(), sums[lay, st, 3].item(),
+                    ",".join(str(v) for v in ids[lay, st].tolist()),
+                    ",".join(str(v) for v in snap[lay, st].tolist()),
+                    " ".join("%.17g" % sums[lay, st, c].item()
+                             for c in (4, 5, 6, 7)),
+                    " ".join("%.17g" % sums[lay, st, c].item()
+                             for c in range(8, 16)),
+                    # the LAST field is how many rows the writing forward had,
+                    # or nan for a record type that does not say. Without it a
+                    # record cannot be identified: the draft's layer-0 forward
+                    # writes the same ring row as the target's layer 0 (measured:
+                    # 250 one-row records against 250 four-row ones per run, with
+                    # the SAME read lengths, i.e. the same steps), and prefill
+                    # fills all eight per-row cells with the first eight PREFILL
+                    # rows. "nan" is printed, not int(): int(nan) killed the
+                    # scheduler once already.
+                    "%.17g" % sums[lay, st, 16].item()))
+    FusedMoE.ring_ctr.zero_()
+    logger.warning("[rowdump] wrote %d steps x %d layers -> %s",
+                   steps, n_layers, path)
+
+
+def _pool_lane_join():
+    """Whether "join without rounding twice" is available on this build.
+
+    The wheel is probed, not version-matched: an older _lk_moe_C has neither the
+    lane argument on cpu_decode nor the LANE constexpr on reduce_down, and a
+    TypeError in the middle of a decode step is not how that should surface.
+    """
+    if not (_POOL_LANE_JOIN and _POOL_ROW_CONTRACT and join_split is not None):
+        return False
+    ok = getattr(FusedMoE, "_pool_lane_join_ok", None)
+    if ok is None:
+        try:
+            import inspect
+            # triton's JITFunction forwards its signature as (*args, **kwargs)
+            # on this version, so the real parameters come from the wrapped
+            # python function. pybind11 lists its argument names in __doc__.
+            target = getattr(reduce_down, "fn", reduce_down)
+            has_lane_kw = "LANE" in inspect.signature(target).parameters
+            has_lane_arg = False
+            cls = _lk_moe_cls()
+            if cls is not None:
+                # Whatever the package hands out under the class name is what the
+                # decode actually calls, so the probe reads THAT object: pybind
+                # prints its argument names in __doc__, a factory function would
+                # carry the same list in its signature.
+                cand = getattr(cls, "cpu_decode", None) or cls
+                try:
+                    has_lane_arg = "output_lane_gpu" in str(inspect.signature(cand))
+                except (TypeError, ValueError):
+                    has_lane_arg = "output_lane_gpu" in str(getattr(cand, "__doc__", ""))
+            logger.info("[lane] probe: reduce_down LANE=%s cpu_decode lane arg=%s",
+                        has_lane_kw, has_lane_arg)
+            ok = bool(has_lane_kw and has_lane_arg)
+        except Exception as e:                    # absent/odd binding: decline
+            logger.warning("[lane] build probe failed (%r): joining the two "
+                           "halves the old way", e)
+            ok = False
+        if not ok:
+            logger.warning("[lane] the installed lk_moe has no split-free join: a "
+                           "decode row still depends on which half computed which "
+                           "of its experts")
+        FusedMoE._pool_lane_join_ok = ok
+    return ok
+
+
+def _lk_moe_cls():
+    """One of the MOE_* bindings, for the signature probe (None if absent)."""
+    import lk_moe
+    for name in ("MOE_NVFP4", "MOE_BF16", "MOE_FP8", "MOE_WNA16", "MOE_MXFP4",
+                 "MOE_FP16"):
+        cls = getattr(lk_moe, name, None)
+        if cls is not None:
+            return cls
+    return None
+
 _LK_POOL_PROBE_N = 0
+_LK_POOL_STEP_SEQ = 0
+_LK_POOL_ROWS_PREV = (0, 0)
 if is_lk_moe_feature_enabled():
     if is_lk_pool_det_split():
         # A build that cannot publish the flag would leave python waiting on
@@ -140,6 +1035,19 @@ if is_lk_moe_feature_enabled():
     else:
         try:
             lk_moe.pool_set_det_split(False)
+        except Exception:
+            pass  # nothing to publish while the knob is off
+    if is_lk_pool_publish_age():
+        # Same rule: a build without pool_set_publish_age cannot order the read
+        # it implies, so it must not end up with python waiting on fences that
+        # nothing takes. pool_publish_age() is the read-back of what the build
+        # actually did.
+        lk_moe.pool_set_publish_age(True)
+        assert lk_moe.pool_publish_age(), \
+            "LK_POOL_PUBLISH_AGE requested but the build did not take it"
+    else:
+        try:
+            lk_moe.pool_set_publish_age(False)
         except Exception:
             pass  # nothing to publish while the knob is off
     
@@ -478,12 +1386,26 @@ def _pool_alloc_shared(max_real_tokens, rows, gout_rows, H, I, NGK):
             pass
     _pool_shared_grow("pool_hbuf", (rows, 2 * I), dev)
     _pool_shared_grow("pool_gout", (gout_rows, H), dev)
+    # The device half's fp64 residual (see _pool_lane_join). One per output
+    # element, so it follows pool_gout's shape and only pool_gout's row count.
+    _pool_shared_grow("pool_gout_lane", (gout_rows, H), dev, dtype=torch.float64)
     _pool_shared_grow("pool_hpart", (NGK, rows, 2 * I), dev)
     _pool_shared_grow("pool_gout_part", (rows, H), dev)
     _pool_shared_grow("pool_slot_tab", (rows,), dev,
                       fill=-1, dtype=torch.int32)
     _pool_shared_grow("pool_gathered_ids", (rows,), dev, dtype=torch.int32)
     _pool_shared_grow("pool_gathered_weights", (rows,), dev)
+    if _POOL_COVERAGE and getattr(FusedMoE, "pool_cov_pin", None) is None:
+        FusedMoE.pool_cov_dev = torch.zeros(1, dtype=torch.int64, device=dev)
+        # int64[4]: host_belief / dev_minus_host / dev_total / host_seen. The
+        # host half writes [0]; the fill kernel writes [1..3]. Allocated once,
+        # never grown: it is 32 bytes of pinned memory, not a decode buffer.
+        FusedMoE.pool_cov_pin = torch.zeros(4, dtype=torch.int64, pin_memory=True)
+        if hasattr(lk_moe, "set_cov_pin"):
+            lk_moe.set_cov_pin(FusedMoE.pool_cov_pin.data_ptr())
+        else:
+            logger.warning("[cov] this lk_moe has no set_cov_pin: the cross-check "
+                           "will report the device side only")
 
 
 def _pool_rowmajor_swizzled_addrs(info):
@@ -800,6 +1722,7 @@ class FusedMoE(torch.nn.Module):
         self.is_pool_layer = is_lk_pool_layer(self.layer_name)
         self.route_probe = lk_route_probe_enabled()
         self.pool_det_split = is_lk_pool_det_split()
+        self.pool_publish_age = is_lk_pool_publish_age()
         self.pool_split_probe = is_lk_pool_split_probe()
         self.mbox_split = is_pool_mbox_split()
         self._pool_verify_all_rows = get_verify_resident()
@@ -2762,6 +3685,20 @@ class FusedMoE(torch.nn.Module):
                 dtype=torch.float32,
                 requires_grad=False
             ).contiguous()
+            if _pool_lane_join():
+                # The CPU half's fp64 residual, joined against output_gpu by
+                # join_split instead of being collapsed inside the host gemv.
+                FusedMoE.output_gpu_lane = torch.zeros(
+                    (decode_batch_size, self.hidden_size),
+                    device=current_device,
+                    dtype=torch.float64,
+                    requires_grad=False
+                ).contiguous()
+            elif _POOL_LANE_JOIN and join_split is None:
+                logger.warning(
+                    "[lane] this lk_moe wheel has no join_split kernel: the two "
+                    "halves keep rounding separately, so a row still depends on "
+                    "which half computed which expert")
 
         self.lk_moe.set_gpu_decode_live(False)
         if self.is_pool_layer or self.is_gpu_prefill_layer:
@@ -2813,18 +3750,29 @@ class FusedMoE(torch.nn.Module):
             logger.warning(
                 "pool_decode on but lk_moe declined for layer %s "
                 "(master/membership/format/view)", self.layer_id)
+            self._ring_layer = _lk_row_ring_slot(self.layer_name)
             return
         caps = (info or {}).get("kernel_caps")
         if not caps:
             logger.warning(
                 "pool_decode on but no kernel_caps for layer %s format",
                 self.layer_id)
+            self._ring_layer = _lk_row_ring_slot(self.layer_name)
             return
         cfg = self.lk_moe.cfg
         H, I, k = cfg.hidden_size, cfg.intermediate_size, cfg.top_k
         max_real_tokens = max(1, self.max_running_requests)
         rows, gout_rows = _pool_decode_rows(max_real_tokens, k, self._draft_tokens_per_req())
         geo = _pool_kernel_geometry(H, I, k, caps)
+        # The host half must put its intermediate roundings where these kernels do
+        # (one fp32 plane per split-K chunk, one fp32 per row), so it needs the
+        # same geometry. Published once, from the numbers the GPU is launched with.
+        # Only publish it when the row contract is on: publishing it turns the
+        # host gemv onto the staged path, which changes numbers, and that must not
+        # happen for a run that did not ask for it.
+        if hasattr(lk_moe, "set_row_contract"):
+            lk_moe.set_row_contract(geo["NGK"] if _POOL_ROW_CONTRACT else 0,
+                                    geo["KS"] if _POOL_ROW_CONTRACT else 0)
         _pool_alloc_shared(max_real_tokens, rows, gout_rows, H, I, geo["NGK"])
         wa, sa, rb_up, layout = _pool_rowmajor_swizzled_addrs(info)
         self._pool_layer_info = dict(
@@ -2841,11 +3789,22 @@ class FusedMoE(torch.nn.Module):
         # The resident half is the GEMV trio (the SM12x alternative measured no
         # better than it and cost a fill-time CPU repack, so it is gone).
         self.lk_moe.set_gpu_decode_live(True)
+        self._ring_layer = _lk_row_ring_slot(self.layer_name)
 
     def _pool_decode_launch(self, hidden_states, topk_ids, topk_weights,
                          real_tokens=None, rows_per_token=1, mbox_split=False):
         global _LK_POOL_PROBE_N
         geo = self._pool_layer_info
+        if _POOL_ROW_CONTRACT and hasattr(lk_moe, "set_row_contract"):
+            # The published pair is process-global, but NGK is chosen with this
+            # layer's own budget (k * NB_GATEUP * NGK <= 2048). The MTP draft
+            # layer initialises LAST: with k=1 it publishes (16, 5) while the
+            # main layers (k=10, NB=20, total_iters=80) launch the GPU with
+            # (8, 10). NGK*KS is 80 either way, so the host's own
+            # "mismatched geometry" fallback never fires and every main layer
+            # summed a row in a shape the GPU was never launched with.
+            # Publish it here, from the same dict the launches below use.
+            lk_moe.set_row_contract(geo["NGK"], geo["KS"])
         if (self.pool_split_probe and not get_is_capture_mode()
                 and topk_ids.numel() <= 32):
             try:
@@ -2900,10 +3859,16 @@ class FusedMoE(torch.nn.Module):
             gathered_ids, gathered_weights = topk_ids, topk_weights
         if side_stream is not torch.cuda.current_stream():
             side_stream.wait_stream(torch.cuda.current_stream())
-        if self.pool_det_split:
-            # No guard: a fence we fail to wait on silently voids the very
-            # determinism this knob exists for, so a missing geo["layer"] or a
-            # failing wait must kill the step, not slip past an `except: pass`.
+        if (self.pool_det_split or self.pool_publish_age) and not get_is_capture_mode():
+            # No guard on the wait itself: a fence we fail to wait on silently
+            # voids the very determinism this knob exists for, so a missing
+            # geo["layer"] or a failing wait must kill the step, not slip past an
+            # `except: pass`. Capture is the one case that is skipped on purpose:
+            # cudaStreamWaitEvent on the pump's event is what the capture
+            # disallows (cudaErrorStreamCaptureInvalidated, measured 11-26 at
+            # slot_table_fill), and skipping it there costs nothing -- the rows
+            # a capture reads are the ones the replay's pre-replay
+            # pool_wait_all_fences covers, not rows published mid-capture.
             lk_moe.pool_wait_fence(geo["layer"], side_stream.cuda_stream)
         with torch.cuda.stream(side_stream):
             if mbox_split:
@@ -2921,7 +3886,21 @@ class FusedMoE(torch.nn.Module):
                     hidden_states.data_ptr(), topk_ids.data_ptr(),
                     topk_weights.data_ptr(), 0,
                     real_tokens=-1 if real_tokens is None else real_tokens,
-                    rows_per_token=rows_per_token, mode=1)
+                    rows_per_token=rows_per_token, mode=1,
+                    # The lane MUST be armed here, not only at the mode-2 join:
+                    # the worker this doorbell starts is what folds the row, and
+                    # cpu_decode_impl arms set_lane_out() from THIS argument.
+                    # Left at 0, the worker takes the collapse branch (acc +=
+                    # residual) and the mode-2 copy still ships the residual, so
+                    # join_split adds it twice -- measured: the first decode step
+                    # of an identical 32000-token request changed (S190). The
+                    # mode-1 branch returns after the doorbell, so passing the
+                    # pointer here copies nothing by itself.
+                    output_lane_gpu=(
+                        FusedMoE.output_gpu_lane.data_ptr()
+                        if (_pool_lane_join()
+                            and getattr(FusedMoE, "output_gpu_lane", None) is not None)
+                        else 0))
             if rows_per_token > 1:
                 gather_rows[(triton.cdiv(n_slots, 128),)](
                     topk_ids, topk_weights, gathered_ids, gathered_weights,
@@ -2932,7 +3911,23 @@ class FusedMoE(torch.nn.Module):
             # behind the pump's H2D) were the whole speed regression.
             slot_table_fill[(1,)](
                 gathered_ids, geo["snapshot_addr"], slot_tab, n_slots,
-                BLOCK=triton.next_power_of_2(n_slots))
+                BLOCK=triton.next_power_of_2(n_slots),
+                cov_ptr=(FusedMoE.pool_cov_dev.data_ptr()
+                         if getattr(FusedMoE, "pool_cov_dev", None) is not None else 0),
+                pin_ptr=(FusedMoE.pool_cov_pin.data_ptr()
+                         if getattr(FusedMoE, "pool_cov_pin", None) is not None else 0),
+                COVER=getattr(FusedMoE, "pool_cov_dev", None) is not None)
+            if getattr(FusedMoE, "pool_cov_pin", None) is not None and \
+                    not get_is_capture_mode():
+                # Counters are cumulative, so they can be read at any eager
+                # moment -- there is no per-step print to lose inside a replay.
+                FusedMoE._pool_cov_n = getattr(FusedMoE, "_pool_cov_n", 0) + 1
+                if FusedMoE._pool_cov_n % 1024 == 0:
+                    v = FusedMoE.pool_cov_pin.tolist()
+                    logger.info(
+                        "[cov] host_belief=%d device_total=%d diff=%d "
+                        "(>0 double-counts, <0 misses rows) after %d eager launches",
+                        v[0], v[2], v[1], FusedMoE._pool_cov_n)
             gout_part.zero_()
             if geo["format"] in ("bf16", "fp16"):
                 # 16-bit experts: plain dot products over pool rows, NO scales.
@@ -2989,17 +3984,51 @@ class FusedMoE(torch.nn.Module):
                     FORMAT=geo["format"], FORMAT_PACKED_K=PK, SCALE_SIZE=SSZ,
                     HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
                     ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
-                    LAYOUT=geo["layout"])
+                    LAYOUT=geo["layout"], EXPLICIT_SUM=_POOL_EXPLICIT_SUM,
+                    PRE_ACT=True)
+            lane_dev = getattr(FusedMoE, "pool_gout_lane", None)
+            use_lane = _pool_lane_join() and lane_dev is not None
             reduce_down[(triton.cdiv(H, 1024),)](
                 gout_part, gout[:real_tokens], slot_tab, HIDDEN=H,
                 SLOTS_PER_TOKEN=k, BATCH=real_tokens, BLOCK=1024,
-                RESIDENT_ONLY=1)
+                RESIDENT_ONLY=1, EXPLICIT_SUM=_POOL_EXPLICIT_SUM,
+                gout_lane_ptr=(lane_dev[:real_tokens] if use_lane else 0),
+                LANE=use_lane,
+                cov_ptr=(FusedMoE.pool_cov_dev.data_ptr()
+                         if getattr(FusedMoE, "pool_cov_dev", None) is not None else 0),
+                COVER=getattr(FusedMoE, "pool_cov_dev", None) is not None)
+            if _LK_ROW_DUMP and getattr(self, "_ring_layer", -1) >= 0:
+                _lk_row_record_launch(
+                    gout, hidden_states, gathered_ids, slot_tab, n_slots, H,
+                    real_tokens, self._ring_layer, 0)
+            if _POOL_STEP_LOG:
+                global _LK_POOL_STEP_SEQ, _LK_POOL_ROWS_PREV
+                st = lk_moe.pool_stats()
+                cur = (st.get("rows_cpu", 0), st.get("rows_gpu", 0))
+                if cur != _LK_POOL_ROWS_PREV:
+                    _LK_POOL_STEP_SEQ += 1
+                    logger.warning(
+                        "[step] seq=%d layer=%s cpu_rows=%d gpu_rows=%d resident=%d "
+                        "lag=%d stale=%d",
+                        _LK_POOL_STEP_SEQ, geo.get("layer"),
+                        cur[0] - _LK_POOL_ROWS_PREV[0], cur[1] - _LK_POOL_ROWS_PREV[1],
+                        st.get("resident", -1), st.get("publish_lag", -1),
+                        st.get("stale_slot", -1))
+                    _LK_POOL_ROWS_PREV = cur
         # fence for worker copies: record the pool stream's progress so no
         # inbound H2D lands before these gemvs finish reading their slots.
         self.lk_moe.pool_record_aux(FusedMoE.pool_stream.cuda_stream)
 
     def _cpu_decode(self, hidden_states, topk_weights, topk_ids):
         bs = hidden_states.size(0)
+        # The one input to this call the MoE record does not hold. The record's
+        # ids column says WHICH experts this row was routed to, and every
+        # comparison of two arms has said those ids are the same list -- but an
+        # expert's contribution enters scaled, so "same ids, different row" is
+        # still open if the scale differs. Row sums of the fp32 weights: a
+        # renormalise that changed with the batch width shows up here and
+        # nowhere else.
+        lk_row_record_point(topk_weights, "moe_w")
 
         draft_tokens = self._draft_tokens_per_req()
         rows_per_token = draft_tokens if (draft_tokens > 1 and bs % draft_tokens == 0) else 1
@@ -3030,6 +4059,18 @@ class FusedMoE(torch.nn.Module):
             # while this batch's GPU half never ran -> silently dropped experts.
             self.lk_moe.set_gpu_decode_live(False)
         stream_ptr = torch.cuda.current_stream().cuda_stream
+        # Two ends of the host half's write, recorded as named points so a row that
+        # arrives already holding something else stops being an inference. The mixed
+        # arm's routed row for a 2-row step has been measured at exactly 0.0 and,
+        # once, at the PREVIOUS step's value for the same row: both readings say
+        # "nobody wrote this row", and only these two records can tell that from
+        # "a term of this row was folded by nobody". out_pre is the buffer as the
+        # MoE found it; out_host is the row after the host half (and before the
+        # resident half is added), so
+        #     out_host == out_pre      -> the host half skipped this row
+        #     out_host != out_pre      -> the host half wrote it, and the difference
+        #                                 is in what it folded.
+        lk_row_record_point(FusedMoE.output_gpu[:bs], "out_pre")
         if split:
             # The resident half is queued on the pool stream behind the doorbell;
             # joining after it is the whole point of the split -- the CPU half's
@@ -3048,7 +4089,13 @@ class FusedMoE(torch.nn.Module):
             real_tokens=real_tokens,
             rows_per_token=rows_per_token,
             mode=2 if split else 0,
+            output_lane_gpu=(
+                FusedMoE.output_gpu_lane.data_ptr()
+                if (_pool_lane_join()
+                    and getattr(FusedMoE, "output_gpu_lane", None) is not None)
+                else 0),
         )
+        lk_row_record_point(FusedMoE.output_gpu[:bs], "out_host")
 
         if covered:
             # The resident half lives on the pool's side stream only when the
@@ -3070,7 +4117,39 @@ class FusedMoE(torch.nn.Module):
                     f"(real_tokens={real_tokens}, "
                     f"rows_per_token={rows_per_token}): sizing and launch "
                     f"disagree")
-            if rows_per_token == 1:
+            lane_host = getattr(FusedMoE, "output_gpu_lane", None)
+            lane_dev = getattr(FusedMoE, "pool_gout_lane", None)
+            # This method has no local H (only _pool_decode_launch does); the
+            # join's stride is the row width both buffers were allocated with.
+            H = self.hidden_size
+            if _pool_lane_join() and lane_host is not None and lane_dev is not None:
+                # One rounding, in fp64, over BOTH halves' (acc, residual). The
+                # plain add_ this replaces rounded each half on its own, so the
+                # answer moved whenever the pool changed which side owned which
+                # of the row's k experts -- the run-to-run fork this whole
+                # investigation is about (ledger S185).
+                if rows_per_token == 1 or self._pool_verify_all_rows:
+                    n_rows = (real_tokens if rows_per_token == 1
+                              else real_tokens * rows_per_token)
+                    join_split[(triton.cdiv(n_rows * H, 1024),)](
+                        FusedMoE.output_gpu[:n_rows], lane_host[:n_rows],
+                        FusedMoE.pool_gout[:n_rows], lane_dev[:n_rows],
+                        FusedMoE.output_gpu[:n_rows],
+                        ROWS=n_rows, HIDDEN=H, BLOCK=1024)
+                else:
+                    # Draft rows are folded on the device and the real rows join
+                    # one at a time: gout row `tok` belongs to output row
+                    # `tok * rows_per_token`.
+                    for tok in range(real_tokens):
+                        real_row = tok * rows_per_token
+                        join_split[(triton.cdiv(H, 1024),)](
+                            FusedMoE.output_gpu[real_row:real_row + 1],
+                            lane_host[real_row:real_row + 1],
+                            FusedMoE.pool_gout[tok:tok + 1],
+                            lane_dev[tok:tok + 1],
+                            FusedMoE.output_gpu[real_row:real_row + 1],
+                            ROWS=1, HIDDEN=H, BLOCK=1024)
+            elif rows_per_token == 1:
                 FusedMoE.output_gpu[:real_tokens].add_(
                     FusedMoE.pool_gout[:real_tokens])
             elif self._pool_verify_all_rows:
@@ -3085,6 +4164,16 @@ class FusedMoE(torch.nn.Module):
                     FusedMoE.output_gpu[real_row:real_row + 1].add_(
                         FusedMoE.pool_gout[tok:tok + 1])
 
+        # No capture guard here on purpose: this launch is what puts the record
+        # INSIDE the decode graph. Guarding it keeps the joined row out of the
+        # ring while the resident half's record (queued inside the same call, and
+        # unguarded) replays -- which is exactly what produced 4539 NaN cells and
+        # no data at all on the first run of this probe.
+        if _LK_ROW_DUMP and covered and getattr(self, "_ring_layer", -1) >= 0:
+            _lk_row_record_launch(
+                FusedMoE.output_gpu, hidden_states, topk_ids,
+                FusedMoE.pool_slot_tab, topk_ids.numel(), self.hidden_size,
+                hidden_states.size(0), self._ring_layer, 1)
         output = FusedMoE.output_gpu[:hidden_states.size(0)]
         if self.check_nan_in_output:
             torch.nan_to_num(output, nan=0.0, out=output)
@@ -3092,6 +4181,8 @@ class FusedMoE(torch.nn.Module):
  
 
     def _cpu_prefill(self, hidden_states, topk_weights, topk_ids): 
+        _lk_row_prefill_tick(getattr(self, "_ring_layer", -1))
+        _lk_pool_trace_record(self, topk_ids)
         expert_ids_cpu = topk_ids.to(dtype=torch.int32, device='cpu', non_blocking=True)
         weights_cpu = topk_weights.to(dtype=torch.float32, device='cpu', non_blocking=True)
         hidden_states_cpu = hidden_states.to(device='cpu', non_blocking=True)
@@ -3152,6 +4243,7 @@ class FusedMoE(torch.nn.Module):
         drv.enable_w4a4(a13.amax(), a2.amax() / ratio)
 
     def _gpu_prefill(self, hidden_states, topk_weights, topk_ids):
+        _lk_row_prefill_tick(getattr(self, "_ring_layer", -1))
         ev, gout = self._gpu_prefill_driver.prefill_gpu(
             hidden_states, topk_ids, topk_weights)
         torch.cuda.current_stream().wait_event(ev)
