@@ -35,6 +35,9 @@ from sglang.kernels.ops.quantization.fp8_emulate import (
 )
 from sglang.srt.utils import logger
 from sglang.srt.utils.common import (
+    get_engram_gate_soft_us,
+    is_engram_fault_loud,
+    is_engram_gate_release_on_limit,
     is_lk_engram_nvme_enabled,
     lk_nvme_cache_bytes,
     lk_nvme_direct,
@@ -52,12 +55,12 @@ _CHUNK = _RING // 2
 # Soft limit: past this the gate flags err (slow-disk signal) but keeps
 # waiting. The gate never releases on time; only a dead filler -- caught
 # loudly by the scheduler watchdog -- can hold a stream now.
-_GATE_SOFT_US = int(os.environ.get("LK_ENGRAM_GATE_SOFT_US", "300000"))
+_GATE_SOFT_US = get_engram_gate_soft_us()
 # A/B harness only: 1 restores the legacy release-on-timeout semantics.
-_GATE_RELEASE_ON_LIMIT = int(os.environ.get("LK_ENGRAM_GATE_RELEASE_ON_LIMIT", "0"))
+_GATE_RELEASE_ON_LIMIT = is_engram_gate_release_on_limit()
 # A/B harness only: 0 keeps storming after a fault instead of raising, so a
 # legacy-semantics arm can expose silent damage. Never 0 in production.
-_FAULT_LOUD = int(os.environ.get("LK_ENGRAM_FAULT_LOUD", "1"))
+_FAULT_LOUD = is_engram_fault_loud()
 
 
 def checkpoint_table(model_path, layer_id, rows, dim):

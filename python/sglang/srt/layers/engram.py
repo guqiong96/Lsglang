@@ -89,6 +89,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 from sglang.srt.utils.common import (
+    is_super_chunk_debug,
     get_lk_engram_nvme_cache_bytes,
     get_lk_engram_nvme_staging_bytes,
     is_lk_engram_nvme_enabled,
@@ -97,7 +98,7 @@ from sglang.srt.utils.common import (
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 
 logger = logging.getLogger(__name__)
-_SC_DEBUG = os.environ.get("LK_SC_DEBUG", "0") not in ("", "0")
+_SC_DEBUG = is_super_chunk_debug()
 _SC_LOGGED = False
 
 
@@ -973,7 +974,7 @@ class _HostTable:
             drop_checkpoint_page_cache()
             self._collapse()
             mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
-        knob = "shmem_enabled" if self.layout == "shared" else "enabled"
+        knob = "shmem_enabled" if per_node else "enabled"
         if huge_kb < mapped_kb * 0.98 and _thp_mode(knob) != "never":
             # khugepaged is the last folder before we pin: give it a bounded
             # window so registration does not strand the table on base pages.

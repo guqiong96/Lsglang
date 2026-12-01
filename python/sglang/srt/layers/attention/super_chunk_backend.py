@@ -26,7 +26,6 @@ plain primary-forward, i.e. today's behaviour (safe side).
 from __future__ import annotations
 
 import copy
-import os
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
@@ -35,13 +34,17 @@ from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
 )
 from sglang.srt.utils import logger
+from sglang.srt.utils.common import (
+    is_super_chunk_debug,
+    super_chunk_loop_disabled,
+)
 
 # One line per process, not per wrapper instance: the wrapper is built per
 # layer, so a per-instance guard prints the same line once per layer per rank.
 # One-shot diagnostics (which plan was taken, why the wrapper declined). Off
 # by default: they are useful while chasing a layout bug and pure noise in a
-# production boot log.
-_SC_DEBUG = os.environ.get("LK_SC_DEBUG", "0") not in ("", "0")not in ("", "0")
+# production boot log. The name is parsed once, in the LK_* registry.
+_SC_DEBUG = is_super_chunk_debug()
 _SC_ACTIVE_LOGGED = False
 _SC_WARNED_REASONS = set()
 
@@ -417,7 +420,10 @@ class SuperChunkAttnBackend(AttentionBackend):
         self._child_bounds: Optional[List[Tuple[int, int]]] = None
         self.token_to_kv_pool = primary.token_to_kv_pool
         self.req_to_token_pool = primary.req_to_token_pool
-        self.kv_index_translator = primary.kv_index_translator
+        # Not in the delegation loop below: upstream d5bc823ad5 took kv_index_translator
+        # off AttentionBackend, so dir() no longer reaches it; forward it if it exists.
+        if hasattr(primary, "kv_index_translator"):
+            self.kv_index_translator = primary.kv_index_translator
         self.extend_dummy_seqs_capped_by_req_pool = getattr(
             primary, "extend_dummy_seqs_capped_by_req_pool", False
         )
@@ -619,7 +625,7 @@ class SuperChunkAttnBackend(AttentionBackend):
                 and self._child_batches is not None
                 and (q is not None or mixed_qkv is not None)
             ):
-                # The one silent-哑火 mode: a model-side kwarg outside the
+                # The one silent no-op mode: a model-side kwarg outside the
                 # whitelist disables the loop for that layer EVERY forward.
                 # Loud once per key set, quiet after.
                 sig = tuple(sorted(unknown))
@@ -790,21 +796,6 @@ def super_chunk_in_late_tail(forward_batch) -> bool:
     return md is not None and md is tail
 
 
-def _loop_disabled(name: str) -> bool:
-    """Diagnostic gates for the model-side per-sub-chunk loops.
-
-    LK_SC_NO_LOOPS turns every one of them off at once -- the attention wrapper
-    still sub-chunks, so this isolates "wrapper child path" from "model-side
-    projection/compressor loop". LK_SC_NO_<NAME> turns a single loop off. Both
-    are diagnosis-only and go away with the fix.
-    """
-    if not name:
-        return False
-    if os.environ.get("LK_SC_NO_LOOPS", "0") not in ("", "0"):
-        return True
-    return os.environ.get(f"LK_SC_NO_{name.upper()}", "0") not in ("", "0")
-
-
 def super_chunk_token_plan(forward_batch: ForwardBatch, name: str = ""):
     """Model-layer entry point: the active sub-chunk plan or None.
 
@@ -814,7 +805,7 @@ def super_chunk_token_plan(forward_batch: ForwardBatch, name: str = ""):
     with a child view route back through SuperChunkAttnBackend.forward to the
     matching child backend without any further slicing.
     """
-    if _loop_disabled(name):
+    if super_chunk_loop_disabled(name):
         return None
     backend = _super_chunk_backend(forward_batch)
     plan_fn = getattr(backend, "super_chunk_plan", None)

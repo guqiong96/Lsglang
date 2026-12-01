@@ -5,6 +5,8 @@ Everything LK_* lives here so the knobs have a single source of truth; callers
 keep importing the names from ``sglang.srt.utils.common`` (compat re-export).
 """
 
+import logging
+import os
 import warnings
 
 import torch
@@ -100,9 +102,17 @@ def is_lk_gpu_prefill_enabled() -> bool:
     return is_lk_moe_feature_enabled() and get_gpu_prefill_min_tokens() > 0
 
 def get_super_chunk_size() -> int:
+    # The MoE big-segment width: max()ed with --chunked-prefill-size into the token
+    # width of one forward. It raises that width and never narrows it.
     if not is_lk_gpu_prefill_enabled():
         return 0
     return get_int_env_var("LK_GPU_PREFILL_SUB_M", default=0)
+
+
+def get_forward_token_width(chunked_prefill_size: int | None) -> int:
+    # The token width of ONE forward. Every reader takes it from here so none of them can
+    # settle a different width than the scheduler did.
+    return max(chunked_prefill_size or 0, get_super_chunk_size())
 
 def get_pool_inflight() -> int:
     # Pump in-flight depth; backpressure caps at 8x it. 12 false-positived.
@@ -142,6 +152,66 @@ def is_lk_pool_det_split() -> bool:
 def is_lk_pool_split_probe() -> bool:
     return is_lk_moe_feature_enabled() and get_bool_env_var(
         "LK_POOL_SPLIT_PROBE", default="false")
+
+
+# ---------------------------------------------------------------------------
+# Super-chunk (super-mix prefill) diagnostics. Parsed by get_bool_env_var like
+# ---------------------------------------------------------------------------
+
+def is_super_chunk_debug() -> bool:
+    # The one switch for the super-chunk wrapper's and the model-side plan's
+    # diagnostic lines.
+    return get_bool_env_var("LK_SUPER_CHUNK_DEBUG", default="false")
+
+
+def super_chunk_loop_disabled(name: str) -> bool:
+    """Off-switches for the model-side per-sub-chunk loops (projection,
+    compressor, ...). LK_SUPER_CHUNK_NO_LOOPS turns them all off at once - the
+    attention wrapper still sub-chunks, so that separates "wrapper child path"
+    from "model-side loop" - and LK_SUPER_CHUNK_NO_<NAME> turns one off.
+    Diagnosis only: the loops they gate are already correct."""
+    if not name:
+        return False
+    if get_bool_env_var("LK_SUPER_CHUNK_NO_LOOPS", default="false"):
+        return True
+    return get_bool_env_var(f"LK_SUPER_CHUNK_NO_{name.upper()}", default="false")
+
+
+# ---------------------------------------------------------------------------
+# Engram-on-NVMe gate tuning, read once here so one export cannot mean two things
+# depending on which module parsed it last.
+# ---------------------------------------------------------------------------
+
+def get_engram_gate_soft_us() -> int:
+    # Past this wait the completion gate flags err (a slow-disk signal) but keeps
+    # waiting: the gate never releases on time.
+    return get_int_env_var("LK_ENGRAM_GATE_SOFT_US", default=300_000)
+
+
+def is_engram_gate_release_on_limit() -> bool:
+    # A/B harness only: restores the legacy release-on-timeout semantics.
+    return get_bool_env_var("LK_ENGRAM_GATE_RELEASE_ON_LIMIT", default="false")
+
+
+def is_engram_fault_loud() -> bool:
+    # A/B harness only: off keeps storming after a fault instead of raising, so a
+    # legacy-semantics arm can expose silent damage. Never off in production.
+    return get_bool_env_var("LK_ENGRAM_FAULT_LOUD", default="true")
+
+
+def get_ple_block_mb() -> int:
+    # Override for the PLE short-conv block, in MB (0 = derive it from the
+    # channel count). Byte conversion stays with the caller that owns the layout.
+    return get_int_env_var("LK_PLE_BLOCK_MB", default=0)
+
+
+def is_spec_probe_enabled() -> bool:
+    return get_bool_env_var("LK_SPEC_PROBE", default="false")
+
+
+def is_qsa_share_disabled() -> bool:
+    return get_bool_env_var("LK_DISABLE_QSA_SHARE", default="false")
+
 
 def get_prefill_wave_experts() -> int:
     # Wave width is cutlass-only; normalise it here, not in the tier.
@@ -265,8 +335,7 @@ def regist_lk_pool_member(layer_name: str, model_type: str) -> None:
         return
     _pool_ids[lid] = len(_pool_main_layers) + len(_pool_draft_layers)
     if get_pool_log() > 0:
-        import logging as _lg
-        _lg.getLogger(__name__).info(
+        logger.info(
             "[pool] registry-add %s type=%s id=%d (main=%d draft=%d)",
             lid, model_type, _pool_ids[lid],
             len(_pool_main_layers), len(_pool_draft_layers))
@@ -279,38 +348,15 @@ def lk_pool_id(layer_name: str) -> int:
     return _pool_ids.get(str(layer_name), -1)
 
 
-_member_map_logged: tuple = ()
-
-
-def log_pool_member_map() -> None:
-    global _member_map_logged
-    if get_pool_log() <= 0:
-        return
-    snap = (len(_pool_main_layers), len(_pool_draft_layers))
-    if snap == _member_map_logged:
-        return
-    _member_map_logged = snap
-    logger.info(
-        "[pool] registry: %d member layers = %d main (L0..L%d) + %d draft "
-        "(L%d..L%d); draft layers are %s",
-        sum(snap), snap[0], max(snap[0] - 1, 0), snap[1],
-        snap[0], max(snap[0] + snap[1] - 1, 0),
-        _pool_draft_layers or "none",
-    )
-
-
 _spec_draft_moe_layers: int = 0
 
 
 def record_spec_draft_moe_layers(n: int) -> None:
     # The region is sized before any draft layer exists, so it declares its count.
     global _spec_draft_moe_layers
-    import os as _os
     if get_pool_log() > 0:
-        import logging as _lg
-        _lg.getLogger(__name__).info(
-            "[pool] registry-spec record n=%d pid=%d (was %d)", int(n),
-            _os.getpid(), _spec_draft_moe_layers)
+        logger.info("[pool] registry-spec record n=%d pid=%d (was %d)", int(n),
+                    os.getpid(), _spec_draft_moe_layers)
     _spec_draft_moe_layers = max(_spec_draft_moe_layers, int(n))
 
 
@@ -319,8 +365,7 @@ def get_pool_member_layers() -> int:
     _n = len(_pool_main_layers) + max(len(_pool_draft_layers),
                                       _spec_draft_moe_layers)
     if get_pool_log() > 0:
-        import logging as _lg
-        _lg.getLogger(__name__).info(
+        logger.info(
             "[pool] registry-count main=%d draft=%d spec_declared=%d -> %d",
             len(_pool_main_layers), len(_pool_draft_layers),
             _spec_draft_moe_layers, _n)
@@ -350,6 +395,85 @@ def is_pool_mbox_split() -> bool:
         "LK_POOL_MBOX_SPLIT", default="false")
 
 
+def is_lk_pool_publish_age() -> bool:
+    """Publish each slot claim one pump step after it was issued, so the GPU/CPU
+    split is a function of the routing history rather than of DMA completion.
+
+    The pool publishes a slot to mean "the GPU half computes this expert".
+    Today that verdict asks whether the H2D copy has finished, so the same routing
+    splits differently from one run to the next: 620/914 same-routing decode calls
+    had a different number of experts on the GPU half. A row computed on both
+    halves differs bitwise, so that churn alone is what makes decode outputs
+    change while the model runs. Publishing by claim age instead removes the
+    dependence on DMA timing; the copy fence still orders the read (the C++ side
+    falls back to the old rule when a row cannot be proven covered, and counts
+    that in pool_stats()['age_timeout'], which must stay 0). CUDA-graph replay has
+    to wait on those fences first, which the park window already does.
+    """
+    return is_lk_pool_enabled() and get_bool_env_var(
+        "LK_POOL_PUBLISH_AGE", default="false")
+
+
 def enabled_layerwise_load() -> bool:
     return get_bool_env_var("LK_MOE_LAYERWISE_LOAD", default="false")
 
+
+
+def expert_weight_alloc_device(layer) -> object:
+    """Device to allocate a MoE layer's expert weights on, or None to leave the
+    choice to torch (what the framework does without lk_moe).
+
+    Asking torch.cuda.current_device() unconditionally is wrong three ways over:
+    it allocates CUDA tensors in a run that never asked for a GPU (upstream
+    builds real FusedMoE layers under ``override_server_args(device="cpu")`` and
+    asserts the loaded weights stay on CPU), it moves a pool layer's host-resident
+    weights onto the device, and it drags the weights of a holder that is not a
+    FusedMoE at all (Inkling's batch-dense shared expert) onto the GPU behind the
+    holder's back, which is what the borrowed-weight contract forbids.
+
+    So: only a FusedMoE that lk_moe keeps GPU-resident is allocated on the device.
+    """
+    from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+    from sglang.srt.runtime_context import get_device
+
+    try:
+        run_device = get_device().device
+    except ValueError:
+        # No runtime context yet (weights built before server args exist, or by a unit
+        # test): let torch decide; reaching for CUDA here would invent a device.
+        return None
+    if run_device != "cuda":
+        # Never reach for CUDA in a run that is not on CUDA.
+        return run_device
+    if isinstance(layer, FusedMoE):
+        if layer.is_gpu_resident_layer:
+            return torch.cuda.current_device()
+        return "cpu"
+    # Not a FusedMoE: no residency to honour, so allocate the way the framework
+    # does and let the model loader move it.
+    return None
+
+
+# lk_moe NVMe knobs: single registration point for every consumer (engram / PLE
+def lk_nvme_direct(master_enabled: bool) -> bool:
+    return bool(master_enabled) and get_bool_env_var("LK_NVME_DIRECT", "false")
+
+
+def is_lk_engram_nvme_enabled() -> bool:
+    # Engram-on-NVMe: single spelling, single point.
+    return get_bool_env_var("LK_ENGRAM_NVME", default="false")
+
+
+def get_lk_engram_nvme_cache_bytes() -> int:
+    # Budget in MB (byte conversion lives here; the env UI never speaks bytes).
+    return get_int_env_var("LK_ENGRAM_NVME_CACHE_MB", 1024) << 20
+
+
+def get_lk_engram_nvme_staging_bytes() -> int:
+    return get_int_env_var("LK_ENGRAM_NVME_STAGING_MB", 128) << 20
+
+
+def lk_nvme_cache_bytes(master_enabled: bool) -> int:
+    if not master_enabled:
+        return 0
+    return get_int_env_var("LK_NVME_CACHE_MB", 1024) << 20

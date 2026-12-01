@@ -129,9 +129,9 @@ from sglang.srt.utils.async_probe import (
     maybe_detect_oob,
 )
 from sglang.srt.utils.common import fast_topk
+from sglang.srt.utils.common import is_qsa_share_disabled, is_spec_probe_enabled
 from sglang.srt.utils.device import (
     get_available_gpu_memory,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_hip,
@@ -181,7 +181,7 @@ class _SpecStageProbe:
     not-yet-done event just defers the flush (no sync in the hot path)."""
 
     def __init__(self):
-        self.on = get_bool_env_var("LK_SPEC_PROBE")
+        self.on = is_spec_probe_enabled()
         self.pending = []
         self.sums = {}
         self.cnt = {}
@@ -302,7 +302,7 @@ def _load_checkpoint_tensor(
 def _qsa_index_share_requested(hf_config) -> bool:
     """--json-model-override-args writes top-level hf_config attributes, while
     checkpoint configs carry the flag on the nested text_config; read both."""
-    if get_bool_env_var("LK_DISABLE_QSA_SHARE"):
+    if is_qsa_share_disabled():
         return False
     text_config = getattr(hf_config, "text_config", hf_config)
     return bool(
@@ -717,7 +717,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # when it is merely slow, a wedged TP group when it lands while the peer rank
         # is parked in a collective. This runs on the eager path too, which is why it
         # sits above the graph-backend early returns.
-        if self.topk == 1 and torch.cuda.is_available():
+        # Read what the warm-up needs through getattr so a worker that has neither a
+        model_runner = getattr(getattr(self, "target_worker", None), "model_runner", None)
+        req_to_token_pool = getattr(self.draft_runner, "req_to_token_pool", None)
+        if (
+            self.topk == 1
+            and torch.cuda.is_available()
+            and model_runner is not None
+            and req_to_token_pool is not None
+        ):
             server_args = getattr(self.draft_runner, "server_args", None)
             # Page size from the KV allocator, the same source `prepare_for_draft`
             # reads (`batch.token_to_kv_pool_allocator.page_size`). It is NOT on the
@@ -725,16 +733,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # None, which silently collapses the track-interval set to {0} -- the
             # exact gap this warm-up exists to close, hidden again.
             page_size = getattr(
-                getattr(
-                    self.target_worker.model_runner,
-                    "token_to_kv_pool_allocator",
-                    None,
-                ),
+                getattr(model_runner, "token_to_kv_pool_allocator", None),
                 "page_size",
                 None,
             )
             track_intervals = draft_track_intervals(page_size)
-            req_to_token = self.draft_runner.req_to_token_pool.req_to_token
+            req_to_token = req_to_token_pool.req_to_token
             launches = prewarm_draft_step_path(
                 req_to_token,
                 topk=self.topk,
@@ -754,6 +758,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     f"bs up to {getattr(server_args, 'max_running_requests', None)}, "
                     f"page_size={page_size}, track intervals {track_intervals}.",
                 )
+        elif self.topk == 1 and torch.cuda.is_available():
+            log_info_on_rank0(
+                logger,
+                "Eager draft kernel warm-up skipped: this worker has no model runner "
+                "or no draft pool, so nothing was prewarmed.",
+            )
 
         self.cuda_graph_runner = None
         self.cuda_graph_runner_for_draft_extend = None

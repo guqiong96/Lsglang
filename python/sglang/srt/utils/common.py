@@ -77,13 +77,18 @@ logger = logging.getLogger(__name__)
 from sglang.srt.utils.lk_moe_env import (  # noqa: F401  (compat re-export)
     enabled_layerwise_load,
     get_draft_pool_slots,
+    get_engram_gate_soft_us,
+    get_forward_token_width,
     get_gpu_prefill_engine,
     get_gpu_prefill_min_tokens,
     get_gpu_prefill_quant,
     get_gpu_resident_env_var,
     get_hf_mbox,
+    get_lk_engram_nvme_cache_bytes,
+    get_lk_engram_nvme_staging_bytes,
     get_lk_ple_probe_dump_path,
     get_model_type_from_layer_name,
+    get_ple_block_mb,
     get_pool_inflight,
     get_pool_log,
     get_pool_member_layers,
@@ -96,6 +101,9 @@ from sglang.srt.utils.lk_moe_env import (  # noqa: F401  (compat re-export)
     get_verify_pump,
     get_verify_resident,
     is_draft_layer,
+    is_engram_fault_loud,
+    is_engram_gate_release_on_limit,
+    is_lk_engram_nvme_enabled,
     is_lk_gpu_prefill_enabled,
     is_lk_moe_feature_enabled,
     is_lk_moe_gpu_resident_layer,
@@ -105,16 +113,23 @@ from sglang.srt.utils.lk_moe_env import (  # noqa: F401  (compat re-export)
     is_lk_pool_det_split,
     is_lk_pool_enabled,
     is_lk_pool_layer,
+    is_lk_pool_publish_age,
     is_lk_pool_split_probe,
     is_lk_prefill_debug,
     is_main_layer,
     is_numa_interleave_enabled,
     is_pool_mbox_split,
     is_prefill_w4a4,
+    is_qsa_share_disabled,
+    is_spec_probe_enabled,
+    is_super_chunk_debug,
+    lk_nvme_cache_bytes,
+    lk_nvme_direct,
     lk_pool_id,
     lk_route_probe_enabled,
     park_lk_moe_expert_pool,
     regist_lk_pool_member,
+    super_chunk_loop_disabled,
     wait_lk_moe_pool_fences,
 )
 torch_release = pkg_version.parse(torch.__version__).release
@@ -897,6 +912,10 @@ def align_cute_dsl_arch_to_current_device() -> None:
     device gives the same string the auto-detection would produce on a
     homogeneous host, so nothing changes there.
     """
+    # Imported here, not at the top: `utils.device` imports this module, so a
+    # module-level import would be circular (and `utils/__init__` imports both).
+    from sglang.srt.utils.device import is_cuda
+
     if not is_cuda():
         return
     try:
@@ -939,35 +958,6 @@ def align_cute_dsl_arch_to_current_device() -> None:
         envar = getattr(dsl, "envar", None)
         if envar is not None:
             envar.arch = arch
-
-
-# lk_moe NVMe knobs: single registration point for every consumer (engram / PLE
-# / the vllm backend). LK_NVME_DIRECT switches the row filler from page-cache
-# pread to O_DIRECT + a pinned direct-mapped cache (LK_NVME_CACHE_MB); it only
-# takes effect under the feature's own master switch, so turning that off makes
-# these inert again.
-def lk_nvme_direct(master_enabled: bool) -> bool:
-    return bool(master_enabled) and get_bool_env_var("LK_NVME_DIRECT", "false")
-
-
-def is_lk_engram_nvme_enabled() -> bool:
-    # Engram-on-NVMe: single spelling, single point.
-    return get_bool_env_var("LK_ENGRAM_NVME")
-
-
-def get_lk_engram_nvme_cache_bytes() -> int:
-    # Budget in MB (byte conversion lives here; the env UI never speaks bytes).
-    return get_int_env_var("LK_ENGRAM_NVME_CACHE_MB", 1024) << 20
-
-
-def get_lk_engram_nvme_staging_bytes() -> int:
-    return get_int_env_var("LK_ENGRAM_NVME_STAGING_MB", 128) << 20
-
-
-def lk_nvme_cache_bytes(master_enabled: bool) -> int:
-    if not master_enabled:
-        return 0
-    return get_int_env_var("LK_NVME_CACHE_MB", 1024) << 20
 
 
 # Historical LVLLM_* env names are renamed to the unified LK_* names once at
