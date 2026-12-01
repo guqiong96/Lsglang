@@ -730,6 +730,108 @@ def _drop_page_cache_once(reason: str) -> None:
 # base addr ... and size of ... pages"), so the pin is applied in 1 GiB steps.
 _PIN_GRANULE = 1 << 30
 
+# MADV_POPULATE_WRITE (Linux 5.14+), missing from Python's mmap module.
+_MADV_POPULATE_WRITE = 23
+
+# Granule for the table pre-fault, and the threshold past which one granule is
+# worth a log line. See prefault_host_table for why this is a syscall now.
+_POPULATE_GRANULE = 1 << 30
+_POPULATE_SLOW_S = 10.0
+
+
+@functools.cache
+def _libc() -> ctypes.CDLL:
+    lib = ctypes.CDLL(None, use_errno=True)
+    lib.madvise.restype = ctypes.c_int
+    lib.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    return lib
+
+
+def prefault_host_table(mm: mmap.mmap, addr: int, total: int, label: str) -> float:
+    """Make every page of a host table exist, in bounded calls, and report seconds.
+
+    This used to be `np.frombuffer(mm, uint8)[::PAGE] = 0`: one store every 4 KiB,
+    which looks free on an idle box -- 0.09 s/GiB measured here -- and is not free
+    otherwise. Every one of those stores is a write fault inside a VM_HUGEPAGE VMA,
+    so it asks for a 2 MiB block; when the NUMA node serving it has no free block,
+    that request reclaims and compacts *synchronously on the fault path* and then
+    falls back to a base page anyway. Watched live on the 5060Ti launch (8 nodes
+    x ~126 GiB, every node down to single-digit GiB free): 88-2000 s/GiB, 100%
+    system time, pgscan_direct +60k..135k per 6 s, thp_fault_fallback racing while
+    thp_fault_alloc stayed ~0 -- i.e. minutes per GiB buying exactly the base pages
+    the pre-fault exists to avoid, and a boot that looks hung for fifteen minutes
+    with one line of log at the start of it and none at the end.
+
+    MADV_POPULATE_WRITE asks the kernel to walk the range instead of being walked
+    fault by fault. Measured under the same pressure (192 GiB held, held across all
+    nodes so the deficit is per-node like the real one): 0.11 s/GiB, unchanged from
+    the no-pressure control (0.13 s/GiB), where the strided store degraded 6.7x, and
+    the pages still end up huge (THP fault alloc 4104 / fallback 1, AnonHugePages
+    +8.0 GiB of 8.0). One syscall per granule also means the work has a shape: a
+    stall stops being invisible, because the granule that is stuck is the line that
+    is missing.
+
+    Granular rather than one call over the whole shard, for the same reason as
+    _register's pin, and with the whole-range call tried first. What it replaced,
+    from the first launch that carried it: 47 GiB per rank in 6.5 s on both ranks
+    and both tables, where the same step had taken the better part of 20 minutes.
+
+    Kernels without MADV_POPULATE_WRITE (or an unaligned address, which cannot be
+    advised) get the old strided fill: slow, but it has always worked.
+    """
+    t0 = time.perf_counter()
+    if addr % mmap.PAGESIZE == 0:
+        err = _populate(addr, total)
+        if err is None:
+            return time.perf_counter() - t0
+        reason = f"madvise(MADV_POPULATE_WRITE) -> errno {err}"
+    else:
+        reason = f"unaligned base address {addr:#x}"
+    # Fallback path: unchanged behaviour, but now timed, because an unannounced
+    # fallback on an old kernel is indistinguishable from the stall described above.
+    np.frombuffer(mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+    logger.warning(
+        "engram host table %s: pre-fault fell back to the strided fill (%s); "
+        "%.0f GiB took %.0f s",
+        label,
+        reason,
+        total / 2**30,
+        time.perf_counter() - t0,
+    )
+    return time.perf_counter() - t0
+
+
+def _populate(addr: int, total: int) -> Optional[str]:
+    """Pre-fault `total` bytes; None on success, the errno as text on failure."""
+    libc = _libc()
+    if libc.madvise(ctypes.c_void_p(addr), total, _MADV_POPULATE_WRITE) == 0:
+        return None
+    err = ctypes.get_errno()
+    if err not in (errno.EINVAL, errno.ENOSYS, errno.ENOMEM):
+        # A whole-range failure the granules cannot explain: let the caller fall
+        # back rather than loop over a range the kernel has already refused.
+        return str(err)
+    granule = min(_POPULATE_GRANULE, total)
+    off = 0
+    while off < total:
+        size = min(granule, total - off)
+        t0 = time.perf_counter()
+        if libc.madvise(ctypes.c_void_p(addr + off), size, _MADV_POPULATE_WRITE) != 0:
+            return str(ctypes.get_errno())
+        dt = time.perf_counter() - t0
+        if dt > _POPULATE_SLOW_S:
+            logger.warning(
+                "engram host table pre-fault: %.0f/%.0f GiB done, this %d GiB granule "
+                "took %.0f s (%.1f s/GiB)",
+                off / 2**30,
+                total / 2**30,
+                size // 2**30,
+                dt,
+                dt / (size / 2**30),
+            )
+        off += size
+    return None
+
 
 @functools.cache
 def _hip_runtime() -> ctypes.CDLL:
@@ -820,7 +922,17 @@ class _HostTable:
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
             _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            seconds = prefault_host_table(self.mm, self.bytes.data_ptr(), nbytes, name)
+            # The number whose absence made a 15-minute stall here unreadable: this
+            # line, or the granule warning inside the helper, is now the whole story.
+            gib = nbytes / 2**30
+            logger.info(
+                "engram host table %s: pre-faulted %.0f GiB in %.1f s (%.2f s/GiB)",
+                name,
+                gib,
+                seconds,
+                seconds / max(gib, 1e-9),
+            )
         if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
