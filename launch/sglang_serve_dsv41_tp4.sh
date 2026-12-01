@@ -53,6 +53,7 @@ sglang serve --sleep-on-idle \
   --served-model-name DeepSeek-V4.1-Flash-1017 \
   --host 0.0.0.0 \
   --port 8070 \
+  --admin-api-key lkmoe-admin \
   --trust-remote-code \
   --enable-decoder-swa-bounded-replay \
   --tensor-parallel-size 4 \

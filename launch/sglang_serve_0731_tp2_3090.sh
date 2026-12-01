@@ -48,6 +48,7 @@ sglang serve --sleep-on-idle \
   --served-model-name DeepSeek-V4-Flash-0731 \
   --host 0.0.0.0 \
   --port 8070 \
+  --admin-api-key lkmoe-admin \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-running-requests 2 \

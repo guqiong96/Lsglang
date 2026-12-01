@@ -44,6 +44,7 @@ sglang serve --sleep-on-idle \
   --served-model-name Qwen3.8-Flash-Next-NVFP4 \
   --host 0.0.0.0 \
   --port 8070 \
+  --admin-api-key lkmoe-admin \
   --trust-remote-code \
   --tensor-parallel-size 2 \
   --max-running-requests 2 \
