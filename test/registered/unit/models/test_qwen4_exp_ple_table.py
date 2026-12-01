@@ -101,8 +101,9 @@ class TestPleFileTableAllocator(CustomTestCase):
             self.assertNotEqual(a, b)
 
     def test_unknown_backend_rejected(self):
+        # This fork has an "nvme" PLE backend, so the name that has to be rejected
         with self.assertRaises(ValueError):
-            allocate_ple_host_table((4, 4), torch.bfloat16, "nvme", None)
+            allocate_ple_host_table((4, 4), torch.bfloat16, "no_such_backend", None)
 
     def test_pinned_backend_unchanged(self):
         if not torch.cuda.is_available():

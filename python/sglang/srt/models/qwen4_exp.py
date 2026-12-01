@@ -118,7 +118,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     get_bool_env_var,
-    get_int_env_var,
     get_super_chunk_size,
     is_cuda,
     is_hip,
@@ -126,6 +125,7 @@ from sglang.srt.utils import (
     logger,
 )
 from sglang.srt.utils.common import lk_nvme_cache_bytes, lk_nvme_direct
+from sglang.srt.utils.common import get_ple_block_mb
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -713,11 +713,20 @@ def _ple_conv_block_tokens(conv_channels: int) -> int:
     is row-parallel; bit-parity is block-size independent).
 
     LK_PLE_BLOCK_MB overrides with a TEMPORARY-MEMORY budget (bf16 temporaries
-    are ~6 bytes per token per channel: padded_seq + conv_input + conv_output)."""
-    mb = get_int_env_var("LK_PLE_BLOCK_MB")
+    are ~6 bytes per token per channel: padded_seq + conv_input + conv_output).
+
+    A caller with no conv geometry passes 0: the channel count only matters for that
+    override, where 0 makes the block large enough to keep the blocked path off --
+    the right answer for a layer whose geometry is unknown."""
+    mb = get_ple_block_mb()
     if mb > 0:
         return max(1, (mb << 20) // (6 * max(1, conv_channels)))
-    size = get_schedule().chunked_prefill_size or 0
+    try:
+        size = get_schedule().chunked_prefill_size or 0
+    except ValueError:  # config namespace 'schedule' not published
+        # Only a layer built outside a booted server gets here; the scheduler's own
+        # default is the answer, which is what the line below falls back to.
+        size = 0
     return size if size > 0 else 8192
 
 
@@ -1753,7 +1762,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 conv_state[track_indices] = next_state.to(dtype=conv_state.dtype)
             return F.silu(conv_output)
 
-        block = _ple_conv_block_tokens(self.conv_channels)
+        block = _ple_conv_block_tokens(getattr(self, "conv_channels", 0))
         if batch.row_width > block and not batch.mode.is_target_verify():
             return self._short_conv_blocked(x, forward_batch, batch, conv_state, block)
 
@@ -2046,7 +2055,7 @@ class Qwen4ExpPLELayer(nn.Module):
         sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
         hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
         hidden_states = hidden_states[:hidden_rows]
-        block = _ple_conv_block_tokens(self.conv_channels)
+        block = _ple_conv_block_tokens(getattr(self, "conv_channels", 0))
         if (
             not sp_active
             and not batch.use_decode_fast_path
@@ -2166,8 +2175,7 @@ class Qwen4ExpPLELayer(nn.Module):
                     torch.zeros_like(output),
                 )
             return output
-        conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
-        output = gated_value + conv_output
+        # One conv call per forward, and it must be this one. _short_conv also writes
         conv_output = self._short_conv(
             gated_value_normed,
             forward_batch,
