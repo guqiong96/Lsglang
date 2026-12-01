@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Optional, Tuple
 
 import torch
@@ -537,12 +538,31 @@ class QSAIndexer(MultiPlatformOp):
     ) -> torch.Tensor:
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
+        #
+        # The one thing this path had that the prefill path did not: it called the
+        # fused kernel without consulting SGLANG_QSA_DETERMINISTIC_TOPK, which
+        # defaults to True and is how prefill keeps its selection a function of the
+        # scores alone. Measured on the k=512 kernel (test_qsa_topk_repro.py): with
+        # a tie bin straddling the k-th cut -- eight tied values are enough -- the
+        # selected SET changes between runs of identical scores, because the fused
+        # kernel fills its threshold bin in atomic arrival order. Prefill honoured
+        # the knob and so was bit reproducible; decode ignored it and so was not.
         use_fast_topk = (
             not _is_npu
             and q.is_cuda
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
+            and not envs.SGLANG_QSA_DETERMINISTIC_TOPK.get()
         )
+        if not getattr(self, "_topk_path_logged", False):
+            self._topk_path_logged = True
+            logging.getLogger(__name__).warning(
+                "QSA decode top-k: %s path (SGLANG_QSA_DETERMINISTIC_TOPK=%s, "
+                "block_topk=%d)",
+                "fused" if use_fast_topk else "tie-broken",
+                envs.SGLANG_QSA_DETERMINISTIC_TOPK.get(),
+                self.block_topk,
+            )
         logits = qsa_mqa_decode(
             q,
             compressed_cache,
