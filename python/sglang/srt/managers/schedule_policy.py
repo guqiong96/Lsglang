@@ -1965,18 +1965,21 @@ class PrefillAdder:
                     else nullcontext()
                 ):
                     full_load_tokens = req.host_hit_length
+                    # The rows the FULL transfer takes, read once and used in the two
+                    transfer_tokens = None
                     if (
-                        self.memory_budget.load_back_needs_full_tokens
-                        and isinstance(self.tree_cache, UnifiedRadixCache)
+                        isinstance(self.tree_cache, UnifiedRadixCache)
                         and self.tree_cache.buffer_pipeline is None
                         and not (
                             self.tree_cache.linker is not None
                             and self.tree_cache.linker.has_hit(req.rid)
                         )
                     ):
-                        full_load_tokens = self.tree_cache.full_load_back_tokens(
+                        transfer_tokens = self.tree_cache.full_load_back_tokens(
                             req.best_match_node
                         )
+                        if self.memory_budget.load_back_needs_full_tokens:
+                            full_load_tokens = transfer_tokens
                     load_budget = dict(
                         state_slots=state_slots,
                         request_rows=self._request_rows_for_req(req),
@@ -1997,6 +2000,12 @@ class PrefillAdder:
                         )
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
+                    # The all-or-none check needs the rows the FULL transfer copies, not
+                    transferred_host_hit = (
+                        transfer_tokens
+                        if transfer_tokens is not None
+                        else req.host_hit_length
+                    )
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
                             InitLoadBackParams(
@@ -2009,11 +2018,12 @@ class PrefillAdder:
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
-                if 0 < req.host_loaded_length < promised_host_hit:
+                if 0 < req.host_loaded_length < transferred_host_hit:
                     raise RuntimeError(
                         "HiCache load-back must commit all promised FULL tokens or none: "
-                        f"req={req.rid} promised={promised_host_hit} "
-                        f"loaded={req.host_loaded_length}"
+                        f"req={req.rid} promised={transferred_host_hit} "
+                        f"loaded={req.host_loaded_length} "
+                        f"host_hit_coverage={promised_host_hit}"
                     )
                 if req.host_loaded_length > promised_host_hit:
                     # A load can expose resident FULL behind host-only aux state; its
@@ -2041,12 +2051,12 @@ class PrefillAdder:
                         admission.chunk_limit,
                     )
                 elif req.host_loaded_length < promised_host_hit:
-                    # No FULL was loaded; recomputation may no longer fit.
+                    # The device span the request holds is smaller than the priced
                     admission = self._select_prefill_admission(
                         req,
                         total_tokens=total_tokens,
                         state_slots=state_slots,
-                        host_hit_length=0,
+                        host_hit_length=req.host_loaded_length,
                         window_host_hit_lengths={},
                         truncation_align_size=truncation_align_size,
                         has_chunked_req=has_chunked_req,

@@ -285,9 +285,9 @@ def _cuda_host_register(
                 detail = f"error {rc}"
             raise RuntimeError(
                 f"cudaHostRegister failed (rc={rc}, {detail}) at "
-                f"ptr%4096={(ptr % 4096)} size={size} (total={total}, "
-                f"chunk_limit={chunk_bytes}); host buffer is not pinned and "
-                f"device transfers may silently return stale data."
+                f"offset={ptr - base} ptr%4096={(ptr % 4096)} size={size} "
+                f"(total={total}, chunk_limit={chunk_bytes}); host buffer is not "
+                f"pinned and device transfers may silently return stale data."
             )
         half = ((size // 2) // gran) * gran
         if half <= 0:
@@ -301,14 +301,15 @@ def _cuda_host_register(
         register_range(ptr + half, size - half, depth + 1)
 
     try:
-        # Single-call pin first (the framework's original behaviour): a fixed
-        # kernel (6.13+) accepts the whole pool in one cudaHostRegister even
-        # above 2 GiB.  The chunked path below only runs when the driver says
-        # no, so on a fixed host this is exactly upstream's code path.
-        single_rc = int(cudart.cudaHostRegister(base, total, 0))
-        if single_rc == 0:
-            registered_ranges.append((base, total))
-        else:
+        single_ok = False
+        if registration_granularity_bytes is None:
+            # Single-call pin first (the framework's original behaviour): a fixed
+            single_ok = int(cudart.cudaHostRegister(base, total, 0)) == 0
+            if single_ok:
+                registered_ranges.append((base, total))
+        # Naming a registration granularity names the grid the registrations must land
+        # on, so it outranks the whole-buffer fast path above.
+        if not single_ok:
             offset = 0
             while offset < total:
                 size = min(chunk_bytes, total - offset)

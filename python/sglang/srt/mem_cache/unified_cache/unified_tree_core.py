@@ -101,6 +101,20 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _decoder_swa_bounded_replay_enabled() -> bool:
+    """Whether the decoder keeps no SWA KV for a cached prefix.
+
+    A cache built by a server always has the exec bag published -- `build_kv_cache`
+    reads this same flag while it builds (kv_cache_builder.py:479), before the tree
+    core can serve a match -- so an unpublished bag means a bare tree core, which is
+    what a unit test constructs, and there the feature cannot be on.
+    """
+    try:
+        return bool(get_exec().features.enable_decoder_swa_bounded_replay)
+    except ValueError:  # config namespace 'exec' not published
+        return False
+
+
 class _TracedSizes(dict):
     """`{component: tokens}` that reports every mutation under one env flag.
 
@@ -1285,7 +1299,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         if (
             result.device_prefix_len == 0
             and result.full_kv_hit_length > 0
-            and get_exec().features.enable_decoder_swa_bounded_replay
+            and _decoder_swa_bounded_replay_enabled()
         ):
             matched_len, node_id, pinned_len = self.match_full_device_prefix(
                 params.key
