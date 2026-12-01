@@ -1690,6 +1690,18 @@ class HybridReqToTokenPool(ReqToTokenPool):
     def mamba_ckpt_pool(self, value) -> None:
         self.state.ckpt_pool = value
 
+    # State accessors the hybrid model and attention backends call on the pool object.
+    def get_speculative_mamba2_params_all_layers(self) -> MambaPool.SpeculativeState:
+        return self.mamba_pool.get_speculative_mamba2_params_all_layers()
+
+    def short_conv_layer_cache(self, layer_id: int) -> torch.Tensor:
+        return self.short_conv_pool.layer_cache(layer_id)
+
+    def short_conv_layer_intermediate_cache(
+        self, layer_id: int
+    ) -> Optional[torch.Tensor]:
+        return self.short_conv_pool.layer_intermediate_cache(layer_id)
+
     def get_mamba_indices(self, req_indices: torch.Tensor) -> torch.Tensor:
         return self.req_index_to_mamba_index_mapping[req_indices]
 

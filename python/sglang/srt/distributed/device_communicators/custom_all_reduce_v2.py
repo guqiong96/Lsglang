@@ -37,12 +37,14 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from sglang.kernels.kernel_api_logging import _KERNEL_API_LOG_LEVEL
 from sglang.kernels.ops.communication.all_reduce import (
     SUPPORTED_DTYPES,
     AllReduceAlgo,
     Communicator,
     IPCManager,
     custom_all_reduce,
+    get_all_reduce_module,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs
@@ -125,20 +127,16 @@ def choose_algo(
     nbytes: int,
     *,
     can_use_graph: bool,
-    prefer_graph_pull: bool = False,
+    prefer_pull: bool = False,
 ) -> Optional[AllReduceChoice]:
     """The tuned algorithm for an all-reduce of ``nbytes``; None leaves it to NCCL."""
     # TODO: refactor this along with the config file
     heuristic = config.graph if can_use_graph else config.eager
     can_use_multicast = config.num_mc_blocks is not None
-    if can_use_graph and prefer_graph_pull:
+    if can_use_graph and prefer_pull:
         # Deadlock fix (verified): on a weak-P2P link (PCIe TP2, e.g. 2x3090) a
         # captured push all-reduce bakes a peer-spin kernel into the decode graph
-        # that wedges cudaGraphLaunch under overlap. Inside a graph, take the
-        # barrier-based pull arms instead (monotonic, skew-safe, and not a
-        # throughput loss over the push arm at these sizes); outside a graph the
-        # push arms below stay in play. Full-NVLink groups keep the push path --
-        # the caller only sets this when the link is not full NVLink.
+        # that wedges cudaGraphLaunch under overlap. Inside a captured graph use
         if nbytes <= heuristic.one_shot_pull_threshold:
             return AllReduceChoice(AllReduceAlgo.ONE_SHOT_PULL, use_graph=True)
         if can_use_multicast and heuristic.mc.contains(nbytes):
@@ -364,22 +362,22 @@ class CustomAllReduceV2:
             rank=self.rank,
             world_size=self.world_size,
         )
-        self._pending_graph_inputs: List[Tuple[int, int]] = []  # (data_ptr, nbytes)
-        self._num_registered_rows = 0
-        self._in_capture = False  # inside capture()
-        # Weak-P2P links cannot carry a captured push kernel; see choose_algo.
-        # Deadlock fix (verified): on a weak-P2P link (PCIe TP2, e.g. 2x3090) a
-        # captured push all-reduce bakes a peer-spin kernel into the decode graph
-        # that wedges cudaGraphLaunch under overlap. Route graph-captured
-        # all-reduce to the barrier-based pull path instead (monotonic, skew-safe,
-        # not a throughput loss). Full-NVLink groups keep the push path.
-        full_nvlink = can_use_custom_all_reduce_with_nvlink(
+        # Which ladder choose_algo may use inside a captured graph, decided once
+        # per group: a full-NVLink peer-spin is fine there, a weak-P2P one deadlocks.
+        _full_nvlink = can_use_custom_all_reduce_with_nvlink(
             group=self.group,
             device=self.device,
             supported_world_size=list(get_supported_world_sizes()),
             cls_name="CustomAllReduceV2",
         )
-        self._graph_prefer_pull = self._has_pull and (full_nvlink is not True)
+        self._graph_prefer_pull = self._has_pull and (_full_nvlink is not True)
+        self._pending_graph_inputs: List[Tuple[int, int]] = []  # (data_ptr, nbytes)
+        self._num_registered_rows = 0
+        self._in_capture = False  # inside capture()
+        self.disabled = False
+
+    @cached_property
+    def obj(self) -> Communicator:
         obj = self._lease.get_communicator(
             push_blocks=self.config.num_push_blocks,
             pull_blocks=self.config.num_pull_blocks if self._has_pull else None,
@@ -459,7 +457,7 @@ class CustomAllReduceV2:
                 self.config,
                 inp_size,
                 can_use_graph=self._can_use_graph(),
-                prefer_graph_pull=self._graph_prefer_pull,
+                prefer_pull=self._graph_prefer_pull,
             )
             is not None
         )
@@ -499,11 +497,11 @@ class CustomAllReduceV2:
         if self.forced_algo is not None:
             return self.forced_algo == AllReduceAlgo.ONE_SHOT_PUSH
         choice = choose_algo(
-                self.config,
-                nbytes,
-                can_use_graph=self._can_use_graph(),
-                prefer_graph_pull=self._graph_prefer_pull,
-            )
+            self.config,
+            nbytes,
+            can_use_graph=self._can_use_graph(),
+            prefer_pull=self._graph_prefer_pull,
+        )
         return choice is not None and choice.algo == AllReduceAlgo.ONE_SHOT_PUSH
 
     def uses_two_shot_push(self, nbytes: int) -> bool:
@@ -512,11 +510,11 @@ class CustomAllReduceV2:
         if self.forced_algo is not None:
             return self.forced_algo == AllReduceAlgo.TWO_SHOT_PUSH
         choice = choose_algo(
-                self.config,
-                nbytes,
-                can_use_graph=self._can_use_graph(),
-                prefer_graph_pull=self._graph_prefer_pull,
-            )
+            self.config,
+            nbytes,
+            can_use_graph=self._can_use_graph(),
+            prefer_pull=self._graph_prefer_pull,
+        )
         return choice is not None and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
@@ -547,7 +545,7 @@ class CustomAllReduceV2:
                 self.config,
                 nbytes,
                 can_use_graph=self._can_use_graph(),
-                prefer_graph_pull=self._graph_prefer_pull,
+                prefer_pull=self._graph_prefer_pull,
             )
             assert choice is not None, f"No algorithm for {nbytes = }"
             algo, use_graph, use_multicast, use_hier, use_ring = choice

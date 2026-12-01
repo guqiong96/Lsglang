@@ -1024,7 +1024,10 @@ def mhc_pre_big_fuse_with_norm_tilelang(
             T.pdl_trigger()
 
 
-_SPLITK_LEGACY_BLOCK = {16384: 256, 28672: 128}
+# Tiles the shipped widths were tuned with. A different block, even a larger
+# divisible one, changes the reduction tree of this pre-kernel, so these keep
+# their tile at every split.
+_SPLITK_TUNED_BLOCK = {16384: 256, 28672: 128, 14336: 256}
 
 
 def _pick_splitk_hidden_block(hc_hidden_size: int, split_k: int) -> int | None:
@@ -1033,19 +1036,18 @@ def _pick_splitk_hidden_block(hc_hidden_size: int, split_k: int) -> int | None:
     The kernel maker asserts ``hc_hidden_size % hidden_block == 0`` and
     ``split_size % hidden_block == 0`` with ``split_size = hc_hidden_size //
     split_k``; the second implies the first, so scanning against the per-split
-    size is sufficient. Shipped V4 widths keep the exact tile upstream used
-    (16384 -> 256, 28672 -> 128); newer widths (V4.1's 20480, which upstream
-    rejected outright) take the largest divisible block. Returns None when no
-    block divides the per-split size, i.e. the split-k shape is unusable and
-    the caller must take the generic path.
+    size is sufficient. Shipped V4 widths keep the tile they were tuned with
+    (16384 -> 256, 28672 -> 128, 14336 -> 256); any other width (V4.1's 20480,
+    which upstream rejected outright) takes the largest divisible block.
+    Returns None when no block divides the per-split size, i.e. the split-k
+    shape is unusable and the caller must take the generic path.
     """
     if split_k <= 0 or hc_hidden_size % split_k:
         return None
-    if split_k == 1 and hc_hidden_size in _SPLITK_LEGACY_BLOCK:
-        # Shipped widths keep their tuned tile (a different block, even a
-        # larger divisible one, changes the reduction tree of the pre-kernel).
-        return _SPLITK_LEGACY_BLOCK[hc_hidden_size]
     per_split = hc_hidden_size // split_k
+    tuned = _SPLITK_TUNED_BLOCK.get(hc_hidden_size)
+    if tuned is not None and per_split % tuned == 0:
+        return tuned
     for block in (256, 128, 64):
         if per_split % block == 0:
             return block
@@ -1140,20 +1142,9 @@ def mhc_pre(
         )
         if hidden_block is not None:
             assert n_splits == 1
-            if hc_hidden_size == 16384:
-                hidden_block = 256
-            elif hc_hidden_size == 28672:
-                hidden_block = 128
-            elif hc_hidden_size == 14336:
-                # 14336 = 4 * 3584 (xing4_0). hidden_block=256 -> 14336/256=56.
-                # Caller must pass n_splits_pre dividing 56 so that
-                # (14336//n_splits_pre) % 256 == 0 (e.g. n_splits_pre=8 -> 1792).
-                hidden_block = 256
-            else:
-                raise NotImplementedError(
-                    f"mhc_pre splitk kernel only supports hc_hidden_size in {{16384, 28672, 14336}}, "
-                    f"got {hc_hidden_size}"
-                )
+            # The picker already answered with the width's tuned tile (or the
+            # largest divisible block for widths it never shipped a tile for);
+            # re-deriving it here is how 20480 came to be refused after the sync.
             kernel_0 = mhc_pre_gemm_sqrsum_splitk_kernel(
                 hc_mult3,
                 hc_hidden_size,

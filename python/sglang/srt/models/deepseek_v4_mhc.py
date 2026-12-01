@@ -22,8 +22,8 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
-import logging
 from functools import partial
+import logging
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
 import msgspec
@@ -64,9 +64,52 @@ _is_npu = is_npu()
 _is_xpu = is_xpu()
 
 
-logger = logging.getLogger(__name__)
-_SC_POST_LOGGED = False
-_SC_COMBINE_LOGGED = False
+# The fused all-reduce epilogues have world-size-templated kernels for TP2 and TP4.
+_FUSED_MHC_TP_SIZES = (2, 4)
+FUSED_MXFP8_PRODUCER_MAX_ROWS = 2048
+
+
+def fused_mxfp8_rows(rows: int) -> bool:
+    """Batches the fused MXFP8 producers cover: decode and verify, and prefill
+    (a prefill graph captures with the extend flag cleared, so its scope counts)."""
+    fwd = get_forward()
+    if rows <= 0 or fwd.sp_active:
+        return False
+    if fwd.is_extend_in_batch or is_in_prefill_graph_scope():
+        return True
+    return rows <= FUSED_MXFP8_PRODUCER_MAX_ROWS
+
+
+def empty_deepgemm_mxfp8_scales(
+    rows: int, cols: int, device, flashinfer: bool = False
+) -> torch.Tensor:
+    """Empty UE8M0 scales for ``rows`` x ``cols`` fp8 data from a DeepGEMM producer:
+    DeepGEMM-packed, or ``[ceil(rows / 128), cols / 128, 32, 4]`` int32 in
+    FlashInfer's 128x4 layout."""
+    if flashinfer:
+        return torch.empty(
+            (-(-rows // 128), cols // 128, 32, 4), device=device, dtype=torch.int32
+        )
+    return create_per_token_group_quant_fp8_output_scale(
+        (rows, cols),
+        device,
+        32,
+        column_major_scales=True,
+        scale_tma_aligned=True,
+        scale_ue8m0=True,
+    )
+
+
+def empty_deepgemm_mxfp8_pair(
+    rows: int, cols: int, device, flashinfer: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Empty fp8 rows and UE8M0 scales for a DeepGEMM producer to fill."""
+    data = torch.empty((rows, cols), device=device, dtype=torch.float8_e4m3fn)
+    return data, empty_deepgemm_mxfp8_scales(rows, cols, device, flashinfer=flashinfer)
+
+
+def fused_mhc_tp_ok(tp_size: int) -> bool:
+    return tp_size in _FUSED_MHC_TP_SIZES
 
 logger = logging.getLogger(__name__)
 _SC_POST_LOGGED = False

@@ -1299,8 +1299,9 @@ class ModelRunner:
         # serve step would otherwise lazy-load them under the ~0.2 GiB serve
         # headroom -- a cuModuleLoad that has wedged cold boots on SM120 and SM86 alike.
         if not self.is_draft_worker:
-            candidates = [self.attn_backend, self.decode_attn_backend]
-            candidates += list(self.decode_attn_backend_group or [])
+            # One seed: the per-SM-group decode backends upstream removed are gone, and the
+            # wrapper-edge walk below is what reaches every backend that does exist.
+            candidates = [self.attn_backend]
             seen = set()
             warmed = set()
             while candidates:
@@ -1336,10 +1337,7 @@ class ModelRunner:
         # under the near-zero pool headroom (a cuModuleLoad that OOMs a cold boot).
         if not self.is_draft_worker:
             seen = set()
-            for backend in (
-                [self.attn_backend, self.decode_attn_backend]
-                + list(self.decode_attn_backend_group or [])
-            ):
+            for backend in [self.attn_backend]:
                 if backend is None or id(backend) in seen:
                     continue
                 seen.add(id(backend))

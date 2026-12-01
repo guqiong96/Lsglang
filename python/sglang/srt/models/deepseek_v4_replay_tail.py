@@ -136,6 +136,33 @@ def _flatten_state(state: HcState):
     return leaves, has_pre, rebuild
 
 
+def tail_graph_supported(
+    *,
+    tail_writes_source_kv: bool,
+    max_rows: int,
+    graph_pool_borrow: bool,
+    lk_moe_hybrid: bool,
+) -> bool:
+    """Whether the decoder tail may run from row-bucket graphs.
+
+    A captured layer makes the fork's hybrid MoE take its capture branch, which
+    runs the *decode* kernel regardless of the row count
+    (fused_moe_triton/layer.py: `is_current_stream_capturing` -> `_cpu_decode`);
+    its GPU prefill tier is unavailable inside a capture by design, and the CPU
+    prefill path cannot be captured at all (it synchronizes the stream). The
+    capture also always starts at ``max_rows``, so a prefill-sized bucket is
+    recorded on the wrong row contract -- not a per-step question. With the
+    hybrid off, everything above is moot and the graph is unchanged.
+    """
+    return (
+        tail_writes_source_kv
+        and max_rows > 0
+        # Borrowed graph-pool storage forbids capturing mid-serving.
+        and not graph_pool_borrow
+        and not lk_moe_hybrid
+    )
+
+
 class DecoderReplayTail:
     def __init__(
         self,
@@ -157,13 +184,17 @@ class DecoderReplayTail:
 
     @classmethod
     def maybe_create(cls, model: torch.nn.Module) -> Optional[DecoderReplayTail]:
+        from sglang.srt.utils.lk_moe_env import is_lk_moe_feature_enabled
+
         max_rows = envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.get()
         if not (
-            model.tail_writes_source_kv
-            and is_cuda()
-            and max_rows > 0
-            # Borrowed graph-pool storage forbids capturing mid-serving.
-            and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+            is_cuda()
+            and tail_graph_supported(
+                tail_writes_source_kv=model.tail_writes_source_kv,
+                max_rows=max_rows,
+                graph_pool_borrow=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get(),
+                lk_moe_hybrid=is_lk_moe_feature_enabled(),
+            )
         ):
             return None
         from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW

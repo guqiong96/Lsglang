@@ -163,6 +163,40 @@ _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
 
+def _scales_are_powers_of_two(scales: torch.Tensor) -> bool:
+    """Can every entry of a block-scale tensor be written as 2**e ?
+
+    UE8M0 DeepGEMM rounds the scales inside the kernel, which is exact only for
+    powers of two; anything else has to stay on the Triton linear. Which encoding
+    arrives depends on the checkpoint, and the two cases are not interchangeable:
+
+    * fp32 scales -- `frexp` answers directly. A zero scale fails there, and
+      should: 0 is not a power of two.
+    * UE8M0 scales -- one byte holding the biased exponent, seen here as
+      float8_e8m0fnu (how a ue8m0 checkpoint stores them) or as uint8. `frexp`
+      refuses both ("RuntimeError: torch.frexp() only supports floating-point
+      dtypes", raised during weight loading), and `is_floating_point()` is no
+      help because it answers True for float8_e8m0fnu. Every byte except the
+      reserved 0xFF (NaN) denotes exactly one power of two, including 0x00
+      (= 2**-127), so that is the whole test here.
+
+    Anything else (e.g. DeepGEMM's TMA-packed int32 form, whose padding bytes are
+    not scales at all) is reported and answered False: staying on Triton is slow,
+    guessing would be wrong.
+    """
+    if scales.dtype in (torch.uint8, torch.float8_e8m0fnu):
+        # 0xFF is the encoding's NaN; every other byte is a live exponent.
+        return bool((scales.view(torch.uint8) < 0xFF).all().item())
+    if scales.dtype not in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
+        logger.warning(
+            "power-of-two scale check: unexpected dtype %s, keeping this linear on "
+            "the Triton path",
+            scales.dtype,
+        )
+        return False
+    return bool((torch.frexp(scales)[0] == 0.5).all().item())
+
+
 def _require_fp4_dtype():
     fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
     if fp4_dtype is None:
@@ -1083,8 +1117,9 @@ class Fp8LinearMethod(LinearMethodBase):
             if deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0:
                 # UE8M0 DeepGEMM casts these fp32 scales in the kernel, which
                 # holds only for powers of two; the linear keeps others on Triton.
-                layer.weight_scale_inv.power_of_two = bool(
-                    (torch.frexp(weight_scale)[0] == 0.5).all().item()
+                # The tensor is fp32 here or a uint8 exponent (the mxfp8
+                layer.weight_scale_inv.power_of_two = _scales_are_powers_of_two(
+                    weight_scale
                 )
         if hasattr(layer, "_block_fp8_bf16_weight"):
             layer._block_fp8_bf16_weight = None
