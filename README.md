@@ -160,6 +160,7 @@ LK_MOE_HYBRID_ENABLED=0  →  every branch above unreachable = original sglang
 | Env var | Type | Default | Description |
 |--------|------|--------|------|
 | `LK_MOE_HYBRID_ENABLED` | core | `0` | **master switch**: `1`-on, `0`-off (= stock sglang, all `LK_*` inert) |
+| `SGLANG_QSA_DETERMINISTIC_TOPK` | core | `1` | QSA's selected keys stay a function of the scores alone, in decode as in prefill. `0` lets decode use the fused `block_topk=512` kernel, which fills its threshold bin in atomic arrival order -- with a tie bin straddling the cut (eight tied values are enough) the selected set changes between two runs of identical scores. Faster, and not reproducible. |
 
 ### CPU / NUMA / power
 
@@ -244,6 +245,9 @@ the executable copy of these two tables.
 | `LK_POOL_WINDOW` | pool | 32 | Expected-reuse window in steps: an evicted expert is pumped back only if it is seen again within the window; illegal values clamp to min `8`, never disables |
 | `LK_POOL_INFLIGHT` | pool | `16` | in-flight DMA jobs / event-ring depth (backpressure cap = 8x; lower values false-positive under small batches) |
 | `LK_POOL_NO_STAGE` | pool | 1 | Fill path for an admitted expert, read by the C++ pool. `1` (default): each NUMA fragment is DMA'd straight from the pinned host pages into its slot -- on an 8-node host that is ~16 async copies and no host copy (1.1 ms -> 0.13 ms per admission here). `0`: the coalesced pinned-slab path, which memcpys the whole expert into scratch first. **Which one wins depends on what the step waits on**: 0731/DSPARK prefers the default, dsv4.1/3090 the slab -- see [fill path](#gpu-pool-expert-cache) |
+| `LK_POOL_ROW_CONTRACT` | pool | 0 = off | **Numerics, not perf**: sum a decode row on the host in the same stages the GPU resident half uses (tile -> split-K chunk -> chunk sum), each stage a compensated sum, so a row is the same bits whichever half computed it. Without it a row whose experts fell to both halves has summed in DMA order and moves from run to run. Costs about 23 tok/s of decode here (80-83 -> 57.8 with `LK_POOL_LANE_JOIN=1`), so no `launch/` recipe sets it. |
+| `LK_POOL_LANE_JOIN` | pool | 0 = off | **Numerics, not perf**: join the two halves' folds in fp64 with one rounding instead of each half rounding first, so a row does not depend on which experts the split handed to which half. Needs `LK_POOL_ROW_CONTRACT`. Measured free (58.1 against 57.8 tok/s), and it is the part the reproducible-decode claim rests on: with only this off, one 32000-token greedy request run beside a neighbour differs from itself at the 201st character of a 2048-token answer. |
+| `LK_POOL_PUBLISH_AGE` | pool | 0 = off | Publish a slot claim one pump step after it was issued, so the GPU/CPU split is a function of the routing history rather than of which H2D copy finished first. Without it, 620 of 914 decode calls with identical routing split differently between the halves on a 3090; a row computed on both halves differs bitwise, so that churn alone moves decode output. Needs a wheel whose replay waits on the copy fences. |
 | `LK_VERIFY_RESIDENT` | spec | 1 | Ride-share for verify batches: the draft rows read the residency the real tokens built (resident expert -> GPU half, miss -> CPU). Their ids never enter the admission ledger unless `LK_VERIFY_PUMP` is set. `0` = draft rows always run on the CPU |
 
 **Fill path (`LK_POOL_NO_STAGE`).** Both paths are correctness-equivalent; the winner follows what the step waits on. Measured here on the same build: DeepSeek-V4-Flash-0731 / DSPARK prefers the default per-fragment DMA (an admission's host memcpy was the cost: 1.1 ms -> 0.13 ms, gather 1669-2494 -> 0 us); DeepSeek-V4.1-Flash-1017 TP2/3090 prefers the slab -- decode median **27.0 -> 21.1 tok/s** with the per-fragment default, **26.0** back with `LK_POOL_NO_STAGE=0` (same recipe, same log, 284 vs 11 samples). The three `launch/sglang_serve_dsv41_*.sh` recipes therefore pin `LK_POOL_NO_STAGE=0`; leave it unset (default `1`) everywhere else.
@@ -360,7 +364,7 @@ Machine-level notes:
 | [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | 3090 x2 + 5060Ti x2 (TP4) | **1249 t/s** | **1247 t/s** | — | — | 63-83 t/s | [NEXTN](launch/sglang_serve_qwen38_mtp_tp4.sh) |
 | [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | 3090 x2 + 5060Ti x2, PLE on NVMe | **1166 t/s** | — | — | — | 67 t/s | [NVMe](launch/sglang_serve_qwen38_mtp_tp4_nvme.sh) |
 | [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 3090 x2 | **6219 t/s** | **4549 t/s** | **3341 t/s** | 161-169 t/s | 232-270 t/s | [plain](launch/sglang_serve_qwen36_tp2_3090.sh) · [NEXTN](launch/sglang_serve_qwen36_mtp_tp2_3090.sh) |
-| [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 5060Ti x2 | **5332 t/s** | — | — | — | — | [NEXTN](launch/sglang_serve_qwen36_mtp_tp2_5060ti.sh) |
+| [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 5060Ti x2 | **5245 t/s** | **3025 t/s** | **2975 t/s** | — | 194-227 t/s | [NEXTN](launch/sglang_serve_qwen36_mtp_tp2_5060ti.sh) |
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 | **991 t/s** | **863 t/s** | **919 t/s** | 24-25 t/s | — | [plain](launch/sglang_serve_glm53_tp2_3090.sh) |
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 + 5060Ti x2 (TP4) | **825 t/s** | — | **818 t/s** | 27-29 t/s | — | [plain](launch/sglang_serve_glm53_tp4_3090.sh) |
 
@@ -383,7 +387,9 @@ driver 610.57.04.
 
 Two rows are not from this round: the Qwen3.8 TP4 and TP4/NVMe numbers were measured
 earlier on the same recipes and were not re-run. The GLM-5.3 TP4 row was measured with a
-local lk_moe build that carries the nvfp4 wave pipeline (not part of 2.8.4).
+local lk_moe build that carries the nvfp4 wave pipeline (not part of 2.8.4). The Qwen3.6
+5060Ti row is from the 1.8.0 development line with lk_moe 2.9.0; its 128K and 256K columns
+were blank before because the same recipe OOMed at 128K during the 1.7.4 round.
 
 Experimental DeepSeek-V4.1 storage option: exact NVMe Engram lookup (`LK_ENGRAM_NVME=1`; host-table fallback `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE`; budgets `LK_ENGRAM_NVME_CACHE_MB` (default 1024) / `LK_ENGRAM_NVME_STAGING_MB` (default 128)).
 

@@ -1,3 +1,57 @@
+# lsglang 1.8.0 (from 1.7.8)
+
+Needs lk_moe 2.9.2 -- the two ship as a pair.
+
+```
+pip install lsglang==1.8.0
+```
+
+## The same prompt, the same answer
+
+Editing the end of a prompt no longer moves the rows before it, and QSA picks the same
+keys every run. A decode row that shares its step with another request still moves, and
+the four variables that settle it are `LK_POOL_ROW_CONTRACT=1 LK_POOL_LANE_JOIN=1
+LK_POOL_PUBLISH_AGE=1 LK_POOL_DET_SPLIT=1` with the expert cache on -- with them, one
+32000-token greedy request is bit-identical run alone and run beside a neighbour. It
+costs about a third of decode (57.8 against 80-83 tok/s on 2x 5060 Ti, 74.7 against
+104.4-105.4 on 2x 3090, accept length unchanged), so no `launch/` recipe ships them.
+
+Still moves, for three different reasons:
+
+* `sglang_serve_qwen38_tp2_5060ti.sh`, `sglang_serve_qwen38_mtp_tp2_5060ti.sh` -- only
+  `LK_GPU_PREFILL_ENGINE=flashinfer`; `=cutlass` is measured to settle both.
+* `sglang_serve_qwen36_mtp_tp2_5060ti.sh` -- the engine line too, plus its 11 cached
+  Mamba states: an 800-token prompt disagrees with itself on 243 of 800 rows with the
+  experts on the CPU, where the prefill engine is not in the run at all.
+* `sglang_serve_0731_dspark_tp2_5060ti.sh` -- already on `cutlass` and still moves from
+  row 2052 on, whatever the prefill, speculative and logprob settings. Quality is fine
+  (nll 0.010-0.040, perplexity 7.12, `Paris`).
+
+And one measurement with no explanation yet: with those variables on, the 3090 stalled for
+5 s or more in 80 of every 1000 decode steps (p99 29 s, worst 44 s) against 22 of 1000
+with them off; the 5060 Ti showed none in 62 steps either way.
+
+## New base
+
+Upstream `54d68123dc` (2026-11-19): 3,915 upstream commits since 1.7.8, so this build
+carries everything upstream added in that range. Two of the new paths are held to what
+1.7.8 already did rather than to what upstream does: DeepSeek-V4.1's 20480-wide prenorm
+tile takes the largest divisible block instead of being refused at load time, and the
+decoder tail's row-bucket graphs stay eager while the expert-cache hybrid is on.
+
+## Bug fixes
+
+- **A partly host-cached prefix no longer takes the scheduler down.** With
+  `--enable-hierarchical-cache`, a request whose cached prefix had been written to host
+  memory while part of it was still on the GPU was refused outright, and the refusal ended
+  the scheduler process. 1.7.8 reported this gone; a case it left open is closed here.
+
+## Knobs
+
+- The super-chunk diagnostics are renamed `LK_SC_*` to `LK_SUPER_CHUNK_*`, with no alias, so
+  a script that set the old names needs updating. `LK_SUPER_CHUNK_DEBUG=false` means off
+  now; it used to mean on.
+
 # lsglang 1.7.8 (from 1.7.7)
 
 Needs lk_moe 2.9.0 -- the two ship as a pair, and everything below is what
