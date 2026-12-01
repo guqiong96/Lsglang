@@ -503,6 +503,22 @@ class LogitsMetadata:
         )
 
 
+def _join_row_slices(parts: list[torch.Tensor]) -> torch.Tensor:
+    """Concatenate per-sequence row slices, or hand back the only one.
+
+    ``torch.cat`` copies even for a one-element list, and a single-sequence
+    prompt-logprob prefill lands here with exactly one slice per tensor. That
+    copy is the largest transient of the path: the packed aux hidden states are
+    ``[rows, aux_layers * hidden]`` (3 x 5120 on DeepSeek-V4.1), so a 10,281-row
+    prompt asked for 302 MiB in one block while the whole forward had ~200 MiB
+    of headroom, and the engine died there rather than in the scoring loop.
+
+    A slice along dim 0 of a contiguous tensor is itself contiguous and owns no
+    storage overlap, so the callers can consume it directly.
+    """
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
 class LogitsProcessor(nn.Module):
     def __init__(
         self,
@@ -1020,14 +1036,16 @@ class LogitsProcessor(nn.Module):
                 )
                 input_logprob_indices_pt += extend_len - start_len
 
-            pruned_states = torch.cat(pruned_states_list)
+            pruned_states = _join_row_slices(pruned_states_list)
             if hidden_states_before_norm is not None:
-                pruned_states_before_norm = torch.cat(pruned_states_before_norm_list)
+                pruned_states_before_norm = _join_row_slices(
+                    pruned_states_before_norm_list
+                )
             if aux_pruned_states_lists is not None:
                 aux_pruned_states = (
-                    torch.cat(aux_pruned_states_lists)
+                    _join_row_slices(aux_pruned_states_lists)
                     if is_packed_aux_hidden_states
-                    else [torch.cat(lst) for lst in aux_pruned_states_lists]
+                    else [_join_row_slices(lst) for lst in aux_pruned_states_lists]
                 )
 
             logits_metadata.sample_indices_cpu = sample_indices
