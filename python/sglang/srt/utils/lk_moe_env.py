@@ -19,18 +19,24 @@ from sglang.srt.utils.env_vars import (
     get_str_env_var,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @contextmanager
-def park_lk_moe_expert_pool():
+def park_lk_moe_expert_pool(drain: bool = True):
+    """Park the pool's DMA worker so it is not inside libcuda while we capture or
+    launch. ``drain`` also waits for copies already queued on its lane -- needed
+    only by a caller that invalidates rows inside the window (prefill freeze); a
+    replay orders its own stream against the copy fences instead, and paying the
+    drain there costs one host-side stream sync per decode step."""
     if not is_lk_pool_enabled():
         yield
         return
     import lk_moe
 
-    # The pool's side streams must be idle while a graph captures.
     pause = lk_moe.pool_capture_pause
     resume = lk_moe.pool_capture_resume
-    pause()
+    pause(drain)
     try:
         yield
     finally:

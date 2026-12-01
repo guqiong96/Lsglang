@@ -17,6 +17,8 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
+import logging
+
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -54,11 +56,21 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
 
 
+logger = logging.getLogger(__name__)
+
+# Default is the DRAIN arm: this tree is being measured against 3b91fa1, which took
+# the drain out of the replay park. Correctness does not depend on it either way --
+# launch() below waits on the copy fences -- so this only buys one host-side stream
+# sync per decode step (lk_moe_env.py:26-31). LK_POOL_PARK_DRAIN=0 restores
+# 3b91fa1's behaviour: park without draining the lane.
+_PARK_DRAIN_ON_REPLAY = get_bool_env_var("LK_POOL_PARK_DRAIN", "true")
+
+
 @contextmanager
-def _park_expert_pool():
+def _park_expert_pool(drain: bool = True):
     from sglang.srt.utils.common import park_lk_moe_expert_pool
 
-    with park_lk_moe_expert_pool():
+    with park_lk_moe_expert_pool(drain):
         yield
 
 
@@ -149,6 +161,15 @@ class FullCudaGraphBackend(BaseGraphBackend):
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
+        )
+        # Say which arm this process is running. An arm that cannot be read back
+        # out of its own log is not an arm, it is a guess.
+        logger.info(
+            "[park] replay park drain=%s (%s); copy fences are waited either way",
+            _PARK_DRAIN_ON_REPLAY,
+            "drains the lane, the pre-3b91fa1 arm"
+            if _PARK_DRAIN_ON_REPLAY
+            else "no drain, 3b91fa1",
         )
 
     @contextmanager
@@ -264,8 +285,10 @@ class FullCudaGraphBackend(BaseGraphBackend):
             # Overlapping that with cuGraphLaunch deadlocks inside libcuda on
             # the P2P-patched driver (launch thread waits on a condvar while
             # the copy threads wait on libcuda's rwlock). Capture is already
-            # parked (_park_expert_pool); park it around the launch too.
-            with _park_expert_pool():
+            # parked (_park_expert_pool); park it around the launch too. The launch
+            # waits on the copy fences below, so it needs no drain -- LK_POOL_PARK_DRAIN=1
+            # pays one anyway, to price what taking it out was worth.
+            with _park_expert_pool(drain=_PARK_DRAIN_ON_REPLAY):
                 graph = self._graphs[shape_key]
 
                 def launch() -> None:
