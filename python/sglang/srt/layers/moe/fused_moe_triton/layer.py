@@ -4028,9 +4028,19 @@ class FusedMoE(torch.nn.Module):
                     HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
                     ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
                     KS=geo["KS"], NGK=geo["NGK"], LAYOUT=geo["layout"],
-                    RB_UP=geo["rb_up"])
+                    RB_UP=geo["rb_up"], EXPLICIT_SUM=_POOL_EXPLICIT_SUM)
                     reduce_gate[(triton.cdiv(n_slots * 2 * I, 1024),)](
-                    hpart, hbuf, n_slots * 2 * I, NGK=geo["NGK"], BLOCK=1024)
+                    hpart, hbuf, n_slots * 2 * I, NGK=geo["NGK"], BLOCK=1024,
+                    EXPLICIT_SUM=_POOL_EXPLICIT_SUM,
+                    # Apply the activation once per slot, right here. moe_down's grid
+                    # is (n_slots, NB_DOWN) and every program's k loop folds the whole
+                    # hbuf row, so leaving it in there evaluates the same I elements
+                    # NB_DOWN times per layer; 2bc78c9's expression turned that hidden
+                    # redundancy into 1.53 ms/step (ledger S240). Bit-identical either
+                    # way -- _act is elementwise and the sums are the same fold.
+                    PRE_ACT=True, NCOL=I, HAS_GATE=geo["has_gate"],
+                    ACTIVATION=geo["activation"], ALPHA=geo["swiglu_alpha"],
+                    LIMIT=geo["swiglu_limit"])
                     moe_down[(n_slots, geo["NB_DOWN"])](
                     gathered_ids, slot_tab, gathered_weights,
                     geo["weight_addr"][2], geo["scale_addr"][2], geo["down_gds"],
