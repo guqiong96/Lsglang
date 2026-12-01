@@ -108,6 +108,18 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+# Optional row recorder (LK_MOE_ROW_DUMP): a no-op unless the knob is set. The MoE
+# block's two halves are what the row-recorded "moe_out" is made of, and which of
+# them moved is the question the routed/shared split answers (see the calls below).
+try:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import lk_row_record_point
+except Exception:  # noqa: BLE001  (import order, or a build without the recorder)
+
+    def lk_row_record_point(*_args, **_kwargs):
+        return
+
+
 from sglang.srt.models.utils import (
     can_run_silu_fp4_quant_fusion,
     silu_and_mul_fp4_quant,
@@ -897,6 +909,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             final_hidden_states = self._forward_router_experts(
                 hidden_states, defer_finalize=defer_finalize
             )
+
+        # Which HALF of the MoE moved? The point record "moe_out" is these two
+        # added together, and at a step whose input row and expert ids are
+        # bit-identical to a clean run's, the number that moved has to be one of
+        # them: the routed experts (whose per-expert weights this record does not
+        # even hold) or the shared expert, which is a dense MLP with its own TP
+        # sum. Draft only, and once per name per forward -- a point record
+        # advances its ring's own step counter, so a second call site for one
+        # name would index the same forward as two forwards.
+        lk_row_record_point(final_hidden_states, "moe_routed")
+        lk_row_record_point(shared_output, "moe_shared")
 
         if defer_finalize:
             if shared_output is None:

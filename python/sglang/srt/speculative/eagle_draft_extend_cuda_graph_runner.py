@@ -661,6 +661,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         else:
             bs = self._pad_to_bucket(raw_bs, self.capture_bs)
 
+        # Same reason as in the draft decode runner: this forward never reaches
+        # ModelRunner.forward, so this line is the only place its batch and its
+        # ring slots are recorded outside the graph.
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            _lk_replay_identity,
+        )
+
+        _lk_replay_identity(
+            self, forward_batch, raw=num_tokens,
+            padded=bs * self.captured_req_width,
+        )
+
         if bs * self.captured_req_width != num_tokens:
             buffers.seq_lens.fill_(self.seq_len_fill_value)
             buffers.out_cache_loc.zero_()

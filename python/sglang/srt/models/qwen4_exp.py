@@ -139,6 +139,29 @@ if _is_npu:
 _QSA_INDEXER_OVERLAP_TOKEN_THRESHOLD = 1024
 
 
+# Optional row recorder (LK_MOE_ROW_DUMP); a no-op unless the knob is set.
+try:
+    from sglang.srt.layers.moe.fused_moe_triton.layer import (
+        lk_dbg_dump,
+        lk_row_record_gate,
+        lk_row_record_length,
+        lk_row_record_point,
+        lk_row_record_write,
+    )
+except Exception:                                    # pragma: no cover
+    def lk_dbg_dump(tensor, layer_id, stage, forward_batch=None):
+        return
+
+    def lk_row_record_gate(tensor, layer_id, stage):
+        return
+
+    def lk_row_record_length(forward_batch, layer_id):
+        return
+
+    def lk_row_record_write(forward_batch, layer_id):
+        return
+
+
 def _PLE_NGRAM_SHARD_KEY(name: str) -> bool:
     return ".ngram_embedding.shard_" in name and name.endswith(".weight")
 
@@ -2562,18 +2585,22 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
+        _hc_state = GatedResidualState(
+            expand=self._widen_streams,
+            attn_mix=self._attn_mix,
+            ffn_mix=self._ffn_mix,
+            attn_combine=self._attn_combine,
+            ffn_combine=self._ffn_combine,
+            # The PLE embedding is computed for every row.
+            attn_reads_every_row=_has_ple(layer_id, config),
+        )
+        # only the row probe reads this: it says which ring row this layer's
+        # combine records into
+        _hc_state.lk_layer_id = layer_id
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,
-            GatedResidualState(
-                expand=self._widen_streams,
-                attn_mix=self._attn_mix,
-                ffn_mix=self._ffn_mix,
-                attn_combine=self._attn_combine,
-                ffn_combine=self._ffn_combine,
-                # The PLE embedding is computed for every row.
-                attn_reads_every_row=_has_ple(layer_id, config),
-            ).residual_ops(),
+            _hc_state.residual_ops(),
             linear_attention=linear_attention,
         )
 
@@ -2744,6 +2771,10 @@ class Qwen4ExpLayerExtensionMixin:
     ) -> torch.Tensor:
         self._hc_stream_fb = forward_batch
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        # Draft only (see lk_row_record_point): the three numbers the FFN stage
+        # turns over, so that "the graph got the same rows and gave back a
+        # different one" says WHICH of these moved.
+        lk_row_record_point(hidden_states, "ffn_in")
         if (
             self._decode_moe_comm is not None
             and hidden_states.shape[0] == 1
@@ -2756,9 +2787,12 @@ class Qwen4ExpLayerExtensionMixin:
             hidden_states = qwen4_decode_moe(
                 hidden_states, self.mlp, self._decode_moe_comm
             )
-            return self.ffn_boundary.complete_now(
+            lk_row_record_point(hidden_states, "moe_out")
+            out = self.ffn_boundary.complete_now(
                 hidden_states, forward_batch, already_reduced=True
             )
+            lk_row_record_point(out, "layer_out")
+            return out
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
                 if get_forward().sp_active:
@@ -2789,7 +2823,10 @@ class Qwen4ExpLayerExtensionMixin:
                     )
             else:
                 hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        lk_row_record_point(hidden_states, "moe_out")
+        out = ffn_exit.finish(hidden_states)
+        lk_row_record_point(out, "layer_out")
+        return out
 
 
 class Qwen4ExpLinearDecoderLayer(
@@ -2829,6 +2866,8 @@ class Qwen4ExpLinearDecoderLayer(
         hidden_states = self._prepare_attn_stage(
             hidden_states, forward_batch, kwargs.get("ple_batch")
         )
+        lk_row_record_gate(hidden_states, getattr(self, "layer_id", None), "a")
+        lk_dbg_dump(hidden_states, getattr(self, "layer_id", None), "a", forward_batch)
 
         if not forward_batch.forward_mode.is_idle():
             if get_forward().sp_active:
@@ -2841,6 +2880,16 @@ class Qwen4ExpLinearDecoderLayer(
                 hidden_states = self.linear_attn(hidden_states, forward_batch)
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        lk_row_record_gate(hidden_states, getattr(self, "layer_id", None), "b")
+        lk_dbg_dump(hidden_states, getattr(self, "layer_id", None), "b", forward_batch)
+        # Draft only. The gate above shares its ring row with the combine
+        # recorder, so its per-row columns are the combine's branch sums; this is
+        # the same tensor read as plain rows.
+        lk_row_record_point(hidden_states, "attn_out")
+        # how far the attention that just ran was told to read, and which slots
+        # it wrote (row probe)
+        lk_row_record_length(forward_batch, getattr(self, "layer_id", None))
+        lk_row_record_write(forward_batch, getattr(self, "layer_id", None))
         return self._run_ffn_stage(hidden_states, forward_batch)
 
 
@@ -3096,6 +3145,8 @@ class Qwen4ExpAttentionDecoderLayer(
         hidden_states = self._prepare_attn_stage(
             hidden_states, forward_batch, kwargs.get("ple_batch")
         )
+        lk_row_record_gate(hidden_states, getattr(self, "layer_id", None), "a")
+        lk_dbg_dump(hidden_states, getattr(self, "layer_id", None), "a", forward_batch)
 
         if not forward_batch.forward_mode.is_idle():
             if get_forward().sp_active:
@@ -3117,6 +3168,16 @@ class Qwen4ExpAttentionDecoderLayer(
                 )
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        lk_row_record_gate(hidden_states, getattr(self, "layer_id", None), "b")
+        lk_dbg_dump(hidden_states, getattr(self, "layer_id", None), "b", forward_batch)
+        # Draft only. The gate above shares its ring row with the combine
+        # recorder, so its per-row columns are the combine's branch sums; this is
+        # the same tensor read as plain rows.
+        lk_row_record_point(hidden_states, "attn_out")
+        # how far the attention that just ran was told to read, and which slots
+        # it wrote (row probe)
+        lk_row_record_length(forward_batch, getattr(self, "layer_id", None))
+        lk_row_record_write(forward_batch, getattr(self, "layer_id", None))
         return self._run_ffn_stage(hidden_states, forward_batch)
 
 

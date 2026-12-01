@@ -679,6 +679,36 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         num_tokens = bs * self.captured_req_width
 
+        # Out of the graph, before the replay: whose rows these are, how many
+        # rows the graph computes, and which ring slot each recorder is about to
+        # use. The draft's forwards never reach ModelRunner.forward, so without
+        # this line a draft record cannot be tied to a request at all -- and the
+        # row count is the thing that must be compared against the other arm:
+        # this forward carries one row per request.
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            _lk_replay_identity,
+        )
+
+        # One counter per runner: a speculative step replays this graph more than
+        # once while the [step] lines are logged once per step, so without it a
+        # record cannot be tied to the replay that wrote it.
+        self._lk_replay_n = getattr(self, "_lk_replay_n", 0) + 1
+        _lk_replay_identity(
+            self,
+            forward_batch,
+            raw=raw_bs * self.captured_req_width,
+            padded=num_tokens,
+            seq=self._lk_replay_n,
+            inputs=[
+                ("pos", forward_batch.positions),
+                ("seq", forward_batch.seq_lens),
+                ("ocl", forward_batch.out_cache_loc),
+                ("hid", getattr(forward_batch.spec_info, "hidden_states", None)),
+                ("tp", getattr(forward_batch.spec_info, "topk_p", None)),
+                ("ti", getattr(forward_batch.spec_info, "topk_index", None)),
+            ],
+        )
+
         maybe_detect_nan(
             forward_batch.spec_info.topk_p,
             "EagleDraftCudaGraphRunner.replay: topk_p",

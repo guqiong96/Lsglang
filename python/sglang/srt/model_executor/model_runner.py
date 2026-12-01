@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import List, Optional, Union
@@ -327,6 +328,66 @@ def resolve_draft_attention_backend(
     if not is_draft_worker:
         return None
     return draft_attention_backend or get_spec().speculative_draft_attention_backend
+
+
+_LK_DBG_DUMP = os.environ.get("LK_DBG_DUMP", "0") != "0"
+_LK_DBG_OFF = []      # set to anything once a print has failed, so it stops
+
+
+def _lk_step_identity(runner, forward_batch) -> None:
+    """One line per forward, printed OUTSIDE every CUDA graph: which requests the
+    step about to run belongs to, and which ring slot each recorder writes for it.
+
+    This is the join key the records were missing. The records themselves have to
+    be written inside the graph -- a print and an .item() cannot live in a replay
+    -- so a record on its own says "some row of some step", and reading it needs
+    two facts only visible out here: the request-pool ids of this batch's rows,
+    and the slot index this step's record is about to land in. The counters are
+    read BEFORE the forward because that value IS the slot the record uses.
+    """
+    if not _LK_DBG_DUMP or _LK_DBG_OFF or torch.cuda.is_current_stream_capturing():
+        return
+    try:
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        ctr = getattr(FusedMoE, "ring_ctr", None)
+        slots = ""
+        if ctr is not None:
+            # Rows the probes write: 0/48 MoE (target layer 0 / the draft),
+            # 48+ MoE is 48, 64/65 target attn-in, 112 draft attn-in,
+            # 128 target attn-out, 176 draft attn-out.
+            c = ctr.cpu().tolist()
+            slots = " slots=" + ",".join(
+                "%d:%d" % (r, c[r]) for r in (0, 48, 64, 65, 112, 128, 176)
+                if r < len(c)
+            )
+        fb = forward_batch
+        rl = getattr(fb, "seq_lens", None)
+        ri = getattr(fb, "req_pool_indices", None)
+        ids = getattr(fb, "input_ids", None)
+        toks = ""
+        if isinstance(ids, torch.Tensor) and ids.numel() <= 40:
+            # Under TARGET_VERIFY these ARE the proposed tokens, in row order,
+            # so this says whether a row differs because the draft proposed a
+            # different token (content) or only computed it differently.
+            toks = " tok=[" + ",".join(str(v) for v in ids[:40].tolist()) + "]"
+        logger.warning(
+            "[step] #%d gpu=%s draft=%d mode=%s bs=%s tokens=%s req=[%s] seq=[%s]%s%s",
+            runner.forward_pass_id,
+            runner.gpu_id,
+            int(bool(getattr(runner, "is_draft_worker", False))),
+            getattr(getattr(fb, "forward_mode", None), "name", "?"),
+            getattr(fb, "batch_size", "?"),
+            None if ids is None else int(ids.shape[0]),
+            ",".join(str(v) for v in ri[:8].tolist()) if isinstance(ri, torch.Tensor) else "",
+            ",".join(str(v) for v in rl[:8].tolist()) if isinstance(rl, torch.Tensor) else "",
+            toks,
+            slots,
+        )
+    except Exception as e:                        # noqa: BLE001
+        if not _LK_DBG_OFF:
+            _LK_DBG_OFF.append(e)
+            logger.warning("[step] identity printing turned off after %r", e)
 
 
 class ModelRunner:
@@ -2098,6 +2159,9 @@ class ModelRunner:
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         self.forward_pass_id += 1
+
+        if _LK_DBG_DUMP:
+            _lk_step_identity(self, forward_batch)
 
         # On the forward stream, outside every CUDA graph: orders a reused row's
         # reset after its previous request's last forward.

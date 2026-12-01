@@ -77,6 +77,15 @@ class GatedResidualState:
         return self._read(self.ffn_mix, residual, out_norm)
 
     def apply_attn_combine(self, hidden_states, residual):
+        # The row probe watches this call: it is the one operation between the
+        # attention's output and the row the MoE is handed, and its three inputs
+        # are what the fork turned on (see lk_row_record_combine).
+        from sglang.srt.layers.moe.fused_moe_triton.layer import (
+            lk_row_record_combine,
+        )
+
+        lk_row_record_combine(hidden_states, residual, self.normed,
+                              getattr(self, "lk_layer_id", None))
         return self.attn_combine(
             hidden_states, (residual, self.normed, self.gate_partials)
         )

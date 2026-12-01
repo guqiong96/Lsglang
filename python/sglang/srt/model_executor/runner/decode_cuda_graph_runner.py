@@ -29,6 +29,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -143,6 +144,116 @@ except ImportError:
     KTRANSFORMERS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+_LK_REPLAY_DUMP = os.environ.get("LK_DBG_DUMP", "0") != "0"
+_LK_REPLAY_OFF = []  # anything once a print failed, so it stops
+
+
+def _lk_row_sums(t, n=8):
+    """fp64 row sums of a 2-D tensor's first n rows, or its flat sum for a vector.
+
+    The same reduction the record ring uses, so a number printed here can be
+    cross-checked against a record of the same tensor (~1e-6 relative on a
+    2560-term fp64 row sum is a reduction-order change, 1e-2 and up is different
+    content, exactly 0.0 means the row was never written).
+    """
+    try:
+        if not isinstance(t, torch.Tensor) or t.numel() == 0:
+            return "?"
+        if t.dim() >= 2:
+            w = int(t.shape[-1])
+            r = t.reshape(-1, w)[:n].double().sum(-1)
+        else:
+            r = t.reshape(-1)[:n].double()
+        return ",".join("%.10g" % v for v in r.tolist())
+    except Exception:                             # noqa: BLE001
+        return "?"
+
+
+def _lk_replay_identity(graph_runner, forward_batch, raw=None, padded=None,
+                        inputs=None, seq=None):
+    """One line per CUDA graph replay, printed OUTSIDE the graph.
+
+    The recorders have to work inside the graph -- a print and an .item() cannot
+    live in a replay -- so a record on its own says only "some row of some step".
+    Reading it needs two facts that are visible only out here: which requests
+    the replayed batch holds, and which ring slot each recorder is about to use.
+    raw_tok < padded_tok is the case where the graph computes extra tail rows,
+    so this line doubles as the record of when the batch was padded.
+
+    `inputs` is an optional list of (label, tensor) that the replay is about to
+    copy into its static buffers. It answers the question a record cannot: when
+    the same row of the same step comes out different in two arms, was the value
+    handed to the graph already different (scheduler-side, or a buffer another
+    request wrote) or did the graph compute it differently from an identical
+    input? `seq` counts the replays of THIS runner, which matters for the draft:
+    one speculative step replays the draft decode graph more than once while the
+    identity lines are logged once per step, so a "step" alone does not say which
+    replay a record came from.
+    """
+    if not _LK_REPLAY_DUMP or _LK_REPLAY_OFF or torch.cuda.is_current_stream_capturing():
+        return
+    try:
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+        ctr = getattr(FusedMoE, "ring_ctr", None)
+        slots = ""
+        if ctr is not None:
+            # Read BEFORE the replay: this value IS the slot the record lands in.
+            c = ctr.cpu().tolist()
+            slots = " slots=" + ",".join(
+                "%d:%d" % (r, c[r])
+                for r in (0, 48, 64, 65, 112, 128, 176)
+                if r < len(c)
+            )
+        fb = forward_batch
+        ids = fb.input_ids
+        toks = ""
+        if isinstance(ids, torch.Tensor) and ids.numel() <= 40:
+            # Under TARGET_VERIFY these ARE the draft's proposals, in row order,
+            # so this says whether a row differs because the draft proposed a
+            # different token (content) or computed one differently.
+            toks = " tok=[" + ",".join(str(v) for v in ids[:40].tolist()) + "]"
+        ri = getattr(fb, "req_pool_indices", None)
+        rl = getattr(fb, "seq_lens", None)
+        if raw is None:
+            raw = getattr(fb, "raw_num_token", None)
+        if padded is None:
+            padded = None if ids is None else int(ids.shape[0])
+        # The buffers hold `padded` rows and only the first `raw` were written
+        # this step, so this says when the graph computes tail rows the batch
+        # does not have.
+        pads = "?" if raw is None or padded is None else str(raw < padded)
+        extra = ""
+        if inputs:
+            extra = " in{" + " ".join(
+                "%s=[%s]" % (label, _lk_row_sums(t)) for label, t in inputs) + "}"
+        n = ""
+        if seq is not None:
+            n = " #%d" % seq
+        logger.warning(
+            "[replay] %s mode=%s bs=%s%s raw_tok=%s padded_tok=%s pad_rows=%s "
+            "req=[%s] seq=[%s]%s%s%s",
+            "draft"
+            if getattr(getattr(graph_runner, "model_runner", None),
+                       "is_draft_worker", False) else "target",
+            getattr(getattr(fb, "forward_mode", None), "name", "?"),
+            getattr(fb, "batch_size", "?"),
+            n,
+            raw,
+            padded,
+            pads,
+            ",".join(str(v) for v in ri[:8].tolist())
+            if isinstance(ri, torch.Tensor) else "",
+            ",".join(str(v) for v in rl[:8].tolist())
+            if isinstance(rl, torch.Tensor) else "",
+            toks,
+            extra,
+            slots,
+        )
+    except Exception as e:                        # noqa: BLE001
+        _LK_REPLAY_OFF.append(e)
+        logger.warning("[replay] identity printing turned off after %r", e)
 
 
 @contextlib.contextmanager
@@ -2147,6 +2258,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         with self.model_context(), timer_ctx, self.backend.replay_session():
             if not self.backend.prepare_replay(forward_batch):
                 self.load_batch(forward_batch, pp_proxy_tensors)
+            _lk_replay_identity(self, forward_batch)
             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
                 logger.info(
                     "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d "

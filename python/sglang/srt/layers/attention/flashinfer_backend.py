@@ -15,6 +15,7 @@ Each backend supports two operators: extend (i.e. prefill with cached prefix) an
 """
 
 import logging
+import os
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -73,6 +74,16 @@ from sglang.srt.speculative.spec_utils import (
     resolve_draft_decode_window,
 )
 from sglang.srt.utils import get_int_env_var, is_flashinfer_available, next_power_of_2
+
+# Optional KV content probe (LK_KV_PROBE); a no-op unless the knob is set.
+try:
+    from sglang.srt.layers.attention.lk_kv_probe import lk_kv_probe as _KV_PROBE
+except Exception as _e:                         # pragma: no cover
+    _KV_PROBE = None
+    if os.environ.get("LK_KV_PROBE"):
+        raise RuntimeError("LK_KV_PROBE is set but the KV probe failed to import "
+                           "(%r): refusing to run a probe run that probes nothing"
+                           % (_e,)) from _e
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -489,6 +500,37 @@ class FlashInferAttnBackend(AttentionBackend):
             )
             self.disable_cuda_graph_kv_split = True
             envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(2048 * 1024 * 1024)
+        if not self.enable_deterministic:
+            # flashinfer's plan() takes the batch size, and the KV split it
+            # derives from that batch size is what fixes the reduction order over
+            # the KV axis -- so an unpinned plan makes every attention output a
+            # function of who else is in the step. Measured at this model's
+            # shapes (24 query heads, 2 kv heads, head dim 256, page 64, bf16):
+            # one draft row alone against that row plus a neighbour differs in
+            # 3749 of 6144 bf16 elements, and a verify's four rows inside an
+            # eight-row batch in 15168 of 24576, with the control that running
+            # the identical call twice is bit-identical. Pinning the split tile
+            # removes it -- 0 differing in both cases -- which is what
+            # enable_deterministic_inference does two lines above, along with
+            # some thirty other changes elsewhere in the tree. Setting either
+            # variable by hand asks for THIS change alone; left unset nothing is
+            # pinned and the plan is exactly what it always was.
+            for _name, _attr in (
+                (
+                    "SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE",
+                    "prefill_split_tile_size",
+                ),
+                ("SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE", "decode_split_tile_size"),
+            ):
+                _tile = get_int_env_var(_name, 0)
+                if _tile > 0:
+                    setattr(self, _attr, _tile)
+                    logger.info(
+                        "[split] pinned %s = %d: the KV split stops depending on"
+                        " the batch width",
+                        _name,
+                        _tile,
+                    )
 
         self.use_paged = envs.SGLANG_FLASHINFER_USE_PAGED.get()
         # Read by prefill_cp_unsupported_reason; the CP strategy owns the check.
@@ -1526,6 +1568,9 @@ class FlashInferAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
     ):
+        # LK_KV_PROBE: a prefill is where one request ends and the next begins.
+        if _KV_PROBE:
+            _KV_PROBE(self, layer, forward_batch, wrote_kv=False)
         cp_wrapper = self.forward_metadata.cp_wrapper
         if cp_wrapper is not None:
             cp_strategy = get_cp_strategy()
@@ -1712,6 +1757,11 @@ class FlashInferAttnBackend(AttentionBackend):
                     *self._kv_write_scales(layer),
                 )
 
+        # LK_KV_PROBE: by here this step's rows are in the cache on both paths
+        # (the paged path stored inline, the ragged path stored just above).
+        if _KV_PROBE:
+            _KV_PROBE(self, layer, forward_batch, wrote_kv=True)
+
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 
     @debug_kernel_api
@@ -1760,6 +1810,11 @@ class FlashInferAttnBackend(AttentionBackend):
             )
         else:
             kv_cache = self.kv_layers.read(layer.layer_id).kv()
+
+        # LK_KV_PROBE: hash the rows this step is about to read. After the store
+        # above, so the step's own token is inside the range being hashed.
+        if _KV_PROBE:
+            _KV_PROBE(self, layer, forward_batch, wrote_kv=True)
 
         # Call the wrapped function
         o = decode_wrapper.forward(
