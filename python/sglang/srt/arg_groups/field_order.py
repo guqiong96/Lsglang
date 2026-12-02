@@ -605,5 +605,9 @@ POSITIONAL_FIELD_ORDER = (
     "qsa_kv_offload_host_size",
     "qsa_kv_offload_hot_blocks",
     "qsa_kv_offload_draft",
+    # Added by 92f07891678 without a slot here, so collect_input_fields appended
+    # it after every listed field; stating it at the end keeps that slot instead
+    # of moving it to its declaration position and shifting the rest.
+    "enable_fp8_lm_head",
 )
 # fmt: on
