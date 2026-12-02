@@ -4926,11 +4926,12 @@ class Scheduler(
 
         # Super-chunk prefill (LK_GPU_PREFILL_SUB_M, the MoE big-segment knob):
         # attention iterates the super-chunk at chunked_prefill_size, MoE gets it whole.
+        # This only widens the limits the pass starts with: max_prefill_tokens
+        # already carries the token budget's cap when there is one, and reading
+        # self.max_prefill_tokens here would undo it.
         if get_super_chunk_size() > 0:
             chunked_prefill_size = get_forward_token_width(chunked_prefill_size)
-            max_prefill_tokens = max(self.max_prefill_tokens, chunked_prefill_size)
-        else:
-            max_prefill_tokens = self.max_prefill_tokens
+            max_prefill_tokens = max(max_prefill_tokens, chunked_prefill_size)
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
