@@ -337,7 +337,10 @@ class Envs:
     # atomic order (faster by one small sort, nondeterministic).
     SGLANG_QSA_SORT_TOPK = EnvBool(True)
     # Sorting fixes the output ORDER only: the CUDA kernels fill the threshold
+    # bin in atomic order, so the selected SET can move between runs. Prefill pays
+    # a full-width sort for that; decode sorts a row's few hundred blocks instead.
     SGLANG_QSA_DETERMINISTIC_TOPK = EnvBool(False)
+    SGLANG_QSA_DETERMINISTIC_DECODE_TOPK = EnvBool(True)
     # trtllm-gen, the kernel the QSA sparse attention calls on SM100/SM120, takes
     # the number of CTAs that split a row's KV axis from the ROW COUNT of the call,
     # and that split is the order in which the row's partial results are reduced:

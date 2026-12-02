@@ -8,13 +8,13 @@ pip install lsglang==1.8.0
 
 ## The same prompt, the same answer
 
-Editing the end of a prompt no longer moves the rows before it. QSA can also pick the same
-keys on every run, in decode as in prefill, but that is opt-in:
-`SGLANG_QSA_DETERMINISTIC_TOPK=1`. It is off by default because on 2x 3090 it is the whole
-long-prefill gap -- cold 32K / 128K / 250K requests take 14.6 / 58.4 / 118.3 s without it
-and 15.2 / 67.9 / 151.8 s with it (about +2.4 s per 32768-token chunk at 128K of context,
-+4.2 s at 250K). A decode row that shares its step with another request still moves, and
-the four variables that settle it are `LK_POOL_ROW_CONTRACT=1 LK_POOL_LANE_JOIN=1
+Editing the end of a prompt no longer moves the rows before it. QSA's decode top-k breaks
+ties by block index by default, so a decode step reads the same blocks on every run;
+prefill's half of the same thing is opt-in (`SGLANG_QSA_DETERMINISTIC_TOPK=1`) because there
+the sort is the whole long-prefill gap -- cold 32K / 128K / 250K requests take 14.6 / 58.4 /
+118.3 s without it and 15.2 / 67.9 / 151.8 s with it (about +2.4 s per 32768-token chunk at
+128K of context, +4.2 s at 250K). A decode row that shares its step with another request
+still moves, and the four variables that settle it are `LK_POOL_ROW_CONTRACT=1 LK_POOL_LANE_JOIN=1
 LK_POOL_PUBLISH_AGE=1 LK_POOL_DET_SPLIT=1` with the expert cache on -- with them, one
 32000-token greedy request is bit-identical run alone and run beside a neighbour. It
 costs about a third of decode (57.8 against 80-83 tok/s on 2x 5060 Ti, 74.7 against

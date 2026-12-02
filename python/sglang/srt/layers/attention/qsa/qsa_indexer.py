@@ -552,15 +552,15 @@ class QSAIndexer(MultiPlatformOp):
             and q.is_cuda
             and self.block_topk == 512
             and not is_batch_invariant_mode_enabled()
-            and not envs.SGLANG_QSA_DETERMINISTIC_TOPK.get()
+            and not envs.SGLANG_QSA_DETERMINISTIC_DECODE_TOPK.get()
         )
         if not getattr(self, "_topk_path_logged", False):
             self._topk_path_logged = True
             logging.getLogger(__name__).warning(
-                "QSA decode top-k: %s path (SGLANG_QSA_DETERMINISTIC_TOPK=%s, "
+                "QSA decode top-k: %s path (SGLANG_QSA_DETERMINISTIC_DECODE_TOPK=%s, "
                 "block_topk=%d)",
                 "fused" if use_fast_topk else "tie-broken",
-                envs.SGLANG_QSA_DETERMINISTIC_TOPK.get(),
+                envs.SGLANG_QSA_DETERMINISTIC_DECODE_TOPK.get(),
                 self.block_topk,
             )
         logits = qsa_mqa_decode(
@@ -590,7 +590,8 @@ class QSAIndexer(MultiPlatformOp):
         else:
             row_starts = torch.zeros_like(compressed_lengths, dtype=torch.int32)
             block_indices = qsa_fast_topk(
-                logits, row_starts, compressed_lengths, topk=self.block_topk
+                logits, row_starts, compressed_lengths, topk=self.block_topk,
+                deterministic=envs.SGLANG_QSA_DETERMINISTIC_DECODE_TOPK.get(),
             )
         if defer_expansion:
             return block_indices

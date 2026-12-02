@@ -161,6 +161,7 @@ LK_MOE_HYBRID_ENABLED=0  →  every branch above unreachable = original sglang
 |--------|------|--------|------|
 | `LK_MOE_HYBRID_ENABLED` | core | `0` | **master switch**: `1`-on, `0`-off (= stock sglang, all `LK_*` inert) |
 | `SGLANG_QSA_DETERMINISTIC_TOPK` | core | `0` | `1` makes QSA's selected keys a function of the scores alone, in decode as in prefill (ties broken by column index) -- that is the sort path, and it is what it costs, measured end to end on the 2xRTX 3090 arm with cold 32K / 128K / 250K requests: **15.2 / 67.9 / 151.8 s with it, 14.6 / 58.4 / 118.3 s without** -- about +2.4 s per 32768-token chunk at 128K context and +4.2 s at 250K, growing with context (a microbenchmark of the selection alone understates this 10-20x; quote these). `0` keeps the fused `block_topk=512` kernel, which fills its threshold bin in atomic arrival order -- with a tie bin straddling the cut (eight tied values are enough) the selected set can change between two runs of identical scores. |
+| `SGLANG_QSA_DETERMINISTIC_DECODE_TOPK` | core | `1` | decode's half of the same thing: ties in a decode row's block selection are broken by block index, so the blocks a step reads do not move between runs. It sorts a few hundred blocks per row instead of a full-width matrix, and measured free (the decode numbers above are with it on). `0` restores the fused kernel. |
 
 ### CPU / NUMA / power
 

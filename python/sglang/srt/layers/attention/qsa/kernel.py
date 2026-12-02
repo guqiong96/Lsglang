@@ -114,6 +114,7 @@ def qsa_fast_topk(
     row_starts: torch.Tensor,
     row_ends: torch.Tensor,
     topk: int,
+    deterministic: bool | None = None,
 ) -> torch.Tensor:
     """Select compressed blocks with platform kernels or a Torch reference.
 
@@ -125,7 +126,9 @@ def qsa_fast_topk(
     measured on the top-k 512 JIT kernel, the set moves between runs whenever a
     tie bin straddles the k-th cut, whatever its size (four tied values are
     enough), so "the tie bin fits smem" is not a sufficient condition. Set
-    SGLANG_QSA_DETERMINISTIC_TOPK=1 to resolve ties by column index instead.
+    Ties are resolved by column index when the prefill knob is on, or when
+    the caller says so (decode keeps its own default: it sorts a few hundred
+    blocks per row, not a full-width matrix).
     The batch-invariant flashinfer path is deterministic by construction and
     bypasses the sort.
     """
@@ -157,7 +160,9 @@ def qsa_fast_topk(
             )
         # The batch-invariant path stays first: this knob must not replace a path that is
         # deterministic by construction, and both keep the ascending-with--1-last contract.
-        if envs.SGLANG_QSA_DETERMINISTIC_TOPK.get():
+        det = (envs.SGLANG_QSA_DETERMINISTIC_TOPK.get()
+               if deterministic is None else bool(deterministic))
+        if det:
             # Same k values, ties resolved by column index: the selected set stops
             return _ascending_with_padding_last(
                 _topk_ties_by_index(logits, starts, lengths, topk)
