@@ -329,8 +329,9 @@ def _dump():
     torch.cuda.synchronize()
     steps = min(max(counts), _CAP)
     try:
-        from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
-        rank = get_tensor_model_parallel_rank()
+        from sglang.srt.runtime_context import get_parallel
+
+        rank = get_parallel().tp_rank
     except Exception:                        # pragma: no cover
         rank = torch.cuda.current_device()
     try:

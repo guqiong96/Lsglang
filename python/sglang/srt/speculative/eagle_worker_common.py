@@ -25,7 +25,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import (
-    get_server_args,
+    get_exec,
     mamba_cache_chunk_size,
     mamba_track_grid,
 )
@@ -389,10 +389,14 @@ def draft_track_intervals(page_size: Optional[int]) -> tuple[int, ...]:
         # mamba_track_grid(tree_page) = lcm(mamba_checkpoint_grid(tree_page),
         # mamba_track_interval), and mamba_checkpoint_grid needs only the server args.
         grid = math.lcm(int(mamba_cache_chunk_size()), int(page_size))
-        args = get_server_args()
-        intervals.add(
-            int(math.lcm(grid, int(getattr(args, "mamba_track_interval", 0) or 0)))
-        )
+        try:
+            interval = int(get_exec().mamba_track_interval or 0)
+        except ValueError:  # config namespace 'exec' not published
+            interval = 0
+        if interval:
+            # lcm(grid, 0) is 0, which {0} already holds, so an unpublished
+            # interval adds nothing.
+            intervals.add(int(math.lcm(grid, interval)))
     return tuple(sorted(intervals))
 
 

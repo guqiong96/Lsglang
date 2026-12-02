@@ -465,7 +465,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 )
 
         self._qsa_kv_offload = None
-        if get_memory().enable_qsa_kv_offload and not kvc.is_draft_worker:
+        try:
+            qsa_kv_offload = get_memory().enable_qsa_kv_offload
+        except ValueError:  # config namespace 'memory' not published
+            qsa_kv_offload = False
+        if qsa_kv_offload and not kvc.is_draft_worker:
             self._qsa_kv_offload = self._qsa_kv_offload_budget(kvc, num_layers)
 
     @staticmethod

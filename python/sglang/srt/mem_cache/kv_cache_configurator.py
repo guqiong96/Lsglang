@@ -3026,9 +3026,15 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
-        offload = get_memory().enable_qsa_kv_offload and (
-            not self.is_draft_worker or get_memory().qsa_kv_offload_draft
-        )
+        try:
+            memory = get_memory()
+            offload = memory.enable_qsa_kv_offload and (
+                not self.is_draft_worker or memory.qsa_kv_offload_draft
+            )
+        except ValueError:  # config namespace 'memory' not published
+            # A pool sized by a fixture, not by a booted server: nothing can have
+            # asked for the host offload here.
+            offload = False
         if qsa_profile is None:
             if offload:
                 raise ValueError(

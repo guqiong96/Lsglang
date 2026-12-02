@@ -406,9 +406,9 @@ def _max_launch_tokens() -> int:
     global _launch_tokens_cache
     if _launch_tokens_cache is None:
         try:
-            from sglang.srt.server_args import get_server_args
+            from sglang.srt.runtime_context import get_schedule
 
-            c = int(get_server_args().chunked_prefill_size or 0)
+            c = int(get_schedule().chunked_prefill_size or 0)
         except (ImportError, RuntimeError, TypeError, ValueError):
             c = 0
         _launch_tokens_cache = c if c > 0 else _NO_SERVER_TOKENS
