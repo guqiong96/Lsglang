@@ -414,8 +414,14 @@ def _build_stacked_wkv_weight(
             scale = transform_scale_ue8m0(sf_fp32, mn=weight.shape[0])
             return _StackedWkvWeight(weight=weight, fp8_scale=scale)
         scale = torch.cat([linear.weight_scale_inv for linear in wkv_linears], dim=0)
-        if scale.dim() >= 2 and scale.stride(-2) != 1:
-            scale = scale.transpose(-2, -1).contiguous().transpose(-2, -1)
+        # Keep the stacked scale in the layout an unstacked weight_scale_inv has: row-major
+        # contiguous. w8a8_block_fp8_linear passes weight_scale.T to the GEMM and the block
+        # kernels read that view K-major (stride(0) == 1); the SM120 CUTLASS kernel keeps
+        # only the pointer and builds its scale layout from packed strides, so a column-major
+        # stack here reads every block scale transposed -- silently until that kernel started
+        # verifying strides, loudly (Tensor match failed ... expected 1) ever since.
+        if not scale.is_contiguous():
+            scale = scale.contiguous()
         return _StackedWkvWeight(weight=weight, fp8_scale=scale)
     weight = torch.cat(
         [_dequant_linear_weight(linear) for linear in wkv_linears], dim=0
