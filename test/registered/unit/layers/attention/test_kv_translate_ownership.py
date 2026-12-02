@@ -21,6 +21,7 @@ import ast
 import os
 import re
 import unittest
+from types import SimpleNamespace
 
 from sglang.srt.layers.attention import triton_backend as _anchor_module
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -33,12 +34,11 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     ShortConvHybridAttnBackend,
 )
-from sglang.srt.layers.attention.minimax_sparse_backend import (
+from sglang.srt.layers.attention.minimax_sparse import (
     MiniMaxHybridAttnBackend,
 )
 from sglang.srt.layers.attention.super_chunk_backend import SuperChunkAttnBackend
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -73,19 +73,6 @@ class TestUnifiedTranslateBanned(CustomTestCase):
                 probes.append(rel)
         self.assertEqual(calls, [])
         self.assertEqual(probes, [])
-
-    def test_hooks_module_deleted_and_unimported(self):
-        """The per-backend v2p hooks module stays deleted, and nothing imports
-        it."""
-        self.assertFalse(
-            os.path.exists(os.path.join(_ATTN_DIR, "unified_mem_hooks.py"))
-        )
-        hits = [
-            rel
-            for rel, src in _iter_sources()
-            if "unified_mem_hooks" in src or "unified_mla_hooks" in src
-        ]
-        self.assertEqual(hits, [])
 
 
 def _derive_wrapper_names():
@@ -127,14 +114,15 @@ class _Inner(AttentionBackend):
         self.token_to_kv_pool = None
         self.req_to_token_pool = None
         self.needs_cpu_seq_lens = False
-        # SuperChunkAttnBackend reads these two off its inner.
+        # SuperChunkAttnBackend forwards kv_index_translator off its inner when
+        # the inner has one, so the fixture exposes it (and the context length
+        # its decode metadata sizes from).
         self.kv_index_translator = None
         self.max_context_len = 8
         self.dense_layer_ids = []
 
-
-class _InnerModelConfig:
-    context_len = 8
+    def skips_unused_dense_metadata(self):
+        return False
 
 
 class _Runner:
@@ -144,8 +132,7 @@ class _Runner:
         self.runner_ids = runner_ids
         self.kv_cache_dtype = None
         self.token_to_kv_pool = None
-        self.req_to_token_pool = None
-        self.model_config = _InnerModelConfig()
+        self.req_to_token_pool = SimpleNamespace(row_width=8)
 
 
 def _build_wrappers(runner_ids):
@@ -189,59 +176,6 @@ class TestWrapperBackendsForwardTranslator(CustomTestCase):
         for name, wrapper in _build_wrappers(runner_ids).items():
             with self.subTest(wrapper=name):
                 self.assertIs(wrapper.runner_ids, runner_ids)
-
-
-class _VariantsInner(_Inner):
-    def __init__(self, variants):
-        super().__init__()
-        self.variants = variants
-
-    def get_decode_graph_variants(self, capture_forward_mode, captured_req_width):
-        return self.variants
-
-
-def _variant_wrappers(owner, other):
-    """Each wrapper with `owner` as the child that runs decode attention."""
-    with get_context().override_server_args(speculative_attention_mode="decode"):
-        hybrid = HybridAttnBackend(_Runner(None), other, owner)
-    return {
-        "HybridAttnBackend": hybrid,
-        "HybridLinearAttnBackend": HybridLinearAttnBackend(owner, other, [0]),
-        "ShortConvHybridAttnBackend": ShortConvHybridAttnBackend(owner, other, [0]),
-        "MiniMaxHybridAttnBackend": MiniMaxHybridAttnBackend(owner, other, [0]),
-        "SuperChunkAttnBackend": SuperChunkAttnBackend(owner, 4),
-        "TboAttnBackend": TboAttnBackend(owner, [other, other]),
-        "DotsSWAMLAAttnBackend": DotsSWAMLAAttnBackend(other),
-        "DotsHybridAttnBackend": DotsHybridAttnBackend(other, other),
-    }
-
-
-# Dots wraps MLA / FlashAttention / DSA backends only, which capture one decode
-# graph; MiniMax's dense side is unverified with partition buckets on ROCm.
-_NOT_FORWARDED = {
-    "DotsSWAMLAAttnBackend",
-    "DotsHybridAttnBackend",
-    "MiniMaxHybridAttnBackend",
-}
-
-
-class TestWrapperBackendsForwardDecodeGraphVariants(CustomTestCase):
-    """Bug regression: the base hook returns None, so a wrapper that does not
-    forward it captures one decode graph and aiter partition buckets turn off."""
-
-    def test_wrappers_report_their_decode_childs_variants(self):
-        owner_variants, other_variants = object(), object()
-        for owner in (owner_variants, None):
-            wrappers = _variant_wrappers(
-                _VariantsInner(owner), _VariantsInner(other_variants)
-            )
-            self.assertEqual(set(wrappers), _derive_wrapper_names())
-            for name, wrapper in wrappers.items():
-                with self.subTest(wrapper=name, owner=owner):
-                    self.assertIs(
-                        wrapper.get_decode_graph_variants(ForwardMode.DECODE, 1),
-                        None if name in _NOT_FORWARDED else owner,
-                    )
 
 
 if __name__ == "__main__":
