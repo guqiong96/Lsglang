@@ -135,6 +135,19 @@ def _mqa_logits_row_chunks(
     )
 
 
+def _fp8_mqa_arch_major(q_fp8: torch.Tensor) -> int:
+    """The CUDA arch a MQA logits call would run on, or -1 when the queries are
+    not on a CUDA device at all.
+
+    The capability probe needs a CUDA device: asking it about a CPU tensor raises,
+    which a layer built without a server (a unit test) hands it. -1 says "no CUDA
+    kernel here", which is what every caller's portable path is for.
+    """
+    if not (is_cuda() and q_fp8.is_cuda):
+        return -1
+    return torch.cuda.get_device_capability(q_fp8.device)[0]
+
+
 class IndexerKPool(MultiPlatformOp):
     def __init__(
         self,
@@ -947,25 +960,24 @@ class IndexerKPool(MultiPlatformOp):
                 )
             return logits
 
-        if is_cuda():
-            arch_major, _ = torch.cuda.get_device_capability(q_fp8.device)
-            if arch_major < 9:
-                # deep_gemm.fp8_mqa_logits only ships SM90/SM100/SM120 cubins;
-                # on SM80/SM86/SM89 use the portable Triton kernel with
-                # identical math.
-                from sglang.kernels.ops.attention.dsa.triton_fp8_mqa_logits import (
-                    triton_fp8_mqa_logits,
-                )
+        arch_major = _fp8_mqa_arch_major(q_fp8)
+        if 0 <= arch_major < 9:
+            # deep_gemm.fp8_mqa_logits only ships SM90/SM100/SM120 cubins;
+            # on SM80/SM86/SM89 use the portable Triton kernel with
+            # identical math.
+            from sglang.kernels.ops.attention.dsa.triton_fp8_mqa_logits import (
+                triton_fp8_mqa_logits,
+            )
 
-                return triton_fp8_mqa_logits(
-                    q_fp8,
-                    k_fp8,
-                    k_scale,
-                    weights,
-                    starts,
-                    ends,
-                    clean_logits=clean_logits,
-                )
+            return triton_fp8_mqa_logits(
+                q_fp8,
+                k_fp8,
+                k_scale,
+                weights,
+                starts,
+                ends,
+                clean_logits=clean_logits,
+            )
 
         return deep_gemm.fp8_mqa_logits(
             q_fp8, (k_fp8, k_scale), weights, starts, ends, clean_logits=clean_logits
@@ -1074,7 +1086,7 @@ class IndexerKPool(MultiPlatformOp):
                 kv_block_size=block_kv,
             )
         elif use_tilelang_paged_mqa:
-            if not is_cuda() or torch.cuda.get_device_capability(q_fp8.device)[0] < 9:
+            if _fp8_mqa_arch_major(q_fp8) < 9:
                 # TileLang's fp8 paged MQA codegen needs the SM89 F32 MMA (not
                 # enabled in this build); use the portable Triton kernel on
                 # SM8x/Ampere-Ada. It reads the same page-granular uint8 buffer
