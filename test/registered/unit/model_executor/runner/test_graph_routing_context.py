@@ -161,6 +161,10 @@ class TestGraphRoutingContext(CustomTestCase):
         runner.hisparse_coordinator = None
         runner.device_timer = None
         runner.is_draft_worker = False
+        # The fork's deferred mamba COW/clear hook asks the pool for its state
+        # slots on every forward; this runner carries no pools, so the request
+        # rows it could donate read as holding no state.
+        runner.req_to_token_pool = SimpleNamespace(holds_state_slots=False)
         runner.spec_algorithm = SpeculativeAlgorithm.NONE
         runner.capture_tail_hooks = []
         runner.capture_head_hooks = []
