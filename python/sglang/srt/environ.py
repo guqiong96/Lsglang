@@ -1784,8 +1784,10 @@ class Envs:
     SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK = EnvBool(False)
     SGLANG_OPT_USE_TOPK_V2 = EnvBool(True)
     # 0 fast, 1 exact values, 2 exact values and the same selected set every run.
-    # Default 2: with mode 1 a wide tie band selects a different set every run.
-    SGLANG_TOPK_V2_MODE = EnvInt(2)
+    # Default 1: upstream's. Mode 2 buys a set that is a function of the input at
+    # the price of the tie-break pass; the DSA decode context-parallel merge asks
+    # for it on its own calls, so nothing needs it process-wide.
+    SGLANG_TOPK_V2_MODE = EnvInt(1)
 
     # ===================================================================
     # Kernel selection and fused backends
