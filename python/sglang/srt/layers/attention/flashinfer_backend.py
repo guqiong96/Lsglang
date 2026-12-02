@@ -73,7 +73,7 @@ from sglang.srt.speculative.spec_utils import (
     fill_draft_window_rail,
     resolve_draft_decode_window,
 )
-from sglang.srt.utils import is_flashinfer_available, next_power_of_2
+from sglang.srt.utils import get_int_env_var, is_flashinfer_available, next_power_of_2
 
 # Optional KV content probe (LK_KV_PROBE); a no-op unless the knob is set.
 try:

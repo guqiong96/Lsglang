@@ -45,7 +45,7 @@ from unittest import mock
 test_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(test_dir))
 
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo  # noqa: E402
+from sglang.srt.managers.req import Req, ReqKvInfo  # noqa: E402
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder  # noqa: E402
 from sglang.srt.mem_cache.base_prefix_cache import (  # noqa: E402
     CacheRequestHandle,
