@@ -75,10 +75,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.quantization.awq import AWQMoEMethod
 from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4_moe import CompressedTensorsW4A4Nvfp4MoE
-from sglang.srt.layers.quantization.mxfp4_marlin_moe import Mxfp4MarlinMoEMethod 
-from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import Mxfp4FlashinferTrtllmMoEMethod
 from sglang.srt.layers.quantization.compressed_tensors.schemes import CompressedTensorsWNA16MoE
-from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import Mxfp4FlashinferCutlassMoEMethod
  
 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
@@ -136,6 +133,31 @@ else:
         "lk_moe hybrid MoE path disabled (LK_MOE_HYBRID_ENABLED not set); "
         "using the regular fused MoE implementation"
     )
+
+# The mxfp4 MoE methods, taken on first use instead of at import. The three
+# modules pull flashinfer's optional kernels in at module scope, and this module
+# is on the import path of every MoE layer, so an eager import here makes even a
+# test that only fakes flashinfer fail before it reaches its own code.
+_MXFP4_MOE_METHODS = None
+
+
+def _mxfp4_moe_methods() -> tuple:
+    global _MXFP4_MOE_METHODS
+    if _MXFP4_MOE_METHODS is None:
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+            Mxfp4FlashinferCutlassMoEMethod,
+        )
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            Mxfp4FlashinferTrtllmMoEMethod,
+        )
+        from sglang.srt.layers.quantization.mxfp4_marlin_moe import Mxfp4MarlinMoEMethod
+
+        _MXFP4_MOE_METHODS = (
+            Mxfp4FlashinferTrtllmMoEMethod,
+            Mxfp4FlashinferCutlassMoEMethod,
+            Mxfp4MarlinMoEMethod,
+        )
+    return _MXFP4_MOE_METHODS
 
 # Row contract: the host gemv sums a row in the same stages the decode kernel
 # does (tile -> split-K chunk -> chunk sum), each stage a compensated sum, so a
@@ -3079,14 +3101,7 @@ class FusedMoE(torch.nn.Module):
                 dispatch_output.topk_output.topk_ids,
             )
             
-        fused = isinstance(
-                self.quant_method,
-                (
-                    Mxfp4FlashinferTrtllmMoEMethod,
-                    Mxfp4FlashinferCutlassMoEMethod,
-                    Mxfp4MarlinMoEMethod,
-                ),
-            )
+        fused = isinstance(self.quant_method, _mxfp4_moe_methods())
 
         if (
             not self.should_fuse_routed_scaling_factor_in_topk
@@ -3317,7 +3332,7 @@ class FusedMoE(torch.nn.Module):
             need_reciprocal_global_scale = isinstance(self.quant_method, CompressedTensorsFusedMoEMethod)
             self._process_nvfp4(need_reciprocal_global_scale)
             return True
-        if isinstance(self.quant_method, Mxfp4MarlinMoEMethod) or isinstance(self.quant_method, Mxfp4FlashinferTrtllmMoEMethod) or isinstance(self.quant_method, Mxfp4FlashinferCutlassMoEMethod):
+        if isinstance(self.quant_method, _mxfp4_moe_methods()):
             self.lk_weight_format = "mxfp4"
             self._process_mxfp4()
             return True
