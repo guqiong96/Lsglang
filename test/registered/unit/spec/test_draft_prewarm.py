@@ -89,20 +89,34 @@ class TestTrackIntervals(unittest.TestCase):
         with mock.patch.object(common, "mamba_track_grid", return_value=256):
             self.assertEqual(common.draft_track_intervals(1), (0, 256))
 
-    def test_falls_back_to_server_args_when_the_context_is_absent(self):
+    def test_falls_back_to_the_config_leaf_when_the_grid_is_unavailable(self):
         # During engine init the execution config is not entered, so mamba_track_grid
         # raises. Skipping the non-zero value there is what leaves the served call
-        # cold, so the same value is derived from the server args instead:
-        # lcm(lcm(chunk, page), mamba_track_interval).
-        args = mock.Mock(mamba_track_interval=256)
+        # cold, so the same value is derived from the published leaves instead:
+        # lcm(lcm(chunk, page), exec.mamba.mamba_track_interval).
+        exec_cfg = mock.Mock(mamba=mock.Mock(mamba_track_interval=256))
         with (
             mock.patch.object(
                 common, "mamba_track_grid", side_effect=RuntimeError("no ctx")
             ),
             mock.patch.object(common, "mamba_cache_chunk_size", return_value=64),
-            mock.patch.object(common, "get_server_args", return_value=args),
+            mock.patch.object(common, "get_exec", return_value=exec_cfg),
         ):
             self.assertEqual(common.draft_track_intervals(1), (0, 256))
+
+    def test_unpublished_interval_warms_only_zero(self):
+        # The other side of that fallback: nothing published yet must read as "no
+        # interval requested", not as an error during engine init.
+        with (
+            mock.patch.object(
+                common, "mamba_track_grid", side_effect=RuntimeError("no ctx")
+            ),
+            mock.patch.object(common, "mamba_cache_chunk_size", return_value=64),
+            mock.patch.object(
+                common, "get_exec", side_effect=ValueError("namespace not published")
+            ),
+        ):
+            self.assertEqual(common.draft_track_intervals(1), (0,))
 
     def test_control_a_warm_of_only_zero_is_not_what_this_returns(self):
         with mock.patch.object(common, "mamba_track_grid", return_value=256):

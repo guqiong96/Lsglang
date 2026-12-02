@@ -376,9 +376,9 @@ def draft_track_intervals(page_size: Optional[int]) -> tuple[int, ...]:
     `mamba_track_grid(page_size)` for a batch carrying track indices and 0 for one
     that does not, so both are live specializations. `mamba_track_grid` reads the
     execution config, which is not entered during engine init, so when it is
-    unavailable the same value is derived from the server args instead of being
-    skipped: covering only 0 leaves the served call to device-load a module mid-step,
-    which is the hazard this whole warm-up exists to remove.
+    unavailable the same value is derived from the published config leaves instead of
+    being skipped: covering only 0 leaves the served call to device-load a module
+    mid-step, which is the hazard this whole warm-up exists to remove.
     """
     if not page_size:
         return (0,)
@@ -387,11 +387,12 @@ def draft_track_intervals(page_size: Optional[int]) -> tuple[int, ...]:
         intervals.add(int(mamba_track_grid(int(page_size))))
     except Exception:
         # mamba_track_grid(tree_page) = lcm(mamba_checkpoint_grid(tree_page),
-        # mamba_track_interval), and mamba_checkpoint_grid needs only the server args.
+        # mamba_track_interval), and mamba_checkpoint_grid needs only the page size.
         grid = math.lcm(int(mamba_cache_chunk_size()), int(page_size))
         try:
-            interval = int(get_exec().mamba_track_interval or 0)
-        except ValueError:  # config namespace 'exec' not published
+            interval = int(get_exec().mamba.mamba_track_interval or 0)
+        except (ValueError, AttributeError):
+            # config namespace 'exec' (or its 'mamba' sub-group) not published
             interval = 0
         if interval:
             # lcm(grid, 0) is 0, which {0} already holds, so an unpublished
