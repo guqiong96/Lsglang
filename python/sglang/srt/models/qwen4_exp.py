@@ -1802,7 +1802,7 @@ class Qwen4ExpPLELayer(nn.Module):
             return F.silu(conv_output)
 
         block = _ple_conv_block_tokens(getattr(self, "conv_channels", 0))
-        if batch.row_width > block and not batch.mode.is_target_verify():
+        if batch.tokens_per_seq > block and not batch.mode.is_target_verify():
             return self._short_conv_blocked(x, forward_batch, batch, conv_state, block)
 
         state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
@@ -2094,7 +2094,7 @@ class Qwen4ExpPLELayer(nn.Module):
             not sp_active
             and not batch.use_decode_fast_path
             and not batch.mode.is_target_verify()
-            and batch.row_width > block
+            and batch.tokens_per_seq > block
             and not self.ple_embedding.gather_dp_tokens
         ):
             # The blocked path chunks the conv over its own token window and is
