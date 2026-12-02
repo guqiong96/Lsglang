@@ -88,7 +88,9 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_global_dwdp_manager,
     get_parallel,
+    get_schedule,
     get_server_args,
+    get_spec,
     process_model_config,
 )
 from sglang.srt.utils import (
@@ -133,6 +135,21 @@ else:
         "lk_moe hybrid MoE path disabled (LK_MOE_HYBRID_ENABLED not set); "
         "using the regular fused MoE implementation"
     )
+
+def _resolved_or_startup(namespace, record, field):
+    """One resolved config leaf, or the startup record's value until the
+    namespace has been published.
+
+    Namespaces are published by the startup path, so a layer built outside a
+    booted server -- a unit test, or a tool that constructs a layer directly --
+    gets the value the record carries, which is what these reads did before the
+    config was resolved through namespaces.
+    """
+    try:
+        return getattr(namespace(), field)
+    except ValueError:  # config namespace not published
+        return getattr(record, field, None)
+
 
 # The mxfp4 MoE methods, taken on first use instead of at import. The three
 # modules pull flashinfer's optional kernels in at module scope, and this module
@@ -1776,13 +1793,18 @@ class FusedMoE(torch.nn.Module):
         )
         self.supports_deferred_finalize = False
 
-        self.max_running_requests = server_args.max_running_requests
-        self.speculative_num_draft_tokens = server_args.speculative_num_draft_tokens
+        # Resolved config leaves: the published namespace once a server has
+        # published one, the startup record until then (see the helper).
+        self.max_running_requests = _resolved_or_startup(
+            get_schedule, server_args, "max_running_requests")
+        self.speculative_num_draft_tokens = _resolved_or_startup(
+            get_spec, server_args, "speculative_num_draft_tokens")
 
         # The ONE forward width (super-mix prefill): both the MoE and dense take this
         self.max_num_batched_tokens = get_forward_token_width(
-            server_args.chunked_prefill_size)
-        self.speculative_dspark_block_size = server_args.speculative_dspark_block_size
+            _resolved_or_startup(get_schedule, server_args, "chunked_prefill_size"))
+        self.speculative_dspark_block_size = _resolved_or_startup(
+            get_spec, server_args, "speculative_dspark_block_size")
         self.max_num_seqs = self._get_max_num_seqs() 
         self.gpu_prefill_min_tokens = get_gpu_prefill_min_tokens()
      
@@ -1817,9 +1839,13 @@ class FusedMoE(torch.nn.Module):
         self._pool_layer_info = None
    
         self.cpu_prefill_group_max_len = self.get_cpu_prefill_group_max_len()
-        # The architecture is on ServerArgs only once the model config is resolved, so a
-        # layer built without a server falls back to upstream's behaviour for both knobs.
-        model_config = getattr(server_args, "_model_config", None)
+        # The architecture picks these two, and it is on a ModelConfig only once
+        # something has resolved one: asking before a server has done that would
+        # read the checkpoint, so a layer built without a booted server (a unit
+        # test, or a tool) keeps upstream's behaviour for both.
+        from sglang.srt.arg_groups.model_override_base import memoized_model_config_of
+
+        model_config = memoized_model_config_of(server_args)
         hf_config = getattr(model_config, "hf_config", None)
         model_arch = (getattr(hf_config, "architectures", None) or [None])[0]
         self.check_nan_in_output = (model_arch in ["MiniMaxM2ForCausalLM", "Step3p5ForCausalLM", "KimiK25ForConditionalGeneration"])

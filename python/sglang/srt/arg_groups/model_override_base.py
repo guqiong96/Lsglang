@@ -205,6 +205,20 @@ def use_mla_backend(server_args: Any):
     return model_config.attention_arch == AttentionArch.MLA
 
 
+def memoized_model_config_of(server_args: Any):
+    """The ModelConfig already attached to this record, or None: never builds one.
+
+    ``model_config_of`` resolves a configuration, which reads the checkpoint the
+    record names. A caller that only wants the architecture to pick a default --
+    and works without it -- uses this instead, so building a layer before a server
+    has resolved anything (a unit test, a tool) costs nothing and cannot fail on a
+    path that names no checkpoint.
+    """
+    if isinstance(server_args, (ResolvedView, ResolvingConfig)):
+        server_args = record_of(server_args)
+    return getattr(server_args, "_model_config", None)
+
+
 def model_config_of(server_args: Any):
     """Build and memoize ModelConfig on the underlying record, accepting records or views."""
     if isinstance(server_args, (ResolvedView, ResolvingConfig)):
