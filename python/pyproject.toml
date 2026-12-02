@@ -236,6 +236,11 @@ killall_sglang = "sglang.cli.killall:main"
 
 [tool.setuptools.exclude-package-data]
 "sglang" = [
+  # The srt/** and kernels/** globs above also match a dirty tree's byte-compiled
+  # caches; without these two patterns a wheel built after running the test suite
+  # carries thousands of .pyc (28 MB compressed at 1.8.0).
+  "**/__pycache__/*",
+  "**/*.pyc",
   "kernels/aot/*",
   "kernels/aot/**/*",
   "srt/mem_cache/rust_tree_core/mem_cache_inspection*.so",
