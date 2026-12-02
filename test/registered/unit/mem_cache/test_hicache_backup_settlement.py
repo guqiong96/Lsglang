@@ -18,6 +18,7 @@ import torch
 
 import sglang.test.kits.unified_radix_cache.fixtures as _fixtures
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
+from sglang.srt.managers import cache_controller
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.hicache_storage import (
@@ -153,6 +154,18 @@ def _build_cache(
     )
     server_args._mamba_cache_chunk_size = max(FLA_CHUNK_SIZE, cfg.page_size)
     set_global_server_args_for_scheduler(server_args)
+    # The two-rank tests reach here inside a *forked* child (fork_ranks), and a
+    # forked child inherits the parent's CUDA context: creating a stream in it
+    # dies with cudaErrorInitializationError, which is what the real engine's
+    # three streams do. The fixture replaces the engine with the fake right
+    # after init anyway (below), and nothing in init reads past its attributes,
+    # so building it as the fake is the same cache on a CUDA-less host and a
+    # runnable one on a CUDA host, where the parent always has CUDA initialized.
+    cleanup.enter_context(
+        mock.patch.object(
+            cache_controller, "L2TransferEngine", lambda io_backend: _FakeL2Engine()
+        )
+    )
     cache.init_hicache(server_args, cache.cache_init_params)
     cleanup.callback(drop_hicache_atexit_pin, cache)
     cleanup.callback(cache.release_host_resources)
