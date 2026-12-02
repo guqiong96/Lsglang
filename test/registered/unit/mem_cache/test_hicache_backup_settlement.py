@@ -132,6 +132,19 @@ def _build_cache(
     cleanup.enter_context(
         mock.patch.object(assembler, "get_mha_host_pool_cls", side_effect=unpinned_cls)
     )
+    # Building a host pool also asks whether this GPU has the JIT HiCache kernels,
+    # and that probe reads device properties, which a *forked* rank cannot do at
+    # all (CUDA does not come up in a child of a CUDA-initialized parent). Whether
+    # the probe had already been answered in the parent is a matter of which tests
+    # ran before, so answer it here: these pools move CPU tensors, so the answer
+    # they need is "no JIT" on any machine.
+    import sglang.srt.mem_cache.pool_host.mha as mha_pool_host
+
+    cleanup.enter_context(
+        mock.patch.object(
+            mha_pool_host, "can_use_hicache_jit_kernel", return_value=False
+        )
+    )
     cleanup.enter_context(
         get_parallel().override(tp_rank=0, tp_size=1, pp_rank=0, pp_size=1)
     )
