@@ -89,7 +89,7 @@ dependencies = [
   "sgl-fa3==0.1.0 ; sys_platform == 'linux' and platform_machine == 'x86_64'",  # Only an x86_64 wheel is published.
   "sgl-flash-mla==1.0.5",
   "sglang-kernel==0.4.11",
-  "lk_moe==2.9.2",
+  "lk_moe==2.9.3",
   "soundfile==0.13.1",
   "tiktoken",
   "tilelang==0.1.12",

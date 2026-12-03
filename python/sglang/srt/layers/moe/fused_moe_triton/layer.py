@@ -1856,6 +1856,12 @@ class FusedMoE(torch.nn.Module):
         self.activation_type = 0  # silu
         if activation == "swigluoai":
             self.activation_type = 1  # swigluoai
+        elif activation == "situ":
+            self.activation_type = 3  # situ: softcap on gate, soft clip on up
+            if not gemm1_alpha:
+                raise ValueError(
+                    f"situ needs the gate softcap (gemm1_alpha) from the "
+                    f"checkpoint, layer {prefix} got {gemm1_alpha!r}")
         elif not self.has_gate_proj:
             self.activation_type = 2  # relu2
             
@@ -3470,8 +3476,15 @@ class FusedMoE(torch.nn.Module):
         cfg.group_min_len = 10
         cfg.group_max_len = self.cpu_prefill_group_max_len
         cfg.activation_type = self.activation_type
+        # The activation's own scalars, from whatever the checkpoint names them:
+        # types 0/1 read the limit as a hard clamp, type 3 reads (alpha, limit) as
+        # its softcap and its soft clip.
         if self.swiglu_limit is not None:
             cfg.swiglu_limit = self.swiglu_limit
+        elif self.swiglu_clamp_limit is not None:
+            cfg.swiglu_limit = self.swiglu_clamp_limit
+        if self.swiglu_alpha is not None:
+            cfg.swiglu_alpha = self.swiglu_alpha
         cfg.prefill_min_tokens = self.gpu_prefill_min_tokens
         cfg.prefill_wave_experts = self.prefill_wave_experts
         cfg.prefill_d_slots = self.prefill_d_slots
