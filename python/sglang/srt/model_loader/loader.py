@@ -49,6 +49,12 @@ from sglang.srt.model_loader.paired48 import (
     paired48_description,
     unpack_paired48_weights,
 )
+from sglang.srt.model_loader.real_slice import (
+    check_slice_coverage,
+    parse_slice_config,
+    record_load_calls,
+    slice_tensors,
+)
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     get_remote_instance_transfer_engine_info_per_rank,
@@ -1562,18 +1568,38 @@ class QuantizedRLModelLoader(DefaultModelLoader):
 
 
 class DummyModelLoader(BaseModelLoader):
-    """Model loader that will set model weights to random values."""
+    """Model loader that will set model weights to random values.
+
+    With ``--model-loader-extra-config '{"real_slice": {...}}'`` it stops being
+    entirely synthetic: the model is still built from the real config and
+    dummy-initialised, but the asked-for checkpoint layer is then loaded on top by
+    the model's own ``load_weights``, before anything post-processes the weights. The
+    shapes, dtypes, quantisation and routing are the model's; only the layers the
+    slice did not cover hold random numbers (see model_loader/real_slice.py).
+    """
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        if load_config.model_loader_extra_config:
-            raise ValueError(
-                f"Model loader extra config is not supported for "
-                f"load format {load_config.load_format}"
-            )
+        self.real_slice = parse_slice_config(
+            load_config.model_loader_extra_config, load_config.load_format
+        )
 
     def download_model(self, model_config: ModelConfig) -> None:
         pass  # Nothing to download
+
+    def _load_real_slice(self, model: nn.Module, model_config: ModelConfig) -> None:
+        files, layers = self.real_slice
+        weights, keys = slice_tensors(files, layers)
+        seen, restore = record_load_calls(model)
+        try:
+            model.load_weights(weights)
+        finally:
+            restore()
+        hf_config = getattr(model_config, "hf_config", None)
+        num_experts = getattr(hf_config, "num_experts", 0) or getattr(
+            getattr(hf_config, "text_config", None), "num_experts", 0
+        )
+        check_slice_coverage(keys, seen, num_experts)
 
     def load_model(
         self,
@@ -1600,6 +1626,11 @@ class DummyModelLoader(BaseModelLoader):
             # NOTE(woosuk): For accurate performance evaluation, we assign
             # random values to the weights.
             initialize_dummy_weights(model)
+
+            # On top of the dummy fill, and before any repacking: what the slice
+            # covers stops being synthetic here.
+            if self.real_slice is not None:
+                self._load_real_slice(model, model_config)
 
             post_load_weights(model)
 

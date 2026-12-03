@@ -1,0 +1,241 @@
+"""A real slice loaded on top of a dummy model either lands or says so.
+
+Three things have to be true for "--load-format dummy plus one real layer" to be
+worth using instead of a fully dummy run, and each gets its own arm here:
+
+  * what is asked for is what is read. The config accepts paths and CHECKPOINT LAYER
+    NUMBERS, and refuses a count or a range -- a typo in which layer is real would
+    otherwise change the experiment while the launch looked normal. The control is a
+    layer that was not asked for: if it survived the filter, the filter is decoration.
+  * the layer number moves with the layer. A checkpoint's layer 31 becoming this
+    model's layer 0 is the whole trick, so remapping is where a slice silently
+    becomes a different model.
+  * every tensor the slice carried has to arrive. sglang's model ``load_weights``
+    skips a name it cannot resolve and counts it as loaded, so the check that closes
+    this loop is the difference between a real test and a launch that reports random
+    bytes as if they were Kimi's weights. The control feeds the same tensors but
+    drops one, and the run must refuse.
+
+    python3 -m pytest test/registered/unit/lk_moe/test_real_slice.py -v
+"""
+
+import re
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from sglang.srt.model_loader.real_slice import (
+    check_slice_coverage,
+    parse_slice_config,
+    record_load_calls,
+    remap_layer,
+    slice_tensors,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+
+E, L = 2, 4          # experts in the slice, and the checkpoint layer it comes from
+
+
+def _save(directory: Path) -> Path:
+    """A checkpoint holding one layer's worth of names, plus the layer-free ones."""
+    from safetensors.torch import save_file
+
+    g = torch.Generator().manual_seed(71)
+    tensors = {
+        "model.embed_tokens.weight": torch.randn(8, 16, generator=g),
+        "lm_head.weight": torch.randn(8, 16, generator=g),
+        f"model.layers.{L}.self_attn.q_proj.weight": torch.randn(16, 16, generator=g),
+        f"model.layers.{L}.input_layernorm.weight": torch.randn(16, generator=g),
+    }
+    for e in range(E):
+        for which in ("w1", "w2"):
+            # 1..255, not 0..255: "did every byte land" is what this proves, and a
+            # legal zero byte would make that ambiguous.
+            tensors[f"model.layers.{L}.block_sparse_moe.experts.{e}.{which}.weight_"
+                    f"packed"] = torch.randint(
+                        1, 256, (4, 8), dtype=torch.uint8, generator=g)
+    # The layer nobody asked for, and an expert outside a truncated config.
+    tensors[f"model.layers.{L + 7}.self_attn.q_proj.weight"] = torch.randn(
+        16, 16, generator=g)
+    tensors[f"model.layers.{L}.block_sparse_moe.experts.{E + 3}.w1.weight_"
+            f"packed"] = torch.randint(1, 256, (4, 8), dtype=torch.uint8, generator=g)
+    path = directory / "slice.safetensors"
+    save_file(tensors, str(path))
+    return path
+
+
+_EXPERT_NAME = re.compile(r"experts\.(\d+)\.w([123])\.")
+
+
+def _default_weight_loader(param, loaded_weight):
+    from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+    default_weight_loader(param, loaded_weight.reshape(param.shape))
+
+
+class _StubModel(torch.nn.Module):
+    """Parameter names as a K3 MoE layer owns them, with loaders that do what the
+    real ones do -- including the expert signature, which carries expert and shard
+    ids, and the way a truncated config makes out-of-range experts unmatchable:
+    sglang builds the expert mapping over num_experts only."""
+
+    def __init__(self, layer=0, num_experts=E):
+        super().__init__()
+        self.num_experts = num_experts
+        self.model = torch.nn.Module()
+        self.model.embed_tokens = torch.nn.Module()
+        self.model.embed_tokens.weight = torch.nn.Parameter(torch.zeros(8, 16))
+        self.model.layers = torch.nn.ModuleList([torch.nn.Module() for _ in range(2)])
+        self.lm_head = torch.nn.Module()
+        self.lm_head.weight = torch.nn.Parameter(torch.zeros(8, 16))
+        attn = torch.nn.Module()
+        attn.q_proj = torch.nn.Module()
+        attn.q_proj.weight = torch.nn.Parameter(torch.zeros(16, 16))
+        norm = torch.nn.Module()
+        norm.weight = torch.nn.Parameter(torch.zeros(16))
+        experts = torch.nn.Module()
+        experts.w13_weight_packed = torch.nn.Parameter(
+            torch.zeros(num_experts, 4, 8), requires_grad=False)
+        experts.w2_weight_packed = torch.nn.Parameter(
+            torch.zeros(num_experts, 4, 8), requires_grad=False)
+        block = torch.nn.Module()
+        block.experts = experts
+        self.model.layers[layer].self_attn = attn
+        self.model.layers[layer].input_layernorm = norm
+        self.model.layers[layer].block_sparse_moe = block
+        attn.q_proj.weight.weight_loader = self._copy
+        experts.w13_weight_packed.weight_loader = self._expert
+        experts.w2_weight_packed.weight_loader = self._expert
+
+    def _copy(self, param, loaded, *args, **kwargs):
+        param.data.copy_(loaded.reshape(param.shape))
+
+    def _expert(self, param, loaded, weight_name, expert_id=None, shard_id=None,
+                **kwargs):
+        param.data[expert_id].reshape(loaded.shape).copy_(loaded)
+
+    def load_weights(self, weights):
+        params = dict(self.named_parameters())
+        for name, tensor in weights:
+            expert = _EXPERT_NAME.search(name)
+            if expert is not None:
+                index, which = int(expert.group(1)), "w" + expert.group(2)
+                if index >= self.num_experts:
+                    continue          # as make_expert_params_mapping would
+                slot = "w13_weight_packed" if which in ("w1", "w3") else \
+                    "w2_weight_packed"
+                param = params[f"{name[:expert.start()]}experts.{slot}"]
+                getattr(param, "weight_loader", self._expert)(
+                    param, tensor, name, expert_id=index, shard_id=which)
+                continue
+            if name not in params:
+                continue              # sglang counts this as loaded anyway
+            param = params[name]
+            # Exactly how sglang's own models do it: the attribute if there is one,
+            # default_weight_loader (two arguments) if there is not.
+            getattr(param, "weight_loader", _default_weight_loader)(param, tensor)
+        return set(params)
+
+
+class TestParseSliceConfig(CustomTestCase):
+    def test_what_is_not_asked_for_is_refused(self):
+        self.assertIsNone(parse_slice_config(None, "dummy"))
+        for bad in ({"other_key": {}},
+                    {"real_slice": {"paths": ["x.safetensors"]}},
+                    {"real_slice": {"layers": [1]}},
+                    {"real_slice": {"paths": ["x.safetensors"], "layers": []}},
+                    {"real_slice": {"paths": ["x.safetensors"], "layers": [0, "3"]}},
+                    {"real_slice": {"paths": ["x.safetensors"], "layers": 1}},
+                    {"real_slice": {"paths": ["/nope/not/here"], "layers": [1]}},
+                    {"real_slice": {"paths": ["x.bin"], "layers": [1]}},
+                    {"real_slice": [1, 2]},
+                    {"real_slice": {"paths": ["x"], "layers": [1], "count": 1}}):
+            with self.assertRaises(ValueError, msg=f"accepted {bad}"):
+                parse_slice_config(bad, "dummy")
+
+    def test_a_directory_becomes_its_shards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _save(Path(tmp))
+            files, layers = parse_slice_config(
+                {"real_slice": {"paths": [tmp], "layers": [L]}}, "dummy")
+            self.assertEqual(files, [path])
+            self.assertEqual(layers, [L])
+
+
+class TestLayerFilter(CustomTestCase):
+    def test_only_the_asked_layer_survives_and_it_moves(self):
+        self.assertEqual(remap_layer("model.layers.31.mlp.gate.weight", [31]),
+                         "model.layers.0.mlp.gate.weight")
+        self.assertIsNone(remap_layer("model.layers.32.mlp.gate.weight", [31]),
+                          "a layer nobody asked for survived the filter")
+        self.assertEqual(remap_layer("model.layers.3.a.weight", [8, 3]),
+                         "model.layers.1.a.weight")
+        self.assertEqual(remap_layer("lm_head.weight", [31]), "lm_head.weight")
+        self.assertEqual(remap_layer("model.embed_tokens.weight", [31]),
+                         "model.embed_tokens.weight")
+
+    def test_the_slice_yields_the_renamed_tensors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _save(Path(tmp))
+            weights, keys = slice_tensors([path], [L])
+            got = {name: tensor for name, tensor in weights}
+            self.assertIn("model.layers.0.block_sparse_moe.experts.0.w1."
+                          "weight_packed", got)
+            self.assertIn("lm_head.weight", got)
+            self.assertIn("model.embed_tokens.weight", got)
+            self.assertIn("model.layers.0.self_attn.q_proj.weight", got)
+            self.assertFalse(any(f"layers.{L + 7}." in name for name in got),
+                             "another layer's tensor came through")
+            self.assertFalse(any(f"layers.{L}." in name for name in got),
+                             "the asked-for layer kept its checkpoint number")
+            self.assertEqual(len(keys), len(got))
+
+
+class TestCoverage(CustomTestCase):
+    def _load(self, tmp, drop=None, num_experts=E, model=None):
+        path = _save(Path(tmp))
+        weights, keys = slice_tensors([path], [L])
+        model = (model or _StubModel)()
+        seen, restore = record_load_calls(model)
+        try:
+            model.load_weights(
+                (w for w in weights if drop is None or drop not in w[0]))
+        finally:
+            restore()
+        check_slice_coverage(keys, seen, num_experts)
+        return model, seen
+
+    def test_every_tensor_lands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model, seen = self._load(tmp)
+            for name, param in model.named_parameters():
+                self.assertEqual(int((param != 0).flatten(1).all(dim=1).sum())
+                                 if param.dim() == 3 else int((param != 0).all()),
+                                 param.shape[0] if param.dim() == 3 else 1,
+                                 f"{name} did not take the slice's bytes")
+            self.assertEqual(len(seen), 4 + 2 * E,
+                             "the recorder missed a load path, or counted the "
+                             "out-of-range expert it should never have seen")
+
+    def test_a_tensor_that_lands_nowhere_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(
+                ValueError, "matched no parameter"):
+            self._load(tmp, drop="input_layernorm")
+
+    def test_truncating_experts_is_not_an_error(self):
+        """A shrunken config owns fewer experts than the slice carries. Expert ids
+        past that are the only tensors allowed to go unmatched -- and the exemption
+        is per name, not a mode: a tensor lost for any other reason still has to
+        refuse while it is in play."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self._load(tmp)                      # expert E+3 has nowhere to go
+            with self.assertRaisesRegex(ValueError, "matched no parameter"):
+                self._load(tmp, drop="input_layernorm", num_experts=E + 4)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=3)
