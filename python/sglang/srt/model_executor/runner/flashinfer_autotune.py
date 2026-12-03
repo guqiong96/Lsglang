@@ -93,6 +93,8 @@ def _note_autotune_plan_desync(model_runner, exc: BaseException) -> None:
     candidates computed bit-identical output). A comparison of such a list
     across ranks is a coin flip, so it must not decide whether the server
     starts.
+
+    Reported upstream: https://github.com/flashinfer-ai/flashinfer/issues/10337
     """
     if autotune_plan_desync_found(model_runner):
         return
