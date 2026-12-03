@@ -70,7 +70,10 @@ def get_gpu_prefill_min_tokens() -> int:
 def get_gpu_prefill_engine() -> str:
     if not is_lk_gpu_prefill_enabled():
         return ""
-    return get_str_env_var("LK_GPU_PREFILL_ENGINE", "cutlass").lower()
+    # The engine string is the C++ tier-membership bit (pool_member ORs on it),
+    # so it must never come back empty while the tier is on.
+    return (get_str_env_var("LK_GPU_PREFILL_ENGINE", "cutlass")
+            or "cutlass").lower()
 
 _LK_PREFILL_QUANT_OK = {
     # (arch, engine, quant)
@@ -151,12 +154,13 @@ def get_pp_debug_every() -> int:
 
 
 def is_lk_pool_det_split() -> bool:
-    return is_lk_moe_feature_enabled() and get_bool_env_var(
+    # Cache-side publish semantics: inert unless the cache half is on.
+    return is_lk_pool_cache_enabled() and get_bool_env_var(
         "LK_POOL_DET_SPLIT", default="false")
 
 
 def is_lk_pool_split_probe() -> bool:
-    return is_lk_moe_feature_enabled() and get_bool_env_var(
+    return is_lk_pool_cache_enabled() and get_bool_env_var(
         "LK_POOL_SPLIT_PROBE", default="false")
 
 
@@ -220,7 +224,10 @@ def is_qsa_share_disabled() -> bool:
 
 
 def get_prefill_wave_experts() -> int:
-    # Wave width is cutlass-only; normalise it here, not in the tier.
+    # Wave width is cutlass-only; normalise it here, not in the tier. With the
+    # tier off the knob is inert: no warning out of a path nobody runs.
+    if not is_lk_gpu_prefill_enabled():
+        return -1
     wave = get_int_env_var("LK_GPU_PREFILL_WAVE_EXPERTS", -1)
     if wave > 0:
         engine = get_gpu_prefill_engine()
@@ -310,16 +317,27 @@ def is_lk_moe_gpu_resident_layer(layer_id: str, model_type: str = "main") -> boo
      
     return layer_id in disabled_layers
 
+# Pool switches: MACHINERY is not SIZE. Every knob ANDs with exactly its
+# parent -- cache half || prefill tier -- pinned by test_lk_switch_chain.py.
+
 def get_pool_slots() -> int:
-    # 0 = cache off; prefill still gets its own bytes (region = max of both).
+    # Cache size: expert rows each member layer keeps resident. Keep >= top_k.
     return get_int_env_var("LK_POOL_SLOTS", 0)
 
 def get_draft_pool_slots() -> int:
-    # Slots draft layers admit to (0 = all). Keep it >= top_k.
+    # Draft rows' LRU cap under the same addressing: 0 = share the process
+    # slot count. Keep it >= top_k.
     return get_int_env_var("LK_POOL_DRAFT_SLOTS", 0)
 
-def is_lk_pool_enabled() -> bool:
+def is_lk_pool_cache_enabled() -> bool:
+    # The CACHE half: with 0 rows it stores nothing (hits ~0) but never
+    # closes the pool world.
     return is_lk_moe_feature_enabled() and get_pool_slots() > 0
+
+def is_lk_pool_enabled() -> bool:
+    # The pool MACHINERY (registry, pump, fences, region): the cache half
+    # needs slots, the prefill tier does not -- the C++ membership rule itself.
+    return is_lk_pool_cache_enabled() or is_lk_gpu_prefill_enabled()
 
 _pool_main_layers: list = []
 _pool_draft_layers: list = []
@@ -383,21 +401,26 @@ def is_lk_pool_layer(layer_name: str) -> bool:
         str(layer_name) in _pool_draft_layers
 
 def lk_route_probe_enabled() -> bool:
-    return is_lk_pool_enabled() and get_bool_env_var(
+    return is_lk_pool_cache_enabled() and get_bool_env_var(
         "LK_ROUTE_PROBE", default="false")
 
 def is_lk_pool_decode_enabled() -> bool:
-    if not is_lk_moe_feature_enabled():
-        return False
-    return get_bool_env_var("LK_POOL_DECODE",
-                            "true" if is_lk_pool_enabled() else "false")
+    # The GPU half computes from CACHED rows; LK_POOL_DECODE only narrows
+    # inside the cache half, never past it (inert below a closed tier).
+    return is_lk_pool_cache_enabled() and get_bool_env_var(
+        "LK_POOL_DECODE", default="true")
 
 def is_lk_pool_decode_layer(layer_name: str) -> bool:
     return is_lk_pool_decode_enabled() and is_lk_pool_layer(layer_name)
 
+def is_lk_pool_cache_layer(layer_name: str) -> bool:
+    # cfg.pool_cache in one place: membership says it joins, the cache half
+    # says rows exist.
+    return is_lk_pool_cache_enabled() and is_lk_pool_layer(layer_name)
+
 def is_pool_mbox_split() -> bool:
     # Default off: overlapping the CPU half with the resident kernels gained nothing.
-    return is_lk_moe_feature_enabled() and get_bool_env_var(
+    return is_lk_pool_cache_enabled() and get_bool_env_var(
         "LK_POOL_MBOX_SPLIT", default="false")
 
 
@@ -416,7 +439,7 @@ def is_lk_pool_publish_age() -> bool:
     that in pool_stats()['age_timeout'], which must stay 0). CUDA-graph replay has
     to wait on those fences first, which the park window already does.
     """
-    return is_lk_pool_enabled() and get_bool_env_var(
+    return is_lk_pool_cache_enabled() and get_bool_env_var(
         "LK_POOL_PUBLISH_AGE", default="false")
 
 

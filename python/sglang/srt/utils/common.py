@@ -103,6 +103,8 @@ from sglang.srt.utils.lk_moe_env import (  # noqa: F401  (compat re-export)
     is_lk_moe_feature_enabled,
     is_lk_moe_gpu_resident_layer,
     is_lk_ple_probe_enabled,
+    is_lk_pool_cache_enabled,
+    is_lk_pool_cache_layer,
     is_lk_pool_decode_enabled,
     is_lk_pool_decode_layer,
     is_lk_pool_det_split,

@@ -1424,7 +1424,8 @@ class ModelRunner:
         self.attn_backend = backends.attn_backend
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
 
-        # Cold-load the spec-verify conv-window scatter kernels while free memory
+        # Cold-load the spec-verify conv-window scatter kernels (and the DSA
+        # dense-prefill attention kernel, same walk below) while free memory
         # is still ~GBs (pool allocated above, CUDA graph capture and serving
         # below). The verify commit runs outside the captured graph, so the first
         # serve step would otherwise lazy-load them under the ~0.2 GiB serve
@@ -1457,9 +1458,17 @@ class ModelRunner:
                     )
                 ]
                 candidates += list(getattr(backend, "attn_backend_list", None) or [])
-                prewarm = getattr(backend, "prewarm_mtp_verify_scatter_kernels", None)
-                if prewarm is not None and id(prewarm.__func__) not in warmed:
-                    warmed.add(id(prewarm.__func__))
+                for hook in (
+                    "prewarm_mtp_verify_scatter_kernels",
+                    "prewarm_dense_prefill_kernels",
+                ):
+                    prewarm = getattr(backend, hook, None)
+                    if prewarm is None:
+                        continue
+                    key = id(getattr(prewarm, "__func__", prewarm))
+                    if key in warmed:
+                        continue
+                    warmed.add(key)
                     prewarm()
 
         # Cold-load the DSV4.1 FP4 rope-tail kernel while free memory is still
@@ -2275,7 +2284,6 @@ class ModelRunner:
             from sglang.srt.utils.common import (
                 get_gpu_prefill_min_tokens,
                 is_lk_gpu_prefill_enabled,
-                is_lk_pool_enabled,
             )
 
             # Open the borrow window only for forwards that can actually take

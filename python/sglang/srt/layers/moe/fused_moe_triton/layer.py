@@ -111,7 +111,7 @@ _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
 logger = logging.getLogger(__name__)
 
-from sglang.srt.utils.common import is_lk_moe_feature_enabled, is_lk_pool_enabled, get_pool_log, get_verify_pump, get_verify_resident, get_hf_mbox, get_pool_inflight, is_lk_prefill_debug, is_lk_moe_gpu_resident_layer, get_gpu_prefill_min_tokens, get_gpu_prefill_engine, get_pool_window, get_forward_token_width, get_bool_env_var, is_lk_gpu_prefill_enabled, get_model_type_from_layer_name, is_lk_pool_layer, get_pool_slots, is_lk_pool_decode_layer, lk_route_probe_enabled, is_pool_mbox_split, get_prefill_wave_experts, get_prefill_d_slots, is_prefill_w4a4, get_pool_member_layers, regist_lk_pool_member, lk_pool_id, is_draft_layer, get_draft_pool_slots, get_pp_debug_every, is_lk_pool_det_split, is_lk_pool_split_probe, is_lk_pool_publish_age
+from sglang.srt.utils.common import is_lk_moe_feature_enabled, is_lk_pool_enabled, get_pool_log, get_verify_pump, get_verify_resident, get_hf_mbox, get_pool_inflight, is_lk_prefill_debug, is_lk_moe_gpu_resident_layer, get_gpu_prefill_min_tokens, get_gpu_prefill_engine, get_pool_window, get_forward_token_width, get_bool_env_var, is_lk_gpu_prefill_enabled, get_model_type_from_layer_name, is_lk_pool_layer, get_pool_slots, is_lk_pool_cache_layer, is_lk_pool_decode_layer, lk_route_probe_enabled, is_pool_mbox_split, get_prefill_wave_experts, get_prefill_d_slots, is_prefill_w4a4, get_pool_member_layers, regist_lk_pool_member, lk_pool_id, is_draft_layer, get_draft_pool_slots, get_pp_debug_every, is_lk_pool_det_split, is_lk_pool_split_probe, is_lk_pool_publish_age
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import CompressedTensorsFusedMoEMethod
 from sglang.srt.model_executor.runner import get_is_capture_mode
 if is_lk_moe_feature_enabled():
@@ -3434,7 +3434,10 @@ class FusedMoE(torch.nn.Module):
     def _fill_lk_cfg(self, cfg):
         cfg.layer_id = self.layer_id
         cfg.route_probe = self.route_probe
-        cfg.pool_cache = self.is_pool_layer
+        # One answer per question, in its owner module: membership is the
+        # machinery's, caching is the cache half's (is_lk_pool_cache_layer).
+        cfg.pool_slots = get_pool_slots()
+        cfg.pool_cache = is_lk_pool_cache_layer(self.layer_name)
         cfg.pool_member_layers = get_pool_member_layers()
         cfg.gpu_prefill_engine = get_gpu_prefill_engine()
         # 16-bit experts have no whole-window prefill kernel: ride cutlass.
@@ -3449,7 +3452,6 @@ class FusedMoE(torch.nn.Module):
         cfg.is_draft = is_draft_layer(self.model_type)
         cfg.verify_pump = get_verify_pump()
         cfg.pool_decode = is_lk_pool_decode_layer(self.layer_name)
-        cfg.pool_slots = get_pool_slots()
         cfg.pool_log = get_pool_log()
         cfg.verify_resident = get_verify_resident()
         cfg.hf_mbox = get_hf_mbox()

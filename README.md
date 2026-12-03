@@ -141,9 +141,11 @@ activations, this one about resident-layer GEMMs.
 
 ```
 LK_MOE_HYBRID_ENABLED=1                     master
- ├─ pool on            LK_POOL_SLOTS (e.g. 64)      (dual knob: value itself is the switch, 0 = off)
- │   └─ pool decode    LK_POOL_DECODE=1     (unset = follows pool on; explicit `1`/`0` wins)
- ├─ GPU prefill on     LK_GPU_PREFILL_MIN_TOKENS (e.g. 1024)   (dual knob, same rule)
+ ├─ pool world open    LK_POOL_SLOTS > 0  OR  GPU prefill on   (machinery: registry, pump, fences, region; mirrors the C++ rule (slots>0 && cache) || engine)
+ │   ├─ expert cache   LK_POOL_SLOTS (e.g. 64)      (dual knob for the CACHE half: value = rows/layer; 0 = cache stores nothing, hits ~0, pool world stays open)
+ │   ├─ draft cap      LK_POOL_DRAFT_SLOTS (0 = the draft shares the process slots)   (a quantity, never a switch)
+ │   └─ pool decode    LK_POOL_DECODE=1     (unset = follows LK_POOL_SLOTS > 0, the cache SIZE; explicit `1`/`0` wins)
+ ├─ GPU prefill on     LK_GPU_PREFILL_MIN_TOKENS (e.g. 1024)   (dual knob, same rule; it alone opens the pool world too)
  │   ├─ engine         LK_GPU_PREFILL_ENGINE=cutlass|triton|flashinfer (default cutlass; triton = opt-out;
  │   │                                             flashinfer = SM120/SM121 + NVFP4 checkpoints only)
  │   ├─ precision      LK_GPU_PREFILL_QUANT=w4a16|w4a4  (default w4a16; see the engine table below)
@@ -239,9 +241,9 @@ the executable copy of these two tables.
 
 | Env var | Type | Default | Description |
 |--------|------|--------|------|
-| `LK_POOL_SLOTS` | pool | 0 = off | **GPU Pool switch AND expert-cache capacity**: the value itself switches (e.g. 64 turns the pool on; `0` = off, all `LK_POOL_*` inert) = resident expert slots per MOE layer. If it is below what one prefill pass needs it is **auto-extended** at boot (free: those rows sit in the same allocation) and the log prints `auto extended LK_POOL_SLOTS X to Y`; a larger value is never shrunk. It sizes the CACHE only: the domain's total VRAM is `max(cache, prefill working set)` — see [VRAM sizing](#vram-sizing-pool--gpu-prefill). Must be `>= top_k` when non-zero |
-| `LK_POOL_DRAFT_SLOTS` | pool | 0 = all | How many of the slots a **draft** layer admits to; real layers ignore it. `0` = the draft uses the slot count its own cache budget gives it (same as a real layer); `>0` narrows the draft's LRU set to the first N slots -- same addressing, no VRAM of its own either way. Keep it `>= top_k`; when it bites the boot prints `[pool] L<n> admits to N of M slots (draft knob)` |
-| `LK_POOL_DECODE` | pool | follow pool | decode GPU half: pool-resident experts go to the GPU resident-gemv half. `1` on / `0` off explicitly; unset follows `LK_POOL_SLOTS` > 0 |
+| `LK_POOL_SLOTS` | pool | 0 = cache off | **Expert-cache capacity (the CACHE half's switch), not the pool switch**: the value = resident expert slots per MOE layer (e.g. 64). `0` means the cache stores nothing (decode hits ~0) — it does NOT close the pool world: with the GPU-prefill tier on, the pump/registry/fences still open and prefill gets its bytes (total VRAM = `max(cache, prefill working set)` — see [VRAM sizing](#vram-sizing-pool--gpu-prefill)). The machinery is open whenever `LK_POOL_SLOTS > 0` **or** GPU prefill is on, mirroring the C++ membership rule. When non-zero and below what one prefill pass needs it is **auto-extended** at boot (free: those rows sit in the same allocation) and the log prints `auto extended LK_POOL_SLOTS X to Y`; a larger value is never shrunk; `0` is never auto-grown. Must be `>= top_k` when non-zero |
+| `LK_POOL_DRAFT_SLOTS` | pool | 0 = all | How many of the slots a **draft** layer admits to; real layers ignore it. It can only NARROW `LK_POOL_SLOTS` (effective = min with it): with the cache off (`LK_POOL_SLOTS=0`) it is inert -- a legal, warning-free combination. `0` = the draft uses the slot count its own cache budget gives it (same as a real layer); `>0` narrows the draft's LRU set to the first N slots -- same addressing, no VRAM of its own either way. Keep it `>= top_k`; when it bites the boot prints `[pool] L<n> admits to N of M slots (draft knob)` |
+| `LK_POOL_DECODE` | pool | on inside the cache half | decode GPU half: pool-resident experts go to the GPU resident-gemv half. It hangs on the expert cache: with `LK_POOL_SLOTS=0` there are no cached rows, so the knob (even `=1`) is inert there, never half-on |
 | `LK_POOL_MBOX_SPLIT` | pool | 0 = off | Start the decode GPU half before joining the CPU half instead of in one step. Nothing measured at one or two rows per step (7.43 vs 7.07-7.35 ms/step at one row), so the `launch/` recipes no longer set it |
 | `LK_POOL_WINDOW` | pool | 32 | Expected-reuse window in steps: an evicted expert is pumped back only if it is seen again within the window; illegal values clamp to min `8`, never disables |
 | `LK_POOL_INFLIGHT` | pool | `16` | in-flight DMA jobs / event-ring depth (backpressure cap = 8x; lower values false-positive under small batches) |
