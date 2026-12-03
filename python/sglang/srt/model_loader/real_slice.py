@@ -124,8 +124,9 @@ def slice_tensors(
 def slice_stream(
     files: Sequence[Path], layers: Sequence[int], model_config=None
 ) -> tuple[Iterator[tuple[str, torch.Tensor]], dict[str, bytes]]:
-    """(stream, keys) for a slice: filtered by layer, renumbered, and unpacked if the
-    checkpoint stores its experts as paired-4:8 sparse.
+    """(stream, keys) for a slice: filtered by layer, renumbered, unpacked if the
+    checkpoint stores its experts as paired-4:8 sparse, and fitted to a config that
+    names fewer experts than the checkpoint has.
 
     The unpack belongs here rather than in the caller. A K3 slice is sparse on disk and
     dense by the time the model sees it, so the names and bytes the model is meant to
@@ -140,7 +141,61 @@ def slice_stream(
 
     weights, _ = slice_tensors(files, layers)
     weights = unpack_paired48_weights(weights, paired48_description(model_config))
+    num_experts = config_num_experts(model_config)
+    if num_experts:
+        weights = fit_expert_axis(weights, num_experts)
     return record_stream(weights)
+
+
+# The router is the only part of a MoE layer that carries the expert count as an axis:
+# the expert weights themselves are one tensor per expert, and dropping the ids above
+# the config's count leaves every other tensor the right shape.
+ROUTER_WEIGHT_SUFFIXES = (
+    "block_sparse_moe.gate.weight",
+    "block_sparse_moe.gate.e_score_correction_bias",
+)
+
+
+def config_num_experts(model_config) -> int:
+    """The number of experts the model was BUILT with, or 0 if it does not say."""
+    hf_config = getattr(model_config, "hf_config", None)
+    for cfg in (hf_config, getattr(hf_config, "text_config", None)):
+        count = getattr(cfg, "num_experts", 0) or 0
+        if count:
+            return int(count)
+    return 0
+
+
+def fit_expert_axis(
+    weights: Iterable[tuple[str, torch.Tensor]], num_experts: int
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Cut the router's table down to the experts this model actually has.
+
+    A slice whose config names fewer experts than the checkpoint has -- the usual way to
+    fit a trial model in memory -- keeps the checkpoint's router. The model then builds
+    a [num_experts, ...] gate and default_weight_loader refuses an oversized weight with
+    a shape assertion, which looks like a broken slice.
+
+    So this shortens ONLY the router rows, and only the checkpoint's first ``num_experts``
+    of them: those are exactly the expert ids the model owns, and expert weights are
+    matched by id, so ids 0..n-1 stay consistent across the whole layer. Routing is
+    therefore restricted to the kept experts -- stated in the log line, because a model
+    that can only pick from 64 of 896 experts is not the shipped model.
+
+    A SHORTER table cannot be fixed here: rows would have to be invented. It is left
+    alone to fail with the same assertion, which is the honest answer.
+    """
+    for name, tensor in weights:
+        if name.endswith(ROUTER_WEIGHT_SUFFIXES) and tensor.dim() and \
+                tensor.shape[0] > num_experts:
+            logger.info(
+                "[slice] %s: keeping the first %d of the checkpoint's %d rows. This "
+                "model routes among %d experts, so the experts cut here can never be "
+                "selected and the run is not the shipped model's routing.",
+                name, num_experts, tensor.shape[0], num_experts,
+            )
+            tensor = tensor[:num_experts]
+        yield name, tensor
 
 
 def record_stream(weights: Iterable[tuple[str, torch.Tensor]]):
@@ -165,8 +220,14 @@ def record_stream(weights: Iterable[tuple[str, torch.Tensor]]):
 def _fingerprint(tensor: torch.Tensor) -> bytes:
     """The tensor's first bytes. Content, not shape: a model that reshapes a tensor
     on its way to a parameter (K3 squeezes a 4-D block-scale to 2-D) still hands the
-    same bytes over, and that is still the tensor arriving."""
-    flat = tensor.detach().contiguous().view(torch.uint8).flatten()
+    same bytes over, and that is still the tensor arriving.
+
+    reshape(-1) before the view because K3's weight_global_scale and
+    input_global_scale are 0-D float32, and viewing a 0-D float as bytes is an error
+    -- flattening first also keeps two scalars of different value apart, which a
+    fingerprint that skipped them would not.
+    """
+    flat = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
     return bytes(flat[:FINGERPRINT_BYTES].cpu().numpy().tobytes())
 
 

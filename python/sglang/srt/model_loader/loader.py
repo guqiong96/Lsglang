@@ -51,6 +51,7 @@ from sglang.srt.model_loader.paired48 import (
 )
 from sglang.srt.model_loader.real_slice import (
     check_slice_coverage,
+    config_num_experts,
     parse_slice_config,
     record_load_calls,
     slice_stream,
@@ -1598,11 +1599,7 @@ class DummyModelLoader(BaseModelLoader):
             model.load_weights(weights)
         finally:
             restore()
-        hf_config = getattr(model_config, "hf_config", None)
-        num_experts = getattr(hf_config, "num_experts", 0) or getattr(
-            getattr(hf_config, "text_config", None), "num_experts", 0
-        )
-        check_slice_coverage(keys, seen, num_experts)
+        check_slice_coverage(keys, seen, config_num_experts(model_config))
 
     def load_model(
         self,
