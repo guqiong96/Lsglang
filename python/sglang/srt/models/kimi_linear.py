@@ -94,6 +94,23 @@ def _is_sparse_layer(config: KimiLinearConfig, layer_idx: int) -> bool:
     )
 
 
+def kimi_mlp(**kwargs):
+    """A dense MLP over the model's hidden size -- or a loud stop, not a silu.
+
+    KimiMLP is LlamaMLP, which hardcodes SiluAndMul. K3's own path builds these MLPs
+    with SituAndMul when the checkpoint says situ (kimi_k3.py's KimiK3MLP), so a K3
+    config reaching THIS path would otherwise run its dense and shared experts on
+    silu while its routed experts run SiTU -- two activations in one model.
+    """
+    if kwargs.get("hidden_act") == "situ":
+        raise ValueError(
+            f"situ is not computed by {KimiMLP.__name__}: use a K3 entry class "
+            "(KimiK3LinearForCausalLM or KimiK3ForConditionalGeneration), whose "
+            "MLPs apply SituAndMul."
+        )
+    return KimiMLP(**kwargs)
+
+
 class KimiMoE(nn.Module):
     def __init__(
         self,
@@ -115,10 +132,13 @@ class KimiMoE(nn.Module):
         self.layer_idx = layer_idx
         self.alt_stream = alt_stream
 
-        if config.hidden_act != "silu":
+        # The pair below is already forwarded to the expert kernels, and text-only
+        # K3 exports land here rather than in kimi_k3.py, so refusing situ at the
+        # door would reject maths this layer computes.
+        if config.hidden_act not in ("silu", "situ"):
             raise ValueError(
                 f"Unsupported activation: {config.hidden_act}. "
-                "Only silu is supported for now."
+                "Only silu and situ are supported for now."
             )
 
         # Gate always runs at half / full precision for now.
@@ -167,7 +187,7 @@ class KimiMoE(nn.Module):
 
         if self.num_shared_experts is not None:
             intermediate_size = moe_intermediate_size * self.num_shared_experts
-            self.shared_experts = KimiMLP(
+            self.shared_experts = kimi_mlp(
                 hidden_size=config.hidden_size,
                 intermediate_size=intermediate_size,
                 hidden_act=config.hidden_act,
@@ -689,7 +709,7 @@ class KimiDecoderLayer(nn.Module):
             )
             self.mlp = self.block_sparse_moe
         else:
-            self.mlp = KimiMLP(
+            self.mlp = kimi_mlp(
                 hidden_size=self.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,

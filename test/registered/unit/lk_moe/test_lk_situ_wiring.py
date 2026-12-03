@@ -14,6 +14,11 @@ inside the cfg handed to lk_moe. The controls are what make the PASS mean
 something: a plain silu layer must keep the cfg's defaults, and a checkpoint that
 declares only a hard clamp must still arrive as a hard clamp.
 
+The last class guards the other half of the same question. ``KimiLinearForCausalLM``
+is the K2-era class: its MoE forwards the situ pair, but its dense and shared
+experts are ``LlamaMLP``, which computes silu. Letting the routed experts run SiTU
+next to silu MLPs would give one model two activations, so that path refuses.
+
     python3 -m pytest test/registered/unit/lk_moe/test_lk_situ_wiring.py -v
 """
 
@@ -22,7 +27,9 @@ import unittest
 import lk_moe
 import torch
 
+from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.models.kimi_linear import KimiMoE
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
@@ -31,6 +38,14 @@ register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 BETA, LINEAR_BETA = 4.0, 25.0     # K3's activation_situ_beta / _linear_beta
 E, H, I = 2, 64, 64
+
+_DIST = []
+
+
+def _dist_ready():
+    if not _DIST:
+        init_single_process_dist(master_port=29651)
+        _DIST.append(True)
 
 
 def build(activation, **activation_scalars):
@@ -42,7 +57,7 @@ def build(activation, **activation_scalars):
 class TestLkSituWiring(CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        init_single_process_dist(master_port=29651)
+        _dist_ready()
 
     def cfg_of(self, layer):
         # The sizing bits come from a booted server, which this file does not
@@ -79,6 +94,39 @@ class TestLkSituWiring(CustomTestCase):
     def test_a_declared_hard_clamp_arrives_as_a_hard_clamp(self):
         cfg = self.cfg_of(build("silu", swiglu_limit=7.0))
         self.assertEqual(cfg.swiglu_limit, 7.0)
+
+
+class TestKimiLinearActivationGuard(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        _dist_ready()
+
+    def moe(self, hidden_act, shared):
+        cfg = KimiLinearConfig(vocab_size=128, hidden_size=H, intermediate_size=I,
+                               num_hidden_layers=1, num_attention_heads=2,
+                               moe_intermediate_size=I, num_experts=E,
+                               num_experts_per_token=1, num_shared_experts=shared,
+                               hidden_act=hidden_act, activation_situ_beta=BETA,
+                               activation_situ_linear_beta=LINEAR_BETA)
+        return KimiMoE(cfg, quant_config=None, layer_idx=0)
+
+    def test_silu_models_are_untouched(self):
+        # Control: the guard used to reject everything but silu, and silu models
+        # must still land where they always did.
+        self.assertEqual(self.moe("silu", 2).experts.activation_type, 0)
+
+    def test_situ_routed_experts_are_accepted(self):
+        self.assertEqual(self.moe("situ", None).experts.activation_type, 3)
+
+    def test_situ_alongside_silu_mlp_is_refused(self):
+        # Shared experts here are LlamaMLP = silu. The K3 classes are the ones
+        # whose MLPs apply SituAndMul; say so rather than mix activations.
+        with self.assertRaises(ValueError):
+            self.moe("situ", 2)
+
+    def test_any_other_activation_is_still_refused(self):
+        with self.assertRaises(ValueError):
+            self.moe("gelu", 0)
 
 
 if __name__ == "__main__":
