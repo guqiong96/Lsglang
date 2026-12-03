@@ -45,6 +45,10 @@ from sglang.srt.kernel_plugins.amd.binding import (
     monokernel_weights_iterator,
 )
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
+from sglang.srt.model_loader.paired48 import (
+    paired48_description,
+    unpack_paired48_weights,
+)
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
     get_remote_instance_transfer_engine_info_per_rank,
@@ -798,6 +802,13 @@ class DefaultModelLoader(BaseModelLoader):
             return self._filter_mtp_weights(
                 weights_iterator, source.prefix, self.load_config.draft_model_idx
             )
+
+        # Paired-4:8 sparse NVFP4 experts become dense NVFP4 tensors here, so the
+        # rest of the load -- shard_id split, TP sharding, scales -- is the dense
+        # path (see model_loader/paired48.py). No-op for any other checkpoint.
+        weights_iterator = unpack_paired48_weights(
+            weights_iterator, paired48_description(source.model_config)
+        )
 
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
