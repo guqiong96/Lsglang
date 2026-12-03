@@ -3880,6 +3880,10 @@ class FusedMoE(torch.nn.Module):
         max_real_tokens = max(1, self.max_running_requests)
         rows, gout_rows = _pool_decode_rows(max_real_tokens, k, self._draft_tokens_per_req())
         geo = _pool_kernel_geometry(H, I, k, caps)
+        # The N granularity the cached scales were filled with. The C++ side takes
+        # scale_group from cfg.groupK (lk_moe_v2_pybind.cpp), so take groupN from
+        # the same object: one source of truth for both halves of the address.
+        geo["scale_group_n"] = int(getattr(cfg, "groupN", 1) or 1)
         # The host half must put its intermediate roundings where these kernels do
         # (one fp32 plane per split-K chunk, one fp32 per row), so it needs the
         # same geometry. Published once, from the numbers the GPU is launched with.
@@ -3941,6 +3945,10 @@ class FusedMoE(torch.nn.Module):
                 logger.warning("[splitprobe] error %r", e)
         H, I, k = geo["H"], geo["I"], geo["k"]
         SG, PK = geo["scale_group"], geo["packed_k_per_iter"]
+        # 1 for every 4-bit/MX checkpoint (one scale per column): the kernels then
+        # compile to the addressing they have always used. Grouped fp8
+        # (weight_block_size [128,128]) is the groupN that filled the slot.
+        SGN = int(geo.get("scale_group_n", 1) or 1)
         SSZ = int(geo.get("scale_size", 1))
         real_tokens = hidden_states.size(0) if real_tokens is None else real_tokens
         n_slots = real_tokens * k
@@ -4085,7 +4093,8 @@ class FusedMoE(torch.nn.Module):
                     HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
                     ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
                     KS=geo["KS"], NGK=geo["NGK"], LAYOUT=geo["layout"],
-                    RB_UP=geo["rb_up"], EXPLICIT_SUM=_POOL_EXPLICIT_SUM)
+                    RB_UP=geo["rb_up"], EXPLICIT_SUM=_POOL_EXPLICIT_SUM,
+                    SCALE_GROUP_N=SGN)
                     reduce_gate[(triton.cdiv(n_slots * 2 * I, 1024),)](
                     hpart, hbuf, n_slots * 2 * I, NGK=geo["NGK"], BLOCK=1024,
                     EXPLICIT_SUM=_POOL_EXPLICIT_SUM,
@@ -4111,7 +4120,7 @@ class FusedMoE(torch.nn.Module):
                     HAS_GATE=geo["has_gate"], ACTIVATION=geo["activation"],
                     ALPHA=geo["swiglu_alpha"], LIMIT=geo["swiglu_limit"],
                     LAYOUT=geo["layout"], EXPLICIT_SUM=_POOL_EXPLICIT_SUM,
-                    PRE_ACT=True)
+                    PRE_ACT=True, SCALE_GROUP_N=SGN)
             lane_dev = getattr(FusedMoE, "pool_gout_lane", None)
             use_lane = _pool_lane_join() and lane_dev is not None
             reduce_down[(triton.cdiv(H, 1024),)](
