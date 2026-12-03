@@ -4080,8 +4080,11 @@ class KimiK3LinearForCausalLM(nn.Module):
                     continue
 
             # compressed-tensors MXFP4 stores as weight_packed; Mxfp4MoEMethod uses weight
-            # (NPU keeps weight_packed for NPUCompressedTensorsW4A8mxfp4MoE).
-            if "weight_packed" in name and not _is_npu:
+            # (NPU keeps weight_packed for NPUCompressedTensorsW4A8mxfp4MoE). Remember
+            # that the checkpoint spelled it packed: the expert branch below needs it
+            # to ask the model which spelling it owns.
+            came_packed = "weight_packed" in name and not _is_npu
+            if came_packed:
                 name = name.replace("weight_packed", "weight")
 
             # MLA: fuse q_a_proj + kv_a_proj_with_mqa → fused_qkv_a_proj_with_mqa
@@ -4160,6 +4163,15 @@ class KimiK3LinearForCausalLM(nn.Module):
                 if expert_entry is not None:
                     param_name, weight_name, expert_id, shard_id = expert_entry
                     name = name.replace(weight_name, param_name)
+                    if name not in params_dict and came_packed:
+                        # The rename above serves the methods that own the plain
+                        # name (compressed-tensors MXFP4). NVFP4 experts keep a
+                        # _packed parameter, and a name this dict does not know is
+                        # skipped below AND counted as loaded: exactly the silent
+                        # drop that leaves real experts holding dummy bytes.
+                        packed_name = f"{name}_packed"
+                        if packed_name in params_dict:
+                            name = packed_name
                     # Skip experts of layers outside a truncated config (e.g.
                     # num_hidden_layers override), mirroring the non-expert
                     # `name not in params_dict` guard below.
