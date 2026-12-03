@@ -218,22 +218,35 @@ class TestHostHalfSkipsTheKernelPrep(CustomTestCase):
         self.assertFalse(hasattr(layer, "w13_weight_scale_2"))
         for name, before in scales.items():
             after = getattr(layer, name).data.view(torch.uint8)
+            self.assertEqual(
+                after.shape, before.shape,
+                f"{name} was relaid out for a GPU kernel this layer never calls: the "
+                "host engine reads the group the checkpoint declared",
+            )
+            self.assertTrue(
+                torch.equal(after, before),
+                f"{name} changed value on the way to the host engine, which reads "
+                "these bytes as they are",
+            )
+
+    def test_a_resident_layer_still_gets_its_kernel(self):
+        """The control for the split: a resident layer must still be repacked, renamed,
+        folded and laid out for its own kernel -- the widening the host layer no longer
+        sees is exactly what that kernel needs."""
+        layer, repack, scales, _ = self._run(resident=True)
+        repack.assert_called_once()
+        self.assertEqual(repack.call_args.kwargs["group_size"], 16)
+        self.assertFalse(hasattr(layer, "w13_weight_packed"))
+        self.assertTrue(hasattr(layer, "w13_weight_scale_2"))
+        self.assertFalse(hasattr(layer, "w13_weight_global_scale"))
+        for name, before in scales.items():
+            after = getattr(layer, name).data.view(torch.uint8)
             self.assertEqual(after.shape[-1], before.shape[-1] * GROUP // 16)
             self.assertTrue(
                 torch.equal(after[..., :: GROUP // 16], before),
                 f"{name}: the widened scales are not the originals at their old "
                 "positions, so a group would be named by another group's scale",
             )
-
-    def test_a_resident_layer_still_gets_its_kernel(self):
-        """The control for the early return: a resident layer must still be repacked,
-        renamed and folded exactly as it was before the split existed."""
-        layer, repack, _, _ = self._run(resident=True)
-        repack.assert_called_once()
-        self.assertEqual(repack.call_args.kwargs["group_size"], 16)
-        self.assertFalse(hasattr(layer, "w13_weight_packed"))
-        self.assertTrue(hasattr(layer, "w13_weight_scale_2"))
-        self.assertFalse(hasattr(layer, "w13_weight_global_scale"))
         # 2.0 stored as a divisor is a scale of 0.5, and gate != up here (both 2.0) so
         # no fold moves anything onto w2.
         self.assertTrue(

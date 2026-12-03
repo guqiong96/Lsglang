@@ -213,12 +213,21 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
             delattr(layer, "w13_input_global_scale")
             delattr(layer, "w2_input_global_scale")
 
-        # A scale covering several kernel groups is named once per kernel group. Both
-        # halves need it, so it happens before either of them is chosen: the repack
-        # below stays on NVFP4_GROUP_SIZE, and so does the host engine, whose nvfp4
-        # layout fixes one scale per 16 K elements (NVFP4WeightTraits::BLK,
-        # lk_moe/csrc/lk_moe/moe_v2_traits_nvfp4.h) regardless of the group it was
-        # told about.
+        # The host half takes the tensors exactly as they were loaded. _process_nvfp4
+        # reads the packed fp4 and the group scales by pointer and derives the group
+        # from their shapes, and it indexes gate and up SEPARATELY -- its
+        # w13_global_scale_ is [E * 2]. So neither the fold below (which exists only
+        # because Marlin applies one scale to both halves of w13) nor a scale relayout
+        # belongs here: a checkpoint whose scale covers 32 K elements hands the host
+        # engine 32-wide scales, which is what the host kernel is being asked to read,
+        # and only the GPU path reshapes for its kernel.
+        if isinstance(layer, FusedMoE) and not layer.is_gpu_resident_layer:
+            return None
+
+        # Reached only by a resident layer: a scale covering several kernel groups is
+        # named once per kernel group, because the repack below, the permute inside it
+        # and the kernel all stay on NVFP4_GROUP_SIZE. The host half returned above and
+        # keeps the group the checkpoint declared.
         per_kernel_group = self.group_size // NVFP4_GROUP_SIZE
         if per_kernel_group > 1:
             _name_scales_per_kernel_group(
@@ -229,16 +238,6 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
                 layer.intermediate_size_per_partition,
                 "w2",
             )
-
-        # The host half takes the tensors as they were loaded. _process_nvfp4 reads the
-        # packed fp4 and the group scales by pointer, inverts the global scales itself
-        # (compressed-tensors stores a divisor), and indexes gate and up SEPARATELY --
-        # its w13_global_scale_ is [E * 2]. So the fold below, which exists only
-        # because Marlin applies one scale to both halves of w13, is not needed here,
-        # and neither is the repack: the kernel the host path would have prepared is a
-        # kernel the host half never calls.
-        if isinstance(layer, FusedMoE) and not layer.is_gpu_resident_layer:
-            return None
 
         from sglang.srt.layers.quantization.marlin_utils_fp4 import (
             prepare_moe_nvfp4_layer_for_marlin,
