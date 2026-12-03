@@ -128,21 +128,29 @@ def derive(config: dict, layer: int, experts: int) -> dict:
     top_k = text.get("num_experts_per_token") or text.get("num_experts_per_tok") or 1
     if top_k > experts:
         raise SystemExit(f"--experts {experts} cannot serve top-k {top_k}")
+    # Which attention the single model layer gets is decided by is_kda_layer alone, and
+    # that reads K3's 1-based list, so the derived entry is [1] for a KDA layer and []
+    # for any other. Both lists are kept complements of each other: a model with a layer
+    # in neither list, or in both, describes an attention type that is never built.
+    # sglang builds a full-attention backend whatever the layer count, and a KDA-only
+    # model has no full KV pool for it to read, so the layer that has to be sliced for a
+    # first run is a full-attention one (layers_attention/triton_backend.py _value_widths).
+    la = text.setdefault("linear_attn_config", {})
+    kda_layer = layer in (la.get("kda_layers") or [])
+    kda_layers, full_attn_layers = ([1], []) if kda_layer else ([], [1])
     changed = {
         "num_hidden_layers": (text.get("num_hidden_layers"), 1),
         "first_k_dense_replace": (text.get("first_k_dense_replace"), 0),
         "num_experts": (text.get("num_experts"), experts),
-        "linear_attn_config.kda_layers": (
-            text.get("linear_attn_config", {}).get("kda_layers"), [1]),
+        "linear_attn_config.kda_layers": (la.get("kda_layers"), kda_layers),
         "linear_attn_config.full_attn_layers": (
-            text.get("linear_attn_config", {}).get("full_attn_layers"), [1]),
+            la.get("full_attn_layers"), full_attn_layers),
     }
     text["num_hidden_layers"] = 1
     text["first_k_dense_replace"] = 0
     text["num_experts"] = experts
-    text.setdefault("linear_attn_config", {})
-    text["linear_attn_config"]["kda_layers"] = [1]
-    text["linear_attn_config"]["full_attn_layers"] = [1]
+    la["kda_layers"] = kda_layers
+    la["full_attn_layers"] = full_attn_layers
     config["language_only"] = True
     if "text_config" not in config:
         return config, changed
