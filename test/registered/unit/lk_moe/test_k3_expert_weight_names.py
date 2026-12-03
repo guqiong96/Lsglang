@@ -21,7 +21,6 @@ each PASS mean something: an MXFP4-style model must still take the plain name, a
 import unittest
 
 import torch
-
 from sglang.srt.models.kimi_k3 import KimiK3LinearForCausalLM
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -89,7 +88,7 @@ class TestK3ExpertWeightNames(CustomTestCase):
     def test_packed_names_reach_the_packed_parameters(self):
         names = [f"{PREFIX}.experts.w13_weight_packed",
                  f"{PREFIX}.experts.w2_weight_packed"]
-        seen, loaded = _load(names, [
+        seen, _loaded = _load(names, [
             (f"{PREFIX}.experts.0.w1.weight_packed", torch.zeros(1)),
             (f"{PREFIX}.experts.1.w2.weight_packed", torch.zeros(1)),
         ])
@@ -113,8 +112,8 @@ class TestK3ExpertWeightNames(CustomTestCase):
         Unquantised experts of a quantised model are absent from the model, so the
         tensor is dropped -- the point is that it is not half-decoded."""
         names = [f"{PREFIX}.experts.w13_weight_packed"]
-        seen, loaded = _load(names, [(f"{PREFIX}.experts.0.w1.weight",
-                                      torch.zeros(1))])
+        seen, _loaded = _load(names, [(f"{PREFIX}.experts.0.w1.weight",
+                                       torch.zeros(1))])
         self.assertEqual(seen, [], "a bf16 tensor was written into a packed param")
 
     def test_a_name_that_matches_nothing_is_reported_as_loaded_anyway(self):

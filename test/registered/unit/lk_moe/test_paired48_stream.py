@@ -33,7 +33,6 @@ import random
 import unittest
 
 import torch
-
 from sglang.srt.model_loader.paired48 import (
     paired48_description,
     unpack_paired48_weights,
