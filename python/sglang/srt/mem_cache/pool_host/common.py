@@ -401,22 +401,74 @@ def _libc() -> ctypes.CDLL:
     return lib
 
 
+def _cap_ipc_lock() -> bool | None:
+    """Whether this process holds CAP_IPC_LOCK, or None when unknown."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("CapEff:"):
+                    return bool((int(line.split()[1], 16) >> 14) & 1)
+    except (OSError, ValueError):  # pragma: no cover - /proc is there on Linux
+        pass
+    return None
+
+
 def _memlock_state() -> str:
     """This process's memlock limits, CAP_IPC_LOCK and locked memory, for logs."""
-    status = {}
     with open("/proc/self/status") as f:
-        for line in f:
-            key, _, value = line.partition(":")
-            status[key] = value.strip()
-    cap_eff = status.get("CapEff")
-    cap_ipc_lock = None if cap_eff is None else bool((int(cap_eff, 16) >> 14) & 1)
+        status = {
+            key: value.strip()
+            for key, _, value in (line.partition(":") for line in f)
+        }
     soft, hard = (
         "unlimited" if limit == resource.RLIM_INFINITY else limit
         for limit in resource.getrlimit(resource.RLIMIT_MEMLOCK)
     )
     return (
-        f"RLIMIT_MEMLOCK soft={soft} hard={hard}, CAP_IPC_LOCK={cap_ipc_lock}, "
-        f"VmLck {status.get('VmLck')}"
+        f"RLIMIT_MEMLOCK soft={soft}, hard={hard}, "
+        f"CAP_IPC_LOCK={_cap_ipc_lock()}, VmLck {status.get('VmLck')}"
+    )
+
+
+_MEMLOCK_FIX_ADVERTISED: set[tuple] = set()
+
+
+def _memlock_fix(soft: int, hard: int, cap_ipc_lock: bool | None) -> str:
+    """How to stop this refusal, for the state the process is actually in.
+
+    Refusing to lock is the common case (a distro default of 8 MiB with no
+    CAP_IPC_LOCK), and the state that produces it needs a command an operator
+    has to run as root, so name it instead of saying "raise the limit".
+    """
+    if cap_ipc_lock:
+        return (
+            "CAP_IPC_LOCK is set, so the limit is not what refused: the kernel "
+            "could not lock these pages. Check VmLck and free memory."
+        )
+    if hard == resource.RLIM_INFINITY:
+        return (
+            "The memlock limit is already unlimited, so the kernel could not "
+            "lock these pages. Check VmLck and free memory."
+        )
+    if soft < hard:
+        # Raised to the hard limit just above, so the budget is spent, not low.
+        return (
+            f"{hard} bytes of the memlock budget are already locked. Check "
+            "VmLck, or raise the limit."
+        )
+    # soft == hard: nothing the process can do by itself. Login reads this file
+    # through PAM, which is why the fix is a new login rather than a restart of
+    # anything running. The two alternatives people try are worse: setting the
+    # limit on a systemd unit needs that unit restarted, and for a user session
+    # that takes every other process in the session down with it; setting the
+    # capability on the interpreter makes the loader ignore LD_LIBRARY_PATH,
+    # which is how these environments find their own torch.
+    return (
+        "To fix this for the next login, as root: echo '* - memlock unlimited' "
+        "| sudo tee /etc/security/limits.d/99-memlock.conf. This process keeps "
+        "its current limit, so do not restart the server to find out whether it "
+        "took: check 'ulimit -l' in a new login shell first. Nothing depends on "
+        "the lock for correctness; it only keeps device reads off page faults."
     )
 
 
@@ -446,16 +498,25 @@ def _mlock_host_buffer(buffer: torch.Tensor) -> None:
     err = ctypes.get_errno()
     elapsed = time.perf_counter() - start
     if rc != 0:
+        # A boot refuses the same way several times (one buffer per host pool,
+        # on every rank), so the remedy rides along only the first time.
+        state = (soft, hard, _cap_ipc_lock())
+        if state in _MEMLOCK_FIX_ADVERTISED:
+            fix = "See the first mlock warning for how to fix this."
+        else:
+            _MEMLOCK_FIX_ADVERTISED.add(state)
+            fix = _memlock_fix(*state)
         logger.warning(
             "mlock of a %.2f GiB pinned host buffer at %#x failed: errno %d (%s); "
             "%s. The buffer stays pinned but unlocked, so where the GPU reads host "
             "memory through the CPU page tables, page aging can make its reads of "
-            "the buffer fault. Raise the memlock limit or grant CAP_IPC_LOCK.",
+            "the buffer fault. %s",
             size / 2**30,
             ptr,
             err,
             os.strerror(err),
             _memlock_state(),
+            fix,
         )
         return
     setattr(buffer, _HOST_LOCKED_RANGE_ATTR, (ptr, size))
