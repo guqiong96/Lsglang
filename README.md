@@ -370,6 +370,7 @@ Machine-level notes:
 | [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | 5060Ti x2 | **5245 t/s** | **3025 t/s** | **2975 t/s** | — | 194-227 t/s | [NEXTN](launch/sglang_serve_qwen36_mtp_tp2_5060ti.sh) |
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 | **991 t/s** | **863 t/s** | **919 t/s** | 24-25 t/s | — | [plain](launch/sglang_serve_glm53_tp2_3090.sh) |
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 + 5060Ti x2 (TP4) | **825 t/s** | — | **818 t/s** | 27-29 t/s | — | [plain](launch/sglang_serve_glm53_tp4_3090.sh) |
+| [Gemma-4-26B-A4B-NVFP4](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4) | 5060Ti x2 | — | — | — | 80-82 t/s | — | [plain](launch/sglang_serve_gemma4_tp2_5060ti.sh) |
 
 Read as **median-peak**. **Prefill** = client wall time of one request of that input
 length (the 256K column is a ~250K-token prompt). **Decode / Spec. decode** = the first
@@ -384,6 +385,21 @@ which is why its accept length is 4.6 rather than the ~2.3 a synthetic prompt ge
 `—` = not measured for that configuration, not a failure. A DSPARK prefill is within ~3% of
 its plain twin.
 
+The Gemma-4 row's three empty prefill columns are the recipe's headroom, not the model's: on a
+16 GB card it ends boot with `available_gpu_mem=1.27 GB` per rank — 10.39 GB counted at weight
+load (of which the 5.58 GiB expert-cache region is allocated inside that window, so the parameter
+tensors are the remaining ~4.8 GB) plus 3.04 GB of KV (70761 full / 56608 sliding-window tokens).
+`LK_GPU_PREFILL_SUB_M=32768` raises the MoE forward to `max(chunked_prefill_size, SUB_M)` tokens
+(`moe_runner/sm12x_nvfp4_bf16.py:_max_launch_tokens`), and above that launch block the split path
+allocates the whole `(t, hidden)` bf16 output up front — 32768 x 2816 = 174 MiB. That is the
+allocation that fails, at 128 MiB free. A cold 16K prefill on the same recipe is **2678 t/s**
+wall (its buffer is 87 MiB), so the missing column is this buffer and not the KV budget; filling
+it means lowering `LK_GPU_PREFILL_SUB_M` (`0` = one window per pass), not yet measured.
+Its decode cell is one
+2112-token generation on the pool path (`[pump] ON pool=ON slots=128`): 80.2 t/s wall, server
+per-step median 80.6 (p90 81.4, max 81.8, n=52). Spec. decode is empty for a structural reason —
+the checkpoint carries no `mtp`/`nextn` tensors, so the recipe passes no `--speculative-*`.
+
 All rows measured on one machine with **lsglang 1.7.4 + lk_moe 2.8.4**: 2x AMD EPYC 7642
 (96 cores / 192 threads, AVX2 only), 16-channel DDR4-3200, 1 TB, CUDA 13.0 / torch 2.14.1 /
 driver 610.57.04.
@@ -392,7 +408,11 @@ Two rows are not from this round: the Qwen3.8 TP4 and TP4/NVMe numbers were meas
 earlier on the same recipes and were not re-run. The GLM-5.3 TP4 row was measured with a
 local lk_moe build that carries the nvfp4 wave pipeline (not part of 2.8.4). The Qwen3.6
 5060Ti row is from the 1.8.0 development line with lk_moe 2.9.0; its 128K and 256K columns
-were blank before because the same recipe OOMed at 128K during the 1.7.4 round.
+were blank before because the same recipe OOMed at 128K during the 1.7.4 round. The
+Gemma-4 row is newer than the rest: its experts run `gelu_tanh` (lk_moe `ACTIVATION==4`),
+so it was measured at this tree's `4878c160ce` with **lk_moe 2.9.3**. That addition leaves
+every row above it untouched -- the `ACTIVATION==0` output digest is bit-identical before
+and after the library that added it.
 
 Experimental DeepSeek-V4.1 storage option: exact NVMe Engram lookup (`LK_ENGRAM_NVME=1`; host-table fallback `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE`; budgets `LK_ENGRAM_NVME_CACHE_MB` (default 1024) / `LK_ENGRAM_NVME_STAGING_MB` (default 128)).
 
@@ -411,7 +431,7 @@ Legend: ✅ tested · `ok` supported, not yet tested · blank = to be filled.
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | ok | ✅ | ok | ok | ok | ✅ | [launch](launch/sglang_serve_glm53_tp2_3090.sh) | — |
 | [Qwen3.6-35B-A3B](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4) | ok | ✅ | ok | ok | ok | ✅ | [launch](launch/sglang_serve_qwen36_tp2_3090.sh) | — |
 | Qwen3-Coder-Next / 30B-A3B | | | | | | | | |
-| gemma-4-26B-A4B-it | | | | | | | | |
+| [Gemma-4-26B-A4B](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4) | | | | | | ✅ | [5060Ti](launch/sglang_serve_gemma4_tp2_5060ti.sh) | — |
 | NVIDIA-Nemotron-3-Super-120B-A12B-BF16 | | | | | | | | |
 | Qwen3.5-35B-A3B | | | | | | | | |
 | Qwen3.5-122B-A10B | | | | | | | | |
