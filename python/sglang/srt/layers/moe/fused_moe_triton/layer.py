@@ -1862,6 +1862,17 @@ class FusedMoE(torch.nn.Module):
                 raise ValueError(
                     f"situ needs the gate softcap (gemm1_alpha) from the "
                     f"checkpoint, layer {prefix} got {gemm1_alpha!r}")
+        elif activation in ("gelu", "gelu_pytorch_tanh") and self.has_gate_proj:
+            # GeGLU experts: gelu_tanh(gate) * up, lk_moe's ACTIVATION==4. This
+            # used to fall through to 0 = silu, which is what Gemma-4's
+            # hidden_activation = gelu_pytorch_tanh checkpoints ran as. Type 4
+            # reads neither swiglu_alpha nor swiglu_limit, so nothing else is
+            # plumbed here. (gelu_new is the same function as gelu_pytorch_tanh;
+            # it is not mapped because no path here reports that name. A GATE-LESS
+            # model naming one of these still lands on the relu2 arm below -- lk_moe
+            # has no gelu-of-the-sum type, so that case is unchanged here, not
+            # covered by it.)
+            self.activation_type = 4
         elif not self.has_gate_proj:
             self.activation_type = 2  # relu2
             
