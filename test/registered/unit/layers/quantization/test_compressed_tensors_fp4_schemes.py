@@ -30,6 +30,9 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsW8A8Fp8MoE,
     CompressedTensorsWNA16,
 )
+from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a16_nvfp4_moe import (
+    _name_scales_per_kernel_group,
+)
 from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
 from sglang.srt.runtime_context import override_platform
 from sglang.test.test_utils import CustomTestCase
@@ -70,6 +73,16 @@ VARIANTS = {
     "fp8": ("float-quantized", FP8_WEIGHTS, FP8_DYNAMIC_ACT),
 }
 
+# One FP8-E4M3 block scale per 32 dense K elements: MoESQ's paired-4:8 experts, where
+# the Blackwell sparse MMA reads one scale per 32 elements (16 survivors of the prune).
+NVFP4_G32_WEIGHTS = dict(NVFP4_WEIGHTS, group_size=32)
+VARIANTS["nvfp4g32"] = ("nvfp4-pack-quantized", NVFP4_G32_WEIGHTS, None)
+VARIANTS["nvfp4g32_w4a4"] = (
+    "nvfp4-pack-quantized",
+    NVFP4_G32_WEIGHTS,
+    dict(NVFP4_G32_WEIGHTS, dynamic="local"),
+)
+
 
 def _make_config(variant, input_activations=...):
     quant_format, weights, default_act = VARIANTS[variant]
@@ -79,7 +92,9 @@ def _make_config(variant, input_activations=...):
         "config_groups": {
             "group_0": {
                 "targets": ["Linear"],
-                "weights": weights,
+                # A copy: several tests edit one weight block, and the VARIANTS
+                # entries above are module state they would otherwise corrupt.
+                "weights": dict(weights),
                 "input_activations": (
                     default_act if input_activations is ... else input_activations
                 ),
@@ -131,6 +146,13 @@ SELECTION_CASES = [
     ("moe", "mxfp4a16", SM90, CompressedTensorsW4A16Mxfp4MoE, {"has_input_global_scale": False, "group_size": 32}),
     ("moe", "mxfp4", SM90, CompressedTensorsW4A16Mxfp4MoE, {"has_input_global_scale": True}),
     ("moe", "mxfp4", SM100, CompressedTensorsW4A16Mxfp4MoE, {"has_input_global_scale": True}),
+    # One scale per 32 dense K elements: the FP4 Marlin kernel reads one per 16, so
+    # this is the weight-only scheme at the checkpoint's own width on EVERY
+    # capability. Handing it to the native w4a4 scheme instead would read each scale
+    # as covering half its real extent -- weights that decode, numbers that do not.
+    ("moe", "nvfp4g32", SM90, CompressedTensorsW4A16Nvfp4MoE, {"has_input_global_scale": False, "group_size": 32}),
+    ("moe", "nvfp4g32", SM100, CompressedTensorsW4A16Nvfp4MoE, {"has_input_global_scale": False, "group_size": 32}),
+    ("moe", "nvfp4g32_w4a4", SM100, CompressedTensorsW4A16Nvfp4MoE, {"has_input_global_scale": True, "group_size": 32}),
     # Neighbours of the fp4 predicates. The int4 type check keeps fp4 out of
     # WNA16; a weight-only MoE config has no input_activations, which the w8a8
     # predicates used to dereference.
@@ -244,6 +266,103 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
         layer.w2_weight_global_scale.data.fill_(2.0)
         with self.assertRaisesRegex(ValueError, r"experts \[3\] differ"):
             scheme.process_weights_after_loading(layer)
+
+
+class TestNvfp4WideGroupSelection(CustomTestCase):
+    """One scale per 32 K elements: which scheme takes it, and what it promises.
+
+    MoESQ's paired-4:8 experts store a scale per 32 dense K elements because that is
+    what the Blackwell sparse MMA reads. Nothing in this build has a kernel for a
+    group wider than 16, so the choice is between the weight-only scheme at the
+    checkpoint's own width and refusing. What must not happen is the native
+    CompressedTensorsW4A4Nvfp4MoE taking it at group_size 16: every scale would be
+    read as covering half its real extent, the weights would decode, and nothing would
+    complain. Hence the SM100 rows -- on the machine the format was made for, the
+    answer is still weight-only.
+    """
+
+    def test_wide_group_is_weight_only_at_the_checkpoints_width(self):
+        for name, variant, capability, has_input in (
+            ("weight-only SM90", "nvfp4g32", SM90, False),
+            ("weight-only SM100", "nvfp4g32", SM100, False),
+            ("w4a4 SM90", "nvfp4g32_w4a4", SM90, True),
+            ("w4a4 SM100", "nvfp4g32_w4a4", SM100, True),
+        ):
+            with self.subTest(case=name):
+                scheme = _get_scheme("moe", _make_config(variant), capability)
+                self.assertIsInstance(scheme, CompressedTensorsW4A16Nvfp4MoE)
+                self.assertEqual(scheme.group_size, 32)
+                self.assertEqual(scheme.has_input_global_scale, has_input)
+
+    def test_a_group_that_is_not_a_multiple_of_16_is_refused(self):
+        """24 would leave 8 elements of every block inside a scale the kernel cannot
+        read for them, so refusing is the only honest answer."""
+        config = _make_config("nvfp4g32")
+        config["config_groups"]["group_0"]["weights"]["group_size"] = 24
+        with self.assertRaisesRegex(RuntimeError, "Unsupported FusedMoe scheme"):
+            _get_scheme("moe", config, SM90)
+
+    def test_the_scheme_refuses_a_group_it_cannot_expand(self):
+        with self.assertRaisesRegex(ValueError, "multiple of"):
+            CompressedTensorsW4A16Nvfp4MoE(group_size=24)
+
+    def test_wide_group_registers_scales_at_the_checkpoint_width(self):
+        scheme = CompressedTensorsW4A16Nvfp4MoE(has_input_global_scale=True,
+                                                group_size=32)
+        layer = _moe_layer(scheme)
+        self.assertEqual(layer.w13_weight_packed.shape, (8, 2 * 1536, 2048 // 2))
+        self.assertEqual(layer.w13_weight_scale.shape, (8, 2 * 1536, 2048 // 32))
+        self.assertEqual(layer.w2_weight_scale.shape, (8, 2048, 1536 // 32))
+        self.assertEqual(layer.w13_weight_scale.dtype, torch.float8_e4m3fn)
+
+
+class TestWideGroupScaleExpansion(CustomTestCase):
+    """Duplicating each scale to the kernel's width is the same dequantization.
+
+    The claim is about the axis the kernel reads: at K position i the value applied has
+    to be the scale of the block containing i, before and after. The control is the
+    plausible one-line mistake -- tiling the row instead of interleaving it, which
+    keeps the shape and the multiset of values and changes only which element gets
+    which scale. If that control ever agrees with the expansion, the test above is
+    decoration.
+    """
+
+    ROWS, K, GROUP = 4, 256, 32
+
+    def _scales(self):
+        # Excluded patterns are the two NaN encodings; a NaN would make the
+        # comparison below about NaN handling rather than about scale placement.
+        raw = torch.randint(1, 96, (self.ROWS, self.K // self.GROUP),
+                            dtype=torch.uint8)
+        return raw.view(torch.float8_e4m3fn)
+
+    def _expand(self, scales):
+        param = torch.nn.Parameter(scales, requires_grad=False)
+        _name_scales_per_kernel_group(param, self.GROUP // 16, self.K, "w13")
+        return param.data
+
+    @staticmethod
+    def _applied(scales, group):
+        """The scale every one of the K elements sees, in fp32."""
+        return scales.to(torch.float32).repeat_interleave(group, dim=-1)
+
+    def test_every_element_still_sees_its_own_blocks_scale(self):
+        scales = self._scales()
+        self.assertTrue(torch.equal(self._applied(self._expand(scales), 16),
+                                    self._applied(scales, self.GROUP)))
+
+    def test_tiling_the_row_is_not_the_same_thing(self):
+        scales = self._scales()
+        tiled = scales.repeat(1, self.GROUP // 16)
+        self.assertEqual(tuple(tiled.shape), tuple(self._expand(scales).shape))
+        self.assertFalse(
+            torch.equal(self._applied(tiled, 16), self._applied(scales, self.GROUP)),
+            "the control and the expansion agree, so the test above proves nothing")
+
+    def test_a_row_that_does_not_cover_K_is_refused(self):
+        param = torch.nn.Parameter(self._scales(), requires_grad=False)
+        with self.assertRaisesRegex(ValueError, "no scale"):
+            _name_scales_per_kernel_group(param, 2, self.K - 16, "w13")
 
 
 class TestWeightOnlyFp4BackendSelection(CustomTestCase):

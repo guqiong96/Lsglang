@@ -478,6 +478,12 @@ class CompressedTensorsConfig(QuantizationConfig):
     def _is_dynamic_token_w4a8(
         self, weight_quant: BaseModel, input_quant: BaseModel
     ) -> bool:
+        # A weight-only MoE config has no input_activations at all, and this is
+        # reached from get_moe_scheme before the "unsupported" raise, so without the
+        # guard below such a config failed with AttributeError instead of a message
+        # naming the scheme that was looked for.
+        if weight_quant is None or input_quant is None:
+            return False
         is_weight_4_bits = weight_quant.num_bits == 4
         is_activation_8_bits = input_quant.num_bits == 8
         weight_strategy = (
@@ -704,6 +710,37 @@ class CompressedTensorsConfig(QuantizationConfig):
             and weight_quant.group_size == 16
             and weight_quant.symmetric
         )
+
+    def _is_nvfp4_wide_group(
+        self, weight_quant: QuantizationArgs, input_quant: QuantizationArgs
+    ):
+        """NVFP4 weights whose block scale covers a multiple of 16 K elements rather
+        than exactly 16.
+
+        MoESQ's paired-4:8 experts are stored this way -- one FP8-E4M3 scale per 32
+        dense K elements, because that is what the Blackwell sparse MMA reads (16
+        survivors of the 4:8 prune). MXFP4 is 4-bit float with group_size 32 as well,
+        but its strategy is "group", not "tensor_group", so it does not come here.
+        """
+
+        def is_wide_nvfp4(args: QuantizationArgs) -> bool:
+            return (
+                args is not None
+                and args.strategy == QuantizationStrategy.TENSOR_GROUP.value
+                and args.type == QuantizationType.FLOAT
+                and args.num_bits == 4
+                and args.symmetric
+                and args.group_size is not None
+                and args.group_size > 16
+                and args.group_size % 16 == 0
+            )
+
+        if not is_wide_nvfp4(weight_quant):
+            return False
+        # An activation side that describes the same wide layout is the w4a4
+        # checkpoint being served weight-only; a DIFFERENT activation layout is a
+        # mismatch to raise on, not to serve.
+        return input_quant is None or is_wide_nvfp4(input_quant)
 
     def _is_mxfp4_linear(self, weight_quant: QuantizationArgs) -> bool:
         """MXFP4 dense linear: fp4 weights with E8M0 group scales, group_size 32.
@@ -1121,6 +1158,29 @@ class CompressedTensorsConfig(QuantizationConfig):
                 "Activation quantization is ignored."
             )
             return CompressedTensorsW4A16Nvfp4MoE(has_input_global_scale=True)
+        elif self._is_nvfp4_wide_group(weight_quant, input_quant):
+            # No NVFP4 kernel in this build reads a scale group wider than 16, and
+            # none needs to: naming each scale once per 16 elements instead of once
+            # per 32 is the same product, so the scheme duplicates the scales and the
+            # kernel stays on its own width. Activations, though, are genuinely not
+            # quantized here, so a checkpoint that declares them has to say so out
+            # loud -- a weight-only run of a W4A4 checkpoint is not a W4A4 result.
+            logger.warning_once(
+                "NVFP4 MoE with one scale per %d K elements (the FP4 Marlin kernel "
+                "reads one per 16): serving weight-only by naming each scale once "
+                "per kernel group, which is the same dequantization. %s",
+                weight_quant.group_size,
+                (
+                    "The checkpoint declares fp4 activations: they run UNQUANTIZED, "
+                    "so accuracy numbers from this run are not W4A4 numbers."
+                    if input_quant is not None
+                    else "This checkpoint is weight-only, so nothing is dropped."
+                ),
+            )
+            return CompressedTensorsW4A16Nvfp4MoE(
+                has_input_global_scale=input_quant is not None,
+                group_size=weight_quant.group_size,
+            )
         elif self._is_fp8_w8a8(weight_quant, input_quant):
             logger.info_once("Using CompressedTensorsW8A8Fp8MoE")
             return CompressedTensorsW8A8Fp8MoE(weight_quant, input_quant)

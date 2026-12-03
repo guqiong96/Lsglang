@@ -38,16 +38,34 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
     raises KeyError on a tensor with no registered destination, so they must be
     registered first.
 
+    ``group_size`` is the checkpoint's scale group; the kernel's is
+    ``NVFP4_GROUP_SIZE``. A checkpoint whose scale covers a whole multiple of the
+    kernel's group (MoESQ's paired-4:8 experts use 32, because the Blackwell sparse
+    MMA wants one scale per 32 dense K elements = 16 survivors) is served by naming
+    each scale once per kernel group: adjacent kernel groups then share a scale,
+    which is the same product, not an approximation. A group that is not a multiple
+    of 16 would need a kernel that reads the wider group, so it is refused.
+
     w13 stays in the checkpoint's native [w1; w3] order, which is what
     silu_and_mul in fused_marlin_moe.py expects. _load_w13 reads
     load_up_proj_weight_first off layer.quant_method rather than off the scheme,
     so that order comes from the flag's default and must not be overridden here.
     """
 
-    def __init__(self, has_input_global_scale: bool = False):
+    def __init__(
+        self,
+        has_input_global_scale: bool = False,
+        group_size: int = NVFP4_GROUP_SIZE,
+    ):
         # True for a w4a4 checkpoint being served weight-only.
         self.has_input_global_scale = has_input_global_scale
-        self.group_size = NVFP4_GROUP_SIZE
+        if group_size % NVFP4_GROUP_SIZE:
+            raise ValueError(
+                f"NVFP4 weight-only MoE needs a scale group that is a multiple of "
+                f"the kernel's {NVFP4_GROUP_SIZE}, got {group_size}: between two "
+                "named scales there would be a partial group no scale covers."
+            )
+        self.group_size = group_size
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -228,7 +246,21 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
                 f"== 0, got {layer.intermediate_size_per_partition}."
             )
 
-        prepare_moe_nvfp4_layer_for_marlin(layer, group_size=self.group_size)
+        # A scale covering several kernel groups is named once per kernel group.
+        # This is the only place the wider group appears: the repack below, the
+        # permute inside it and the kernel all stay on NVFP4_GROUP_SIZE.
+        per_kernel_group = self.group_size // NVFP4_GROUP_SIZE
+        if per_kernel_group > 1:
+            _name_scales_per_kernel_group(
+                layer.w13_weight_scale, per_kernel_group, layer.hidden_size, "w13")
+            _name_scales_per_kernel_group(
+                layer.w2_weight_scale,
+                per_kernel_group,
+                layer.intermediate_size_per_partition,
+                "w2",
+            )
+
+        prepare_moe_nvfp4_layer_for_marlin(layer, group_size=NVFP4_GROUP_SIZE)
 
     def apply_weights(
         self,
@@ -255,3 +287,27 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
             global_num_experts=global_num_experts,
         )
         return self.runner.run(dispatch_output, quant_info)
+
+
+def _name_scales_per_kernel_group(
+    param: torch.nn.Parameter, times: int, size_k: int, which: str
+) -> None:
+    """Replace each block scale by ``times`` copies of itself along K, in place.
+
+    repeat_interleave, not repeat: the copies have to be adjacent, so the group the
+    kernel reads at K offset ``i * 16`` is the scale of the 32-element block that
+    contains it. Tiling the row instead would put a different expert row's scale on
+    the second half of every block, which decodes as noise rather than as an error.
+
+    The copy is done through a uint8 view because float8 has no repeat kernel.
+    """
+    expanded = param.data.view(torch.uint8).repeat_interleave(times, dim=-1)
+    expanded = expanded.view(param.dtype)
+    if expanded.shape[-1] * NVFP4_GROUP_SIZE != size_k:
+        raise ValueError(
+            f"{which}: {param.shape[-1]} scales per group of {times * NVFP4_GROUP_SIZE}"
+            f" over K={size_k} do not become {size_k // NVFP4_GROUP_SIZE} scales per "
+            f"group of {NVFP4_GROUP_SIZE} (got {expanded.shape[-1]}). K is not a whole "
+            "number of scale groups, so the last group has no scale."
+        )
+    param.data = expanded
