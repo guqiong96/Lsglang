@@ -75,6 +75,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.quantization.awq import AWQMoEMethod
 from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4_moe import CompressedTensorsW4A4Nvfp4MoE
+from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a16_nvfp4_moe import CompressedTensorsW4A16Nvfp4MoE
 from sglang.srt.layers.quantization.compressed_tensors.schemes import CompressedTensorsWNA16MoE
  
 
@@ -3369,7 +3370,10 @@ class FusedMoE(torch.nn.Module):
         return n or 1
 
     def _do_process_weights_after_loading(self) -> bool:
-        if (isinstance(self.quant_method, CompressedTensorsFusedMoEMethod) and hasattr(self, "scheme") and isinstance(self.scheme, CompressedTensorsW4A4Nvfp4MoE)) \
+        # The weight-only NVFP4 scheme reads the same tensors the host engine wants:
+        # packed fp4, e4m3 scales (one per 16 K elements by the time this runs) and the
+        # divisor-form global scales, [E * 2] for gate/up and [E] for down.
+        if (isinstance(self.quant_method, CompressedTensorsFusedMoEMethod) and hasattr(self, "scheme") and isinstance(self.scheme, (CompressedTensorsW4A4Nvfp4MoE, CompressedTensorsW4A16Nvfp4MoE))) \
           or isinstance(self.quant_method, ModelOptNvFp4FusedMoEMethod) :
             self.lk_weight_format = "nvfp4"
             need_reciprocal_global_scale = isinstance(self.quant_method, CompressedTensorsFusedMoEMethod)

@@ -81,6 +81,22 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+
+        # The experts live where the GEMMs that read them run. With the hybrid feature
+        # on and no explicit resident list, a layer is not GPU-resident and is answered
+        # by the host-side engine, which reads these tensors where they are -- so they
+        # are built on the CPU (same rule as the sibling schemes: wNa16MoE,
+        # W4A4Nvfp4MoE, UnquantizedFusedMoEMethod). Anything that is not a FusedMoE
+        # layer keeps torch's default, because this scheme is also constructed by unit
+        # tests, and moving them to a device would make the check depend on which
+        # machine the test happens to run on.
+        device = (
+            torch.cuda.current_device()
+            if isinstance(layer, FusedMoE) and layer.is_gpu_resident_layer
+            else "cpu"
+        )
+
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
         layer.params_dtype = params_dtype
@@ -98,6 +114,7 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
                 w13_num_shards * intermediate_size_per_partition,
                 hidden_size // 2,
                 dtype=torch.uint8,
+                device=device,
             ),
             requires_grad=False,
         )
@@ -110,6 +127,7 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
                 hidden_size,
                 intermediate_size_per_partition // 2,
                 dtype=torch.uint8,
+                device=device,
             ),
             requires_grad=False,
         )
@@ -125,6 +143,7 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
                 w13_num_shards * intermediate_size_per_partition,
                 hidden_size // self.group_size,
                 dtype=torch.float8_e4m3fn,
+                device=device,
             ),
             requires_grad=False,
         )
@@ -137,6 +156,7 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
                 hidden_size,
                 intermediate_size_per_partition // self.group_size,
                 dtype=torch.float8_e4m3fn,
+                device=device,
             ),
             requires_grad=False,
         )
@@ -148,21 +168,26 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
 
         # w13 carries one global scale per shard (gate, up); w2 one per expert.
         w13_weight_global_scale = torch.nn.Parameter(
-            torch.empty(num_experts, w13_num_shards, dtype=torch.float32),
+            torch.empty(
+                num_experts, w13_num_shards, dtype=torch.float32, device=device
+            ),
             requires_grad=False,
         )
         layer.register_parameter("w13_weight_global_scale", w13_weight_global_scale)
         set_weight_attrs(w13_weight_global_scale, tensor_attrs)
 
         w2_weight_global_scale = torch.nn.Parameter(
-            torch.empty(num_experts, dtype=torch.float32), requires_grad=False
+            torch.empty(num_experts, dtype=torch.float32, device=device),
+            requires_grad=False,
         )
         layer.register_parameter("w2_weight_global_scale", w2_weight_global_scale)
         set_weight_attrs(w2_weight_global_scale, tensor_attrs)
 
         if self.has_input_global_scale:
             w13_input_global_scale = torch.nn.Parameter(
-                torch.empty(num_experts, w13_num_shards, dtype=torch.float32),
+                torch.empty(
+                    num_experts, w13_num_shards, dtype=torch.float32, device=device
+                ),
                 requires_grad=False,
             )
             layer.register_parameter("w13_input_global_scale", w13_input_global_scale)
@@ -181,14 +206,43 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
         self.runner = MoeRunner(MoeRunnerBackend.MARLIN, moe_runner_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
-            prepare_moe_nvfp4_layer_for_marlin,
-        )
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
         # The activation scales are meaningless for a weight-only kernel.
         if self.has_input_global_scale:
             delattr(layer, "w13_input_global_scale")
             delattr(layer, "w2_input_global_scale")
+
+        # A scale covering several kernel groups is named once per kernel group. Both
+        # halves need it, so it happens before either of them is chosen: the repack
+        # below stays on NVFP4_GROUP_SIZE, and so does the host engine, whose nvfp4
+        # layout fixes one scale per 16 K elements (NVFP4WeightTraits::BLK,
+        # lk_moe/csrc/lk_moe/moe_v2_traits_nvfp4.h) regardless of the group it was
+        # told about.
+        per_kernel_group = self.group_size // NVFP4_GROUP_SIZE
+        if per_kernel_group > 1:
+            _name_scales_per_kernel_group(
+                layer.w13_weight_scale, per_kernel_group, layer.hidden_size, "w13")
+            _name_scales_per_kernel_group(
+                layer.w2_weight_scale,
+                per_kernel_group,
+                layer.intermediate_size_per_partition,
+                "w2",
+            )
+
+        # The host half takes the tensors as they were loaded. _process_nvfp4 reads the
+        # packed fp4 and the group scales by pointer, inverts the global scales itself
+        # (compressed-tensors stores a divisor), and indexes gate and up SEPARATELY --
+        # its w13_global_scale_ is [E * 2]. So the fold below, which exists only
+        # because Marlin applies one scale to both halves of w13, is not needed here,
+        # and neither is the repack: the kernel the host path would have prepared is a
+        # kernel the host half never calls.
+        if isinstance(layer, FusedMoE) and not layer.is_gpu_resident_layer:
+            return None
+
+        from sglang.srt.layers.quantization.marlin_utils_fp4 import (
+            prepare_moe_nvfp4_layer_for_marlin,
+        )
 
         # prepare_moe_nvfp4_layer_for_marlin reads `w13/w2_weight` and
         # `w13/w2_weight_scale_2`; compressed-tensors uses the `_packed` and
@@ -223,20 +277,8 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
                 f"== 0, got {layer.intermediate_size_per_partition}."
             )
 
-        # A scale covering several kernel groups is named once per kernel group.
-        # This is the only place the wider group appears: the repack below, the
-        # permute inside it and the kernel all stay on NVFP4_GROUP_SIZE.
-        per_kernel_group = self.group_size // NVFP4_GROUP_SIZE
-        if per_kernel_group > 1:
-            _name_scales_per_kernel_group(
-                layer.w13_weight_scale, per_kernel_group, layer.hidden_size, "w13")
-            _name_scales_per_kernel_group(
-                layer.w2_weight_scale,
-                per_kernel_group,
-                layer.intermediate_size_per_partition,
-                "w2",
-            )
-
+        # A scale covering several kernel groups was already named once per kernel
+        # group, above the point where the two halves split.
         prepare_moe_nvfp4_layer_for_marlin(layer, group_size=NVFP4_GROUP_SIZE)
 
     def apply_weights(
