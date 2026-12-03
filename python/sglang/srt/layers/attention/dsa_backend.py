@@ -115,6 +115,9 @@ from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
     prepare_kv_shard_forward,
 )
+from sglang.srt.layers.attention.super_chunk_backend import (
+    super_chunk_parent_batch,
+)
 from sglang.srt.layers.attention.trtllm_mla_backend import (
     grow_multi_ctas_kv_counter_buffer_if_needed,
     make_persistent_multi_ctas_kv_counter_buffer,
@@ -261,6 +264,46 @@ def _dsa_mha_one_shot_runtime_options_supported(
     # batches on the existing sparse path instead.
     return (
         not return_indexer_topk and skip_softmax_prefill_threshold_scale_factor is None
+    )
+
+
+def _dsa_mha_one_shot_eligible(
+    *,
+    batch,
+    device_sm: int,
+    supports_mha_one_shot: bool,
+    kv_dtype: torch.dtype,
+    has_hisparse_coordinator: bool,
+) -> bool:
+    """Whether this forward runs dense (MHA_ONE_SHOT) instead of sparse MLA.
+
+    `batch` must describe the WHOLE forward: the model picks the route once per
+    layer from the primary backend, so measuring a narrower view (a super-chunk
+    child, whose seq_lens stop at its own window) would let sub-chunks answer
+    something different from the tensors the model built. The caller resolves
+    that with super_chunk_parent_batch().
+    """
+    batch_max_kv_len = batch.seq_lens_cpu.max().item()
+    sum_seq_lens = sum(batch.seq_lens_cpu)
+    # Requirements: a supported dense-attention device, short sequences,
+    # supported dtype, and enough chunk capacity.
+    return (
+        supports_mha_one_shot
+        and _supports_dsa_mha_one_shot(device_sm)
+        and _dsa_mha_one_shot_runtime_options_supported(
+            device_sm=device_sm,
+            return_indexer_topk=get_exec().features.enable_return_indexer_topk,
+            skip_softmax_prefill_threshold_scale_factor=(
+                envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
+            ),
+        )
+        and batch_max_kv_len
+        <= envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()  # Short enough for MHA
+        and kv_dtype in [torch.bfloat16, torch.float8_e4m3fn]
+        and sum_seq_lens
+        <= batch.get_max_chunk_capacity()  # Fits in chunk
+        and (not is_dsa_enable_prefill_cp())  # CP not enabled
+        and (not has_hisparse_coordinator)
     )
 
 
@@ -900,6 +943,9 @@ class DeepseekSparseAttnBackend(
         self.qk_nope_head_dim = model_runner.model_config.qk_nope_head_dim
         self.kv_lora_rank = model_runner.model_config.kv_lora_rank
         self.qk_rope_head_dim = model_runner.model_config.qk_rope_head_dim
+        # The dense (MHA_ONE_SHOT) route builds k from kv_b_proj's v side, so
+        # the attention head width is v_head_dim, not kv_lora_rank.
+        self.v_head_dim = model_runner.model_config.v_head_dim
         # FlashMLA cannot tell the 528 B/token zero-RoPE cache from V4.1 by shape.
         self.flashmla_kv_format = "V32_NO_ROPE" if self.qk_rope_head_dim == 0 else "V32"
 
@@ -4194,6 +4240,107 @@ class DeepseekSparseAttnBackend(
             out[real:].zero_()
         return out
 
+    # Rows the dense-prefill prewarm launches. The SM120 FA4 kernel specializes
+    # at compile time and the specialization depends on the row count: measured
+    # on a 5060 Ti with GLM-5.3 geometry (16 heads, qk 256 / v 256), rows <= 160
+    # and rows >= 192 compile to two different kernels and nothing between 1 and
+    # the 2048-token eligibility cap adds a third. Cold, one compile is ~3.5 s.
+    _DENSE_PREFILL_WARMUP_ROWS = (16, 192, 1024, 2048)
+
+    def prewarm_dense_prefill_kernels(self) -> int:
+        """Cold-load the dense (MHA_ONE_SHOT) prefill kernel while idle.
+
+        That route is chosen per forward from the KV length, so a shape-ladder
+        warmup only covers it by accident (its long rungs carry a cached prefix
+        and stay above the length gate). Left cold, the first short prefill of a
+        session pays it: on SM120 that is a CuTe DSL compile of ~3.5 s per
+        specialization, inside a TP-locked step, which is how a rank ends up
+        behind a peer collective. Launch it here instead, and log it.
+
+        Returns the number of launches performed (0 when the route is off).
+        """
+        if not _is_cuda or self.device_sm_major != 12:
+            return 0
+        if not self.supports_mha_one_shot:
+            return 0
+        device_sm = self._get_device_sm()
+        if not _supports_dsa_mha_one_shot(device_sm) or (
+            not _dsa_mha_one_shot_runtime_options_supported(
+                device_sm=device_sm,
+                return_indexer_topk=get_exec().features.enable_return_indexer_topk,
+                skip_softmax_prefill_threshold_scale_factor=(
+                    envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
+                ),
+            )
+        ):
+            return 0
+        from sglang.kernels.ops.attention.flash_attention_v4_sm120 import (
+            flash_attn_varlen_func,
+        )
+
+        head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        v_head_dim = self.v_head_dim or self.kv_lora_rank
+        device = self.req_to_token.device
+        # Nothing above the length gate ever takes the route, so a bigger shape
+        # here would compile a kernel no forward uses.
+        cap = max(1, envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get())
+        rows_seen = set()
+        launches = 0
+        try:
+            for rows in self._DENSE_PREFILL_WARMUP_ROWS:
+                rows = min(rows, cap)
+                if rows in rows_seen:
+                    continue
+                rows_seen.add(rows)
+                cu_seqlens = torch.tensor([0, rows], dtype=torch.int32, device=device)
+                # Zeros: the point is the launch (module load / cubin compile),
+                # not the arithmetic. Same head layout the route builds: dense
+                # k from kv_b_proj, so k is q-width and v is v_head_dim wide.
+                flash_attn_varlen_func(
+                    q=torch.zeros(
+                        rows,
+                        self.local_num_q_heads,
+                        head_dim,
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ),
+                    k=torch.zeros(
+                        rows,
+                        self.local_num_q_heads,
+                        head_dim,
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ),
+                    v=torch.zeros(
+                        rows,
+                        self.local_num_q_heads,
+                        v_head_dim,
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ),
+                    cu_seqlens_q=cu_seqlens,
+                    cu_seqlens_k=cu_seqlens,
+                    max_seqlen_q=rows,
+                    max_seqlen_k=rows,
+                    softmax_scale=head_dim**-0.5,
+                    causal=True,
+                )
+                launches += 1
+            torch.cuda.synchronize(device)
+        except Exception as exc:
+            # A failed prewarm must not change what the server does: the route
+            # stays what it was and reports when it actually runs.
+            logger.warning("DSA dense-prefill prewarm skipped: %s", exc)
+            return 0
+        logger.info(
+            "Prewarmed DSA dense-prefill attention (%d shapes, heads=%d, qk=%d, v=%d)",
+            launches,
+            self.local_num_q_heads,
+            head_dim,
+            v_head_dim,
+        )
+        return launches
+
     def _forward_standard_mha(
         self,
         q: torch.Tensor,
@@ -5148,6 +5295,48 @@ class DeepseekSparseAttnBackend(
         """Get the fill value for sequence length in CUDA graph."""
         return 1
 
+    def _dense_prefill_batch(self, forward_batch):
+        """The batch the dense-vs-sparse decision is sized on: the whole
+        forward, never the sub-chunk view a super-chunk child runs with."""
+        batch = forward_batch  # CONTROL
+        assert batch.seq_lens_cpu is not None
+        return batch
+
+    def _dense_prefill_for(self, forward_batch) -> bool:
+        """Whether this forward runs dense (MHA_ONE_SHOT) instead of sparse MLA.
+
+        Answered for the WHOLE forward: the model reads use_mha once per layer
+        from the primary backend, while a super-chunk prefill runs each
+        sub-chunk on its own child backend. Sized on a child view the answers
+        can differ, and the MLA tensors then meet the dense kernel (the q_rope
+        assert; GLM-5.3 TP4 on SM120, 2026-12-03).
+        """
+        if self._is_in_tc_piecewise_cuda_graph() or self._is_in_breakable_cuda_graph():
+            # Can't branch on seq_lens_cpu in graph replay: dense stays off.
+            return False
+        if forward_batch is None:
+            return False
+        if not forward_batch.forward_mode.is_extend_without_speculative():
+            return False  # decode/verify always use MLA
+        return _dsa_mha_one_shot_eligible(
+            batch=self._dense_prefill_batch(forward_batch),
+            device_sm=self._get_device_sm(),
+            supports_mha_one_shot=self.supports_mha_one_shot,
+            kv_dtype=self.token_to_kv_pool.dtype,
+            has_hisparse_coordinator=self.hisparse_coordinator is not None,
+        )
+
+    def dense_prefill_planned(self, forward_batch) -> bool:
+        """Asks the same question the wrapper's plan has to respect.
+
+        The dense route hands the kernel k/v that cover every token of each
+        sequence, cached prefix included: that is not the token axis the
+        super-chunk loop slices (it cuts the EXTEND rows), so a forward that
+        takes this route must run as one dense kernel. Answerable before any
+        metadata exists, which is when the wrapper is deciding.
+        """
+        return self._dense_prefill_for(forward_batch)
+
     def set_dsa_prefill_impl(self, forward_batch: Optional[ForwardBatch] = None):
         """
         Decide all attention prefill dispatch strategies for this batch.
@@ -5166,32 +5355,16 @@ class DeepseekSparseAttnBackend(
         elif (
             forward_batch and forward_batch.forward_mode.is_extend_without_speculative()
         ):
-            # Check if sequence meets criteria for MHA_ONE_SHOT
-            assert forward_batch.seq_lens_cpu is not None
-            batch_max_kv_len = forward_batch.seq_lens_cpu.max().item()
-            sum_seq_lens = sum(forward_batch.seq_lens_cpu)
-            device_sm = get_device_sm()
-
-            # Requirements: a supported dense-attention device, short sequences,
-            # supported dtype, and enough chunk capacity.
-            self.use_mha = (
-                self.supports_mha_one_shot
-                and _supports_dsa_mha_one_shot(device_sm)
-                and _dsa_mha_one_shot_runtime_options_supported(
-                    device_sm=device_sm,
-                    return_indexer_topk=get_exec().features.enable_return_indexer_topk,
-                    skip_softmax_prefill_threshold_scale_factor=(
-                        envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get()
-                    ),
-                )
-                and batch_max_kv_len
-                <= envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()  # Short enough for MHA
-                and self.token_to_kv_pool.dtype in [torch.bfloat16, torch.float8_e4m3fn]
-                and sum_seq_lens
-                <= forward_batch.get_max_chunk_capacity()  # Fits in chunk
-                and (not is_dsa_enable_prefill_cp())  # CP not enabled
-                and (self.hisparse_coordinator is None)
-            )
+            # Check if sequence meets criteria for MHA_ONE_SHOT.
+            # Dense-vs-sparse is a WHOLE-FORWARD decision: the model asks the
+            # primary backend once per layer, while a super-chunk prefill runs
+            # each sub-chunk on its own child backend. A child view reports its
+            # own window (prefix so far + its rows), so sizing the test on it
+            # lets children disagree with the route the model already picked -
+            # the MLA tensors then meet the dense kernel and trip its q_rope
+            # assert (GLM-5.3 TP4 on SM120, 2026-12-03). _dense_prefill_for
+            # asks about the parent batch.
+            self.use_mha = self._dense_prefill_for(forward_batch)
         else:
             self.use_mha = False  # Decode/verify always use MLA
 

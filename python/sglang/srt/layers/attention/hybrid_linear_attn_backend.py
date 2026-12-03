@@ -1629,6 +1629,13 @@ class HybridLinearAttnBackend(AttentionBackend):
     def use_mha(self) -> bool:
         return getattr(self.full_attn_backend, "use_mha", False)
 
+    def dense_prefill_planned(self, forward_batch) -> bool:
+        # The super-chunk wrapper asks this before it plans sub-chunks, and it
+        # holds THIS wrapper as primary, so the question has to reach the
+        # full-attention side (which is where DSA answers it).
+        planned = getattr(self.full_attn_backend, "dense_prefill_planned", None)
+        return planned(forward_batch) if planned is not None else False
+
     @property
     def kv_cache_dtype(self):
         # Expose the full-attention backend's cache dtype because fused DSA/NSA RoPE

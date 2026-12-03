@@ -26,6 +26,7 @@ plain primary-forward, i.e. today's behaviour (safe side).
 from __future__ import annotations
 
 import copy
+import weakref
 from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
@@ -251,6 +252,16 @@ def build_super_chunk_children(
         # (qkv / GDN in_proj) use super_chunk_token_plan() to move their
         # projections inside the loop and then call in with the child view.
         child.super_chunk_child_index = child_index
+        # Whole-forward batch, for the decisions that have to agree with the
+        # model-side dispatch (see super_chunk_parent_batch). A weakref: the
+        # wrapper keeps child batches alive between forwards, and a strong ref
+        # would keep the parent's token-sized tensors with them. Test doubles
+        # (SimpleNamespace and friends) cannot be weakly referenced; for those
+        # the reference itself is what the caller handed us, so hold it directly.
+        try:
+            child.super_chunk_parent_fb = weakref.ref(fb)
+        except TypeError:
+            child.super_chunk_parent_fb = fb
 
         tok = slice(lo, hi)
         child.input_ids = fb.input_ids[tok] if fb.input_ids is not None else None
@@ -516,6 +527,15 @@ class SuperChunkAttnBackend(AttentionBackend):
             self._allow_spec_info_extend,
             cut_align=self._cut_align,
         )
+        if reason is None:
+            # A backend that serves this forward with one dense attention kernel
+            # over every token of each sequence (DSA MHA_ONE_SHOT) has k/v on
+            # the KV-token axis, not the EXTEND-row axis the cut below makes;
+            # slicing those per sub-chunk would quietly attend to the wrong
+            # rows. Let the primary run the whole forward.
+            planned = getattr(self.primary, "dense_prefill_planned", None)
+            if planned is not None and planned(forward_batch):
+                reason = "dense one-shot prefill"
         if reason is not None:
             self._active = False
             self._child_batches = None
@@ -794,6 +814,36 @@ def super_chunk_in_late_tail(forward_batch) -> bool:
     md = getattr(backend, "forward_metadata", None)
     tail = getattr(backend, "tail_forward_metadata", None)
     return md is not None and md is tail
+
+
+def super_chunk_parent_batch(forward_batch) -> Optional[ForwardBatch]:
+    """The whole-forward batch a sub-chunk view was cut from, or None.
+
+    A child view reports the token range it covers, which means its `seq_lens`
+    and its per-forward token budget are smaller than the forward's (prefix so
+    far + its own window). Anything the model dispatches ONCE PER LAYER from
+    the primary backend's state must therefore be decided on this batch and not
+    on the child view, or a child can pick a different route than the tensors
+    the model built. Dense-vs-sparse prefill is exactly such a decision: on
+    SM120 it is gated on the KV length, so a 3072-row forward cut into 1024-row
+    children has the primary answer "sparse" (3072 > threshold) while every
+    early child answers "dense" (its own kv len is <= threshold); the MLA route
+    then met the dense kernel and tripped its q_rope assert (GLM-5.3 TP4,
+    2026-12-03). Returns None for a batch that is not a child view, i.e. "the
+    batch you were handed is the whole forward".
+    """
+    if forward_batch is None:
+        return None
+    parent = getattr(forward_batch, "super_chunk_parent_fb", None)
+    if parent is not None:
+        # Chained views (a cut of a cut) resolve to the root forward.
+        while True:
+            value = parent() if callable(parent) else parent
+            upper = getattr(value, "super_chunk_parent_fb", None)
+            if upper is None:
+                return value
+            parent = upper
+    return None
 
 
 def super_chunk_token_plan(forward_batch: ForwardBatch, name: str = ""):
