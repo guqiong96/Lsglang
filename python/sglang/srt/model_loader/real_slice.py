@@ -110,13 +110,54 @@ def slice_tensors(
     def walk() -> Iterator[tuple[str, torch.Tensor]]:
         for path in files:
             with safe_open(str(path), framework="pt") as handle:
-                for name in handle.keys():
+                for name in handle.keys():  # noqa: SIM118 -- safetensors has no __iter__
                     target = remap_layer(name, layers)
                     if target is None:
                         continue
                     tensor = handle.get_tensor(name)
                     keys[target] = _fingerprint(tensor)
                     yield target, tensor
+
+    return walk(), keys
+
+
+def slice_stream(
+    files: Sequence[Path], layers: Sequence[int], model_config=None
+) -> tuple[Iterator[tuple[str, torch.Tensor]], dict[str, bytes]]:
+    """(stream, keys) for a slice: filtered by layer, renumbered, and unpacked if the
+    checkpoint stores its experts as paired-4:8 sparse.
+
+    The unpack belongs here rather than in the caller. A K3 slice is sparse on disk and
+    dense by the time the model sees it, so the names and bytes the model is meant to
+    receive are the ones the LAST transform in the chain emits; taking the fingerprints
+    before it would have the coverage check refuse every expert. With no model_config,
+    or a checkpoint that does not declare the format, this is ``slice_tensors``.
+    """
+    from sglang.srt.model_loader.paired48 import (  # lazy: pulls the native library
+        paired48_description,
+        unpack_paired48_weights,
+    )
+
+    weights, _ = slice_tensors(files, layers)
+    weights = unpack_paired48_weights(weights, paired48_description(model_config))
+    return record_stream(weights)
+
+
+def record_stream(weights: Iterable[tuple[str, torch.Tensor]]):
+    """(stream, keys) -- fingerprint each (name, tensor) as it LEAVES the stream.
+
+    Used instead of ``slice_tensors``' own keys whenever something between the file
+    and the model rewrites tensors: a paired-4:8 slice is sparse on disk and dense by
+    the time the model sees it, so checking coverage against the bytes and names in
+    the shard would fail on every expert. What has to arrive is what the last
+    transform handed out.
+    """
+    keys: dict[str, bytes] = {}
+
+    def walk() -> Iterator[tuple[str, torch.Tensor]]:
+        for name, tensor in weights:
+            keys[name] = _fingerprint(tensor)
+            yield name, tensor
 
     return walk(), keys
 

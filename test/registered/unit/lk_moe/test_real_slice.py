@@ -15,6 +15,10 @@ worth using instead of a fully dummy run, and each gets its own arm here:
     this loop is the difference between a real test and a launch that reports random
     bytes as if they were Kimi's weights. The control feeds the same tensors but
     drops one, and the run must refuse.
+  * and arriving means arriving DENSE. The K3 checkpoint this is built for stores
+    experts as paired-4:8 sparse pairs, so the unpack is part of the slice stream;
+    the control reads the same shard under a config that does not declare the format
+    and must be refused by name -- sparse bytes decoded as dense look like weights.
 
     python3 -m pytest test/registered/unit/lk_moe/test_real_slice.py -v
 """
@@ -30,6 +34,7 @@ from sglang.srt.model_loader.real_slice import (
     parse_slice_config,
     record_load_calls,
     remap_layer,
+    slice_stream,
     slice_tensors,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -38,6 +43,15 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 E, L = 2, 4          # experts in the slice, and the checkpoint layer it comes from
+DESCRIPTION = {"layout": "pair-bitmask", "version": 1}
+
+
+class _Cfg:
+    """Only ``hf_quant_config`` is read out of a model config on this path."""
+
+    def __init__(self, description):
+        self.hf_quant_config = {} if description is None else {"paired48_sparse":
+                                                               description}
 
 
 def _save(directory: Path) -> Path:
@@ -68,7 +82,7 @@ def _save(directory: Path) -> Path:
     return path
 
 
-_EXPERT_NAME = re.compile(r"experts\.(\d+)\.w([123])\.")
+_EXPERT_NAME = re.compile(r"experts\.(\d+)\.w([123])\.(.+)$")
 
 
 def _default_weight_loader(param, loaded_weight):
@@ -83,7 +97,7 @@ class _StubModel(torch.nn.Module):
     ids, and the way a truncated config makes out-of-range experts unmatchable:
     sglang builds the expert mapping over num_experts only."""
 
-    def __init__(self, layer=0, num_experts=E):
+    def __init__(self, layer=0, num_experts=E, expert_shape=(4, 8)):
         super().__init__()
         self.num_experts = num_experts
         self.model = torch.nn.Module()
@@ -99,9 +113,9 @@ class _StubModel(torch.nn.Module):
         norm.weight = torch.nn.Parameter(torch.zeros(16))
         experts = torch.nn.Module()
         experts.w13_weight_packed = torch.nn.Parameter(
-            torch.zeros(num_experts, 4, 8), requires_grad=False)
+            torch.zeros(num_experts, *expert_shape), requires_grad=False)
         experts.w2_weight_packed = torch.nn.Parameter(
-            torch.zeros(num_experts, 4, 8), requires_grad=False)
+            torch.zeros(num_experts, *expert_shape), requires_grad=False)
         block = torch.nn.Module()
         block.experts = experts
         self.model.layers[layer].self_attn = attn
@@ -123,14 +137,19 @@ class _StubModel(torch.nn.Module):
         for name, tensor in weights:
             expert = _EXPERT_NAME.search(name)
             if expert is not None:
-                index, which = int(expert.group(1)), "w" + expert.group(2)
+                index, which, suffix = (int(expert.group(1)), "w" + expert.group(2),
+                                        expert.group(3))
                 if index >= self.num_experts:
                     continue          # as make_expert_params_mapping would
-                slot = "w13_weight_packed" if which in ("w1", "w3") else \
-                    "w2_weight_packed"
-                param = params[f"{name[:expert.start()]}experts.{slot}"]
-                getattr(param, "weight_loader", self._expert)(
-                    param, tensor, name, expert_id=index, shard_id=which)
+                # The real mapping is built from the parameters that EXIST, so a name
+                # the experts module does not own (weight_sparse_packed, say) has
+                # nowhere to go and is skipped -- counted as loaded, as sglang does.
+                tail = "w13_" if which in ("w1", "w3") else "w2_"
+                pname = f"{name[:expert.start()]}experts.{tail}{suffix}"
+                if pname not in params:
+                    continue
+                getattr(params[pname], "weight_loader", self._expert)(
+                    params[pname], tensor, name, expert_id=index, shard_id=which)
                 continue
             if name not in params:
                 continue              # sglang counts this as loaded anyway
@@ -235,6 +254,86 @@ class TestCoverage(CustomTestCase):
             self._load(tmp)                      # expert E+3 has nowhere to go
             with self.assertRaisesRegex(ValueError, "matched no parameter"):
                 self._load(tmp, drop="input_layernorm", num_experts=E + 4)
+
+
+class TestSliceOfASparseCheckpoint(CustomTestCase):
+    """The K3 slice this exists for is paired-4:8 SPARSE on disk.
+
+    Two names per projection (``weight_sparse_packed`` and ``weight_sparse_mask``)
+    become the dense one, and the dense name is what the model owns, so the unpack has
+    to be in this path too and not only in the normal loader's. What this file can
+    prove is plumbing, not the bit rule -- that has its own gate in lk_moe: the dense
+    tensor has to arrive at the expert slot it belongs to, and a slice that never went
+    through the unpack has to be refused by name instead of being decoded as noise.
+    """
+
+    ROWS, PACKED = 4, 8      # dense is PACKED * 2 bytes: 4 of every 8 weights survive
+
+    def _sparse(self, directory: Path) -> Path:
+        from safetensors.torch import save_file
+
+        tensors = {f"model.layers.{L}.input_layernorm.weight": torch.ones(16)}
+        self.offsets = {}
+        for e in range(E):
+            for i, which in enumerate(("w1", "w2")):
+                # A mask that keeps pairs 0 and 2 of every group -- the shape of a
+                # real pruner's output, two of the four pair-bits set -- and a code
+                # range that no other tensor in the slice uses, so a slot holding
+                # another expert's bytes is visible without assuming the bit rule.
+                offset = 1 + 32 * (2 * e + i)
+                self.offsets[(e, which)] = offset
+                head = f"model.layers.{L}.block_sparse_moe.experts.{e}.{which}"
+                tensors[f"{head}.weight_sparse_packed"] = (
+                    offset + torch.arange(self.ROWS * self.PACKED) % 4
+                ).to(torch.uint8).reshape(self.ROWS, self.PACKED)
+                tensors[f"{head}.weight_sparse_mask"] = torch.full(
+                    (self.ROWS, self.PACKED // 4), 0b10100101, dtype=torch.uint8)
+        path = directory / "sparse.safetensors"
+        save_file(tensors, str(path))
+        return path
+
+    def _load(self, tmp, declared=True):
+        path = self._sparse(Path(tmp))
+        weights, keys = slice_stream(
+            [path], [L], _Cfg(DESCRIPTION if declared else None))
+        model = _StubModel(expert_shape=(self.ROWS, self.PACKED * 2))
+        seen, restore = record_load_calls(model)
+        try:
+            model.load_weights(weights)
+        finally:
+            restore()
+        check_slice_coverage(keys, seen, E)
+        return model
+
+    def test_a_sparse_slice_reaches_the_dense_parameters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = self._load(tmp)
+            params = dict(model.named_parameters())
+            for e in range(E):
+                for slot, which in (("w13_weight_packed", "w1"),
+                                    ("w2_weight_packed", "w2")):
+                    rows = params[f"model.layers.0.block_sparse_moe.experts."
+                                  f"{slot}"][e]
+                    got = {int(v) for v in rows.unique().tolist()} - {0}
+                    lo = self.offsets[(e, which)]
+                    self.assertTrue(got, f"{slot} expert {e}: kept the dummy fill")
+                    self.assertTrue(got <= set(range(lo, lo + 4)),
+                                    f"{slot} expert {e}: holds bytes from another "
+                                    "expert's tensor")
+                    self.assertEqual(int((rows != 0).sum()), self.ROWS * self.PACKED,
+                                     f"{slot} expert {e}: not 4 of every 8 weights")
+                    self.assertEqual(tuple(rows.shape),
+                                     (self.ROWS, self.PACKED * 2),
+                                     f"{slot}: the dense tensor is not twice the "
+                                     f"sparse one, so 4:8 did not happen")
+
+    def test_a_sparse_slice_without_the_unpack_is_refused(self):
+        """The control: the same shard, a config that does not declare the format. The
+        names it carries belong to no parameter, so this must stop rather than hand
+        the experts bytes that decode as plausible noise."""
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(
+                ValueError, "weight_sparse_packed"):
+            self._load(tmp, declared=False)
 
 
 if __name__ == "__main__":

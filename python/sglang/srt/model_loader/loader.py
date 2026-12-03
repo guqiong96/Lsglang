@@ -53,7 +53,7 @@ from sglang.srt.model_loader.real_slice import (
     check_slice_coverage,
     parse_slice_config,
     record_load_calls,
-    slice_tensors,
+    slice_stream,
 )
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -1589,7 +1589,10 @@ class DummyModelLoader(BaseModelLoader):
 
     def _load_real_slice(self, model: nn.Module, model_config: ModelConfig) -> None:
         files, layers = self.real_slice
-        weights, keys = slice_tensors(files, layers)
+        # Layer filter, renumbering and the paired-4:8 unpack are one chain (see
+        # real_slice.slice_stream), and the coverage fingerprints come out of its far
+        # end: a K3 slice is sparse on disk and dense by the time the model sees it.
+        weights, keys = slice_stream(files, layers, model_config)
         seen, restore = record_load_calls(model)
         try:
             model.load_weights(weights)
