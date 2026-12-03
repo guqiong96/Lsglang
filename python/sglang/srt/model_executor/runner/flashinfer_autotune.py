@@ -54,6 +54,61 @@ logger = logging.getLogger(__name__)
 
 FLASHINFER_AUTOTUNE_WORKAROUND_SKIPS = frozenset()
 
+# ModelRunner attribute set once the TP ranks fail to agree on a tuning plan.
+_PLAN_DESYNC_ATTR = "_flashinfer_autotune_plan_desync"
+
+
+def _tuning_group_error_types() -> tuple:
+    """flashinfer's group-agreement error class, looked up lazily.
+
+    It is private (``autotuner._TuningGroupError``), so import it by name and
+    degrade to "catches nothing" on a flashinfer that has no such class.
+    """
+    try:
+        from flashinfer.autotuner import autotuner as _autotuner
+    except ImportError:  # pragma: no cover - flashinfer is a hard dependency here
+        return ()
+    error = getattr(_autotuner, "_TuningGroupError", None)
+    return (error,) if isinstance(error, type) else ()
+
+
+def autotune_plan_desync_found(model_runner) -> bool:
+    """Whether a plan disagreement already ended tuning for this process."""
+    return bool(getattr(model_runner, _PLAN_DESYNC_ATTR, False))
+
+
+def _note_autotune_plan_desync(model_runner, exc: BaseException) -> None:
+    """Record a group-agreement failure and say what the server does next.
+
+    The check that raises is itself collective: every rank takes part in the
+    reduction and every rank sees the disagreement, so all of them abort the
+    same pass at the same point and stay in lockstep. That is what makes it
+    safe to degrade here, unlike an error one rank hits on its own (see the
+    OutOfMemoryError handling in maybe_flashinfer_autotune_extend).
+
+    A candidate list can legitimately differ between processes: the cuBLASLt
+    fp8 GEMM tactics ARE the serialized ``cublasLtMatmulAlgo_t`` (8 uint64
+    words), and measured on SM120, some word carries bits that vary per process
+    while describing the same algorithm (four fresh processes, four values; all
+    candidates computed bit-identical output). A comparison of such a list
+    across ranks is a coin flip, so it must not decide whether the server
+    starts.
+    """
+    if autotune_plan_desync_found(model_runner):
+        return
+    setattr(model_runner, _PLAN_DESYNC_ATTR, True)
+    logger.warning(
+        "FlashInfer autotune aborted: the TP ranks did not agree on a tuning "
+        "plan (%s: %s). Continuing UNTUNED, which is the backend's own "
+        "heuristic -- the same kernels that run before tuning finishes. The "
+        "remaining autotune passes are skipped, since they would fail the same "
+        "way. To keep tuning for the ops that need it, name the offending op "
+        "in --flashinfer-autotune-skip-ops (here the op is the one in the "
+        "message's phase tuple), or upgrade flashinfer.",
+        type(exc).__name__,
+        str(exc)[:300],
+    )
+
 
 def get_flashinfer_autotune_skip_ops() -> set[str]:
     skip_ops = set(get_exec().kernel.flashinfer_autotune_skip_ops or ())
@@ -107,6 +162,10 @@ def should_run_flashinfer_autotune(
 ) -> bool:
     """Check if flashinfer autotune should be run."""
     mr = model_runner
+    if autotune_plan_desync_found(mr):
+        # A previous pass already showed the ranks cannot agree; do not pay
+        # for another dummy forward to find that out again.
+        return False
     if mr.device != "cuda":
         return False
     if get_parallel().enable_kv_cache_sharding:
@@ -544,6 +603,12 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     from sglang.srt.layers.logits_processor import autotune_dummy_run_mode
 
     mr = model_runner
+    if autotune_plan_desync_found(mr):
+        # No tuning contexts after a plan disagreement: entering one loads and
+        # saves the tactic cache, which is collective, and a pass that cannot
+        # agree on candidates has nothing left to contribute.
+        yield
+        return
     if uses_flashinfer_managed_autotune_cache():
         tuning = _managed_cache_autotune()
     else:
@@ -693,8 +758,18 @@ def run_flashinfer_autotune_forward(
     model_runner: ModelRunner, forward_fn: Callable[[], None], *, run_lm_head: bool
 ) -> None:
     """Run flashinfer autotune forward."""
-    with flashinfer_autotune_context(model_runner, run_lm_head=run_lm_head):
-        forward_fn()
+    if autotune_plan_desync_found(model_runner):
+        return
+    try:
+        with flashinfer_autotune_context(model_runner, run_lm_head=run_lm_head):
+            forward_fn()
+    except _tuning_group_error_types() as exc:
+        # Ranks disagree about the candidate list. Every rank takes part in
+        # that check and every rank sees the disagreement, so all of them are
+        # here at the same point: continuing untuned keeps them in lockstep,
+        # while re-raising would only turn a lost optimization into a dead
+        # server (see _note_autotune_plan_desync).
+        _note_autotune_plan_desync(model_runner, exc)
 
 
 def maybe_flashinfer_autotune_speculative_draft(
@@ -754,6 +829,10 @@ def maybe_flashinfer_autotune_extend(
     covers the widest verify-row bucket.
     """
     mr = runner.model_runner
+    if autotune_plan_desync_found(mr):
+        # Before allocating the ceiling-shaped dummy buffers: this pass cannot
+        # tune anything now, and the buffers are the largest in the process.
+        return
     # Prefer the per-rank scheduler buffer while preserving the legacy ceiling
     # when chunked prefill is disabled.
     num_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
