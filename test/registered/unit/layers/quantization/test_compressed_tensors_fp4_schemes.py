@@ -31,6 +31,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsWNA16,
 )
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a16_nvfp4_moe import (
+    _marlin_global_scales,
     _name_scales_per_kernel_group,
 )
 from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
@@ -202,6 +203,12 @@ def _moe_layer(scheme, is_gated=True):
         params_dtype=torch.bfloat16,
         weight_loader=_noop_loader,
     )
+    # create_weights registers torch.empty, so until a test fills them the global
+    # scales are allocator history -- and a finite-value check would then depend on
+    # whatever the previous test left in the page.
+    for name in ("w13_weight_global_scale", "w2_weight_global_scale"):
+        if hasattr(layer, name):
+            getattr(layer, name).data.fill_(2.0)
     return layer
 
 
@@ -256,16 +263,85 @@ class TestWeightOnlyFp4WeightCreation(CustomTestCase):
                 if has_global:
                     self.assertEqual(layer.w13_weight_global_scale.shape, (8, 1))
 
-    def test_mismatched_gate_up_global_scales_are_rejected(self):
-        """Marlin takes one NVFP4 w13 global scale per expert, so differing gate
-        and up scales must fail at load rather than change the up weights."""
+    def test_gate_up_global_scales_fold_onto_the_second_gemm(self):
+        """Marlin applies one w13 global scale per expert; a checkpoint that quantized
+        gate_proj and up_proj separately has two. The ratio has to end up on w2's
+        scale, in the scale domain (the checkpoint's is a divisor)."""
+        layer = _moe_layer(CompressedTensorsW4A16Nvfp4MoE())
+        layer.w13_weight_global_scale.data.fill_(2.0)
+        layer.w13_weight_global_scale.data[3, 1] = 4.0   # expert 3: up is half as wide
+        layer.w2_weight_global_scale.data.fill_(2.0)
+        w13, w2 = _marlin_global_scales(layer)
+        self.assertTrue(torch.equal(w13, torch.full((8,), 0.5, dtype=torch.float32)))
+        self.assertAlmostEqual(float(w2[3]), 0.25, places=6,
+                               msg="the ratio did not ride on w2")
+        self.assertAlmostEqual(float(w2[0]), 0.5, places=6,
+                               msg="an expert whose halves agree was changed")
+
+
+class TestGateUpFoldIsExact(CustomTestCase):
+    """The claim behind the fold, on arithmetic rather than on a kernel.
+
+    Scaling the up half by the GATE scale leaves silu(gate) * up short by the per-expert
+    constant s_up / s_gate; the next thing that touches it is a linear map, so the
+    constant can be paid at the output instead. The control pays it before the silu
+    instead, where it is no longer a scalar multiple of anything -- same numbers, wrong.
+    """
+
+    T, K, I, H = 6, 32, 8, 16
+
+    def _parts(self):
+        g = torch.Generator().manual_seed(5)
+        return (torch.randn(self.T, self.K, generator=g),
+                torch.randn(self.I, self.K, generator=g),
+                torch.randn(self.I, self.K, generator=g),
+                torch.randn(self.H, self.I, generator=g))
+
+    @staticmethod
+    def _math(x, w_gate, w_up, w2, gs_gate, gs_up, gs2):
+        """One expert's forward, with the global scales applied as the arguments say."""
+        y_gate = (x @ w_gate.T) * gs_gate
+        y_up = (x @ w_up.T) * gs_up
+        return (torch.nn.functional.silu(y_gate) * y_up) @ w2.T * gs2
+
+    def test_paying_the_ratio_after_the_multiplication_is_the_truth(self):
+        x, w_gate, w_up, w2 = self._parts()
+        s_gate, s_up, s2 = 0.7, 1.9, 0.31
+        truth = self._math(x, w_gate, w_up, w2, s_gate, s_up, s2)
+        folded = self._math(x, w_gate, w_up, w2, s_gate, s_gate, s2 * s_up / s_gate)
+        rel = float(((truth - folded).abs() / truth.abs().clamp_min(1e-9)).max())
+        self.assertLess(rel, 1e-5,
+                        f"the fold drifts by {rel:g}, so it is an approximation and the "
+                        "scheme must refuse instead")
+
+    def test_paying_it_before_the_silu_is_not_the_same_thing(self):
+        x, w_gate, w_up, w2 = self._parts()
+        s_gate, s_up, s2 = 0.7, 1.9, 0.31
+        truth = self._math(x, w_gate, w_up, w2, s_gate, s_up, s2)
+        wrong = self._math(x, w_gate, w_up, w2, s_up, s_up, s2 * s_gate / s_up)
+        rel = float(((truth - wrong).abs() / truth.abs().clamp_min(1e-9)).max())
+        self.assertGreater(rel, 1e-2,
+                           f"the control drifts by {rel:g}, no more than the fold does, "
+                           "so the test above proves nothing about where the ratio "
+                           "belongs")
+
+    def test_a_three_way_fusion_still_refuses(self):
+        """gate/up is two halves and one ratio; a third has nowhere to be paid."""
         scheme = CompressedTensorsW4A16Nvfp4MoE()
         layer = _moe_layer(scheme)
+        layer.w13_weight_global_scale.data = torch.tensor(
+            [[2.0, 2.0, 4.0]]).expand(8, 3).contiguous()
+        with self.assertRaisesRegex(ValueError, "gate/up pair"):
+            _marlin_global_scales(layer)
+
+    def test_a_global_scale_that_inverts_to_nothing_refuses(self):
+        """The checkpoint stores 1/scale, so a zero there means an infinite scale --
+        and a scale of zero on the other side. Either leaves no ratio to carry."""
+        layer = _moe_layer(CompressedTensorsW4A16Nvfp4MoE())
         layer.w13_weight_global_scale.data.fill_(2.0)
-        layer.w13_weight_global_scale.data[3, 1] = 4.0
-        layer.w2_weight_global_scale.data.fill_(2.0)
-        with self.assertRaisesRegex(ValueError, r"experts \[3\] differ"):
-            scheme.process_weights_after_loading(layer)
+        layer.w13_weight_global_scale.data[1] = torch.tensor([0.0, 3.0])
+        with self.assertRaisesRegex(ValueError, "not finite"):
+            _marlin_global_scales(layer)
 
 
 class TestNvfp4WideGroupSelection(CustomTestCase):

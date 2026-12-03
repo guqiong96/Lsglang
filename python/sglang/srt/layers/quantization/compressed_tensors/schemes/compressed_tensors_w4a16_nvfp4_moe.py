@@ -202,33 +202,10 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
         )
         delattr(layer, "w2_weight_packed")
 
-        # Marlin takes one w13 global scale per expert. Collapsing gate/up to the
-        # gate scale while keeping the up group scales would silently change the
-        # dequantized up weights, so mismatched scales are rejected rather than
-        # approximated. llm-compressor fuses these global scales when exporting.
-        w13_global_scale = layer.w13_weight_global_scale.data
-        if w13_global_scale.dim() > 1:
-            mismatched = (w13_global_scale != w13_global_scale[:, :1]).any(dim=1)
-            if mismatched.any():
-                experts = mismatched.nonzero().flatten().tolist()
-                raise ValueError(
-                    "NVFP4 weight-only MoE requires the gate and up projections "
-                    "of each expert to share one weight_global_scale; experts "
-                    f"{experts[:8]}{'...' if len(experts) > 8 else ''} differ. "
-                    "Re-export the checkpoint with fused global scales."
-                )
-            w13_global_scale = w13_global_scale[:, 0]
-        # compressed-tensors stores the global scale as a divisor (1/scale),
-        # while Marlin's weight_scale_2 is the scale itself. Skipping the
-        # inversion overflows the bf16 bias multiply to inf, zeroing all logits.
-        layer.w13_weight_scale_2 = torch.nn.Parameter(
-            (1 / w13_global_scale).contiguous(), requires_grad=False
-        )
+        w13_scale, w2_scale = _marlin_global_scales(layer)
+        layer.w13_weight_scale_2 = torch.nn.Parameter(w13_scale, requires_grad=False)
         delattr(layer, "w13_weight_global_scale")
-
-        layer.w2_weight_scale_2 = torch.nn.Parameter(
-            (1 / layer.w2_weight_global_scale.data).contiguous(), requires_grad=False
-        )
+        layer.w2_weight_scale_2 = torch.nn.Parameter(w2_scale, requires_grad=False)
         delattr(layer, "w2_weight_global_scale")
 
         # check_moe_marlin_supports_layer is deliberately not called: its
@@ -287,6 +264,59 @@ class CompressedTensorsW4A16Nvfp4MoE(CompressedTensorsMoEScheme):
             global_num_experts=global_num_experts,
         )
         return self.runner.run(dispatch_output, quant_info)
+
+
+def _marlin_global_scales(layer):
+    """(w13, w2) global scales in the domain Marlin reads, one fp32 row per expert.
+
+    compressed-tensors stores a global scale as a DIVISOR (1/scale) while Marlin's
+    weight_scale_2 is the scale itself; the inversion happens here so everything below
+    it is in one domain. Skipping the inversion overflows the bf16 bias multiply to inf,
+    zeroing all logits.
+
+    A checkpoint that quantized gate_proj and up_proj separately stores TWO w13 scales
+    per expert, and Marlin applies one. Using the gate scale for both halves leaves the
+    intermediate silu(gate) * up short by the per-expert constant s_up / s_gate, and the
+    next thing that touches it is the linear w2 GEMM, which commutes with a scalar -- so
+    the ratio rides on w2's scale and nothing is approximated. This is the rule
+    _sm12x_global_scales (modelopt_quant.py) already ships for the SM12x kernel. What
+    cannot be folded is a fused projection whose halves feed something NONLINEAR
+    afterwards (a linear layer's q/k/v), so that case still refuses.
+    """
+    w13 = 1 / layer.w13_weight_global_scale.data.to(torch.float32)
+    w2 = 1 / layer.w2_weight_global_scale.data.to(torch.float32)
+    # A stored divisor of zero inverts to an infinite scale and a stored infinity to a
+    # zero scale, and either would leave the fold without a ratio to carry; refuse
+    # rather than let it become a silent zero in the output.
+    if not (torch.isfinite(w13).all() and torch.isfinite(w2).all()):
+        raise ValueError(
+            "NVFP4 weight-only MoE: a weight_global_scale is not finite once the "
+            "checkpoint's divisor is inverted, so no scale can be derived from it.")
+    if w13.dim() > 1:
+        if w13.shape[-1] == 1:
+            # A non-gated expert set has one shard, so there is no ratio to carry.
+            w13 = w13[:, 0]
+        elif w13.shape[-1] != 2:
+            raise ValueError(
+                "NVFP4 weight-only MoE can only fold a gate/up pair onto the second "
+                f"GEMM's scale, got {w13.shape[-1]} scales per expert.")
+        else:
+            gate, up = w13[:, 0], w13[:, 1]
+            ratio = up / gate
+            if not torch.isfinite(ratio).all():
+                raise ValueError(
+                    "NVFP4 weight-only MoE cannot fold the gate/up global scales: the "
+                    "ratio is not finite, so no second-GEMM scale carries it.")
+            if not torch.equal(ratio, torch.ones_like(ratio)):
+                logger.info_once(
+                    "NVFP4 weight-only MoE: this checkpoint stores separate gate and up "
+                    "global scales, so their ratio (max deviation %.3g) rides on the w2 "
+                    "global scale. Exact, not an approximation: the up half is off by a "
+                    "per-expert constant and w2 is linear.",
+                    float((ratio - 1).abs().max()),
+                )
+            w13, w2 = gate, w2 * ratio
+    return w13.contiguous(), w2.contiguous()
 
 
 def _name_scales_per_kernel_group(
