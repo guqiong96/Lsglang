@@ -371,6 +371,7 @@ Machine-level notes:
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 | **991 t/s** | **863 t/s** | **919 t/s** | 24-25 t/s | — | [plain](launch/sglang_serve_glm53_tp2_3090.sh) |
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 + 5060Ti x2 (TP4) | **825 t/s** | — | **818 t/s** | 27-29 t/s | — | [plain](launch/sglang_serve_glm53_tp4_3090.sh) |
 | [Gemma-4-26B-A4B-NVFP4](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4) | 5060Ti x2 | — | — | — | 80-82 t/s | — | [plain](launch/sglang_serve_gemma4_tp2_5060ti.sh) |
+| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | 5060Ti x2 | — | — | — | — | — | [PLE in RAM](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti.sh) · [PLE on NVMe](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti_nvme.sh) |
 
 Read as **median-peak**. **Prefill** = client wall time of one request of that input
 length (the 256K column is a ~250K-token prompt). **Decode / Spec. decode** = the first
