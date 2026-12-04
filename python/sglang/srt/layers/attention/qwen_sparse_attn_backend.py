@@ -69,7 +69,6 @@ from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_spec, get_stream
-from sglang.srt.environ import envs
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -2229,8 +2228,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices: torch.Tensor,
         trtllm_decode,
         new_kv=None,
-        source: Optional[QSAKVGatherSource] = None,
         kv_scales=None,
+        source: Optional[QSAKVGatherSource] = None,
     ) -> torch.Tensor:
         """Pack selected KV at page-aligned row strides for FlashInfer's paged decode,
         driven by a static arange block table and the per-row valid counts."""
@@ -2300,28 +2299,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 device,
                 in_graph=metadata.is_cuda_graph,
             )
-        num_kv_heads = k_buffer.shape[1]
-        head_dim = k_buffer.shape[2] * (1 if kv_scales is None else 2)
-        native_fp4 = (
-            kv_scales is not None
-            and is_sm100_supported()
-            and _native_fp4_sparse_decode()
-        )
-        row_requests = metadata.row_req_pool_indices
-        if row_requests is None:
-            row_requests = forward_batch.req_pool_indices
-        scratch_rows = max(capacity_rows, batch) * stride
-        if native_fp4:
-            packed_k, packed_v = self._get_fa2_scratch(
-                scratch_rows, num_kv_heads, head_dim // 2, torch.uint8, device
-            )
-            packed_k_scales, packed_v_scales = self._get_fa2_scratch(
-                scratch_rows, num_kv_heads, head_dim // 16, torch.uint8, device
-            )
-        else:
-            packed_k, packed_v = self._get_fa2_scratch(
-                scratch_rows, num_kv_heads, head_dim, packed_dtype, device
-            )
         if native_fp4:
             assert new_kv is None
             query = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=device)
@@ -2330,7 +2307,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 v_buffer,
                 kv_scales[0],
                 kv_scales[1],
-        slot_table,
+                slot_table,
                 row_requests,
                 topk_indices,
                 sequence_lens,
@@ -2375,9 +2352,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         else:
             qwen_sparse_valid_counts_triton(
                 sequence_lens, topk_indices, valid_counts, batch, topk
-            )
-            slot_table, row_requests = self._gather_tables(
-                forward_batch=forward_batch, metadata=metadata, source=source
             )
             qwen_sparse_kv_extraction_compact_triton(
                 k_buffer,
@@ -2427,12 +2401,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         from flashinfer.utils import get_trtllm_gen_multi_ctas_kv_counter_bytes
 
         # One numeric point for every batch width, or none of them: see
-        # _pad_trtllm_rows. The record ring blamed the first full-attention layer
-        # of the long request's step 0, and this kernel runs in those layers only.
-        query = q.contiguous()
+        # _pad_trtllm_rows and SGLANG_QSA_TRTLLM_MIN_ROWS.
         rows, query, tables, counts = _pad_trtllm_rows(
-            query, block_tables, valid_counts, page,
-            envs.SGLANG_QSA_TRTLLM_MIN_ROWS.get())
+            query,
+            block_tables,
+            valid_counts,
+            page,
+            envs.SGLANG_QSA_TRTLLM_MIN_ROWS.get(),
+        )
         key = (rows, query.shape[1], device)
         if key not in self._trtllm_counters:
             size = get_trtllm_gen_multi_ctas_kv_counter_bytes(
@@ -2815,15 +2791,13 @@ class QwenSparseMultiStepDraftBackend:
                 )
             except KeyError:
                 continue
-            buffers, req_to_token, row_stride, max_pages, ratio, full_page = args
+            # Spelled as a head and a tail: the tuple's shape belongs to
+            # graph_metadata alone, and a second place that names its items drifts.
+            buffers, *rest = args
             launch_draft_graph_metadata(
                 (
                     tuple(tuple(buffer.clone() for buffer in group) for group in buffers),
-                    req_to_token,
-                    row_stride,
-                    max_pages,
-                    ratio,
-                    full_page,
+                    *rest,
                 ),
                 torch.zeros(bs, dtype=torch.int64, device=device),
                 torch.zeros(bs, dtype=torch.int64, device=device),
