@@ -17,6 +17,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -45,6 +46,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
+    qwen_sparse_fp4_kv_gather_paged_triton,
     qwen_sparse_kv_extraction_compact_triton,
     qwen_sparse_valid_counts_triton,
     sparse_gqa_fwd_interface_triton,
@@ -58,6 +60,9 @@ from sglang.srt.layers.cp.utils import (
     cp_materialize_global_token_order,
     get_cp_strategy,
     is_cp_active,
+)
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    FP4E4M3Block16KVCacheMethod,
 )
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
@@ -198,6 +203,11 @@ def _resolve_trtllm_sparse_decode():
 
 
 @lru_cache(maxsize=1)
+def _native_fp4_sparse_decode():
+    return envs.SGLANG_QSA_FP4_KV_NATIVE_DECODE.get()
+
+
+@lru_cache(maxsize=1)
 def _resolve_flydsl_sparse_decode():
     """The fused gfx950 FlyDSL decode module, or None when off or unavailable."""
     if not (envs.SGLANG_USE_AITER.get() and is_gfx95_supported()):
@@ -213,14 +223,9 @@ def _resolve_flydsl_sparse_decode():
     return qsa_flydsl
 
 
-@lru_cache(maxsize=1)
-def _resolve_flash_attn_varlen_func():
-    from sglang.srt.utils import is_hip, is_sm121
+def _resolve_default_flash_attn_varlen_func():
+    from sglang.srt.utils import is_hip
 
-    if is_sm121():
-        from sglang.kernels.ops.attention import qwen38_qsa_sm121_varlen
-
-        return qwen38_qsa_sm121_varlen
     if is_hip():
         # ROCm ships neither flash_attn (FA2) nor the FA4 CuTe kernels; aiter provides an
         # FA2-compatible varlen kernel (CK) with the same call signature. Fall
@@ -259,6 +264,43 @@ def _resolve_flash_attn_varlen_func():
             "QSA decode requires flash_attn (FA2), the vendored FA4 CuTe kernels, "
             "or aiter (ROCm) for its packed varlen fallback."
         ) from exc
+
+
+@lru_cache(maxsize=1)
+def _resolve_flash_attn_varlen_func():
+    from sglang.srt.utils import is_sm121
+
+    if is_sm121():
+        from sglang.kernels.ops.attention import (
+            can_use_kda_qwen38_qsa_sm121,
+            qwen38_qsa_sm121_varlen,
+        )
+
+        fallback = None
+
+        def sm121_varlen_func(*args, **kwargs):
+            nonlocal fallback
+            q = kwargs["q"] if "q" in kwargs else args[0]
+            k = kwargs["k"] if "k" in kwargs else args[1]
+            v = kwargs["v"] if "v" in kwargs else args[2]
+            cu_seqlens_q = (
+                kwargs["cu_seqlens_q"] if "cu_seqlens_q" in kwargs else args[3]
+            )
+            cu_seqlens_k = (
+                kwargs["cu_seqlens_k"] if "cu_seqlens_k" in kwargs else args[4]
+            )
+            max_seqlen_q = kwargs.get("max_seqlen_q", 1)
+            max_seqlen_k = kwargs.get("max_seqlen_k", 0)
+            if max_seqlen_q == 1 and can_use_kda_qwen38_qsa_sm121(
+                q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
+            ):
+                return qwen38_qsa_sm121_varlen(*args, **kwargs)
+            if fallback is None:
+                fallback = _resolve_default_flash_attn_varlen_func()
+            return fallback(*args, **kwargs)
+
+        return sm121_varlen_func
+    return _resolve_default_flash_attn_varlen_func()
 
 
 def _gather_cp_kv(
@@ -375,7 +417,7 @@ class QSAPoolView(msgspec.Struct, frozen=True):
     v: Tuple[torch.Tensor, ...]
     compressed_k: Tuple[torch.Tensor, ...]  # slot = token slot // compress_ratio
     key_state: Tuple[torch.Tensor, ...]  # pending raw-key ring
-    rope_positions: torch.Tensor  # [request slots * ratio, 3] of the pending keys
+    rope_positions: torch.Tensor  # [request slots * ring, 3] of the pending keys
     compress_ratio: int
     compressed_page_size: int
     token_topk: int
@@ -462,20 +504,26 @@ class QwenSparseAttnBackend(AttentionBackend):
         return forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2()
 
     def _require_chain_speculation(self, forward_mode, spec_info) -> None:
-        if forward_mode is None or not forward_mode.is_target_verify():
+        if forward_mode is None:
             return
-        if int(getattr(spec_info, "topk", 1) or 1) != 1:
+        if forward_mode.is_target_verify():
+            if int(getattr(spec_info, "topk", 1) or 1) != 1:
+                raise NotImplementedError(
+                    "Qwen QSA target verification supports only speculative_eagle_topk=1"
+                )
+            rows = int(getattr(spec_info, "draft_token_num", 0) or 0)
+        elif forward_mode.is_draft_extend_v2():
+            rows = int(getattr(spec_info, "num_tokens_per_req", 0) or 0)
+        else:
+            return
+        ring_size = self.token_to_kv_pool.qsa_ring_size
+        # Ring must fit max uncompressed tokens (compress_ratio - 1) + draft rows.
+        if self.compress_ratio + rows - 1 > ring_size:
             raise NotImplementedError(
-                "Qwen QSA target verification supports only speculative_eagle_topk=1"
-            )
-        draft_tokens = int(getattr(spec_info, "draft_token_num", 0) or 0)
-        if draft_tokens > self.compress_ratio:
-            # The pending-group ring keys state by position % ratio; a verify
-            # window wider than the ratio would collide within one forward.
-            raise NotImplementedError(
-                "Qwen QSA requires speculative_num_draft_tokens <= the QSA "
-                f"compress ratio ({self.compress_ratio}): the pending "
-                f"index-key ring holds one group; got {draft_tokens}"
+                f"Qwen QSA {forward_mode.name} of {rows} rows per request needs "
+                "a pending index-key ring of at least "
+                f"{self.compress_ratio + rows - 1} slots, but it has {ring_size} "
+                "(sized at startup from --speculative-num-draft-tokens)"
             )
 
     @staticmethod
@@ -925,6 +973,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lengths=sequence_lengths,
                 logical_positions=ring_logical_positions,
                 compress_ratio=self.compress_ratio,
+                ring_size=self.token_to_kv_pool.qsa_ring_size,
                 is_extend=group_member_rows is not None,
             )
             if write_locs.numel():
@@ -943,6 +992,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                         group_end_positions=group_positions.long(),
                         sequence_ids=group_sequence_ids.long(),
                         compress_ratio=self.compress_ratio,
+                        ring_size=self.token_to_kv_pool.qsa_ring_size,
                     )
         indexer_metadata = QSAIndexerMetadata(
             sequence_lengths=sequence_lengths,
@@ -1142,7 +1192,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_mode,
         spec_info,
     ) -> None:
-        self._require_chain_speculation(forward_mode, spec_info)
         if self.token_to_kv_pool is None:
             self.token_to_kv_pool = getattr(self.runner, "token_to_kv_pool", None)
             self._kv_offload = self._kv_offload_of(self.token_to_kv_pool)
@@ -1155,6 +1204,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.req_to_token_pool = req_pool
         if self._graph_seq_lens is None or self.token_to_kv_pool is None:
             raise RuntimeError("QSA CUDA graph state is not initialized")
+        self._require_chain_speculation(forward_mode, spec_info)
         offload = self._kv_offload
         if offload is not None:
             if not offload.graph_safe:
@@ -1431,6 +1481,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 sequence_lengths=metadata.sequence_lengths,
                 logical_positions=current_positions,
                 compress_ratio=ratio,
+                ring_size=pool.qsa_ring_size,
                 is_extend=False,
             )
         )
@@ -1440,6 +1491,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 group_end_positions=current_positions,
                 sequence_ids=metadata.token_to_batch_idx.long(),
                 compress_ratio=ratio,
+                ring_size=pool.qsa_ring_size,
             ).to(torch.int32)
         )
 
@@ -1688,6 +1740,23 @@ class QwenSparseAttnBackend(AttentionBackend):
             and storage.dtype in (torch.bfloat16, torch.float8_e4m3fn)
         )
 
+    def _reject_fp4_kv_with_offload(self, layer_id) -> None:
+        if self._fp4_kv(layer_id) is not None:
+            raise RuntimeError(
+                "The torch QSA K/V offload resolve reads the uncompressed cache, so "
+                "it cannot serve FP4 compressed KV. Drop the K/V offload or the "
+                "fp4_e4m3_block16 kv cache dtype."
+            )
+
+    def _fp4_kv(self, layer_id):
+        kv = self.token_to_kv_pool.layer_router.read(layer_id)
+        if not isinstance(
+            getattr(kv.view, "quant_method", None), FP4E4M3Block16KVCacheMethod
+        ):
+            return None
+        k, v, k_scales, v_scales = kv.view.get_raw_kv_buffer(kv.view_layer_id)
+        return k, v, (k_scales.view(torch.uint8), v_scales.view(torch.uint8))
+
     def _can_defer_block_expansion(self, forward_mode):
         return (
             self._fused_kv_pool_eligible
@@ -1746,6 +1815,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             or q.shape[0] != rows
         ):
             return None
+        if self._fp4_kv(layer.layer_id) is not None:
+            # fused_kv_prepare reads the cache as values and takes no scale
+            # tensors, so packed FP4 codes have no place in it.
+            return None
         kc = pool.layer_router.read(layer.layer_id).key()
         vc = pool.layer_router.read(layer.layer_id).value()
         if (
@@ -1782,7 +1855,30 @@ class QwenSparseAttnBackend(AttentionBackend):
             new_kv=(k, v, loc, width),
         )
 
+    @staticmethod
+    def _finish_output(output, dtype, output_gate):
+        if output_gate is None:
+            return output.to(dtype)
+        return fused_sigmoid_mul(output, output_gate, inplace=output.dtype == dtype)
+
     def forward_extend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer,
+        forward_batch,
+        save_kv_cache: bool = True,
+        topk_indices: Optional[torch.Tensor] = None,
+        output_gate: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        output = self._forward_extend(
+            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
+        )
+        return self._finish_output(output, q.dtype, output_gate)
+
+    def _forward_extend(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
@@ -1853,7 +1949,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
             (1, 0),
         ).contiguous()
-        if not any(prefix_lens):
+        fp4_kv = self._fp4_kv(layer.layer_id)
+        if fp4_kv is not None and not save_kv_cache:
+            raise NotImplementedError("FP4 QSA KV is read back from the cache")
+        if not any(prefix_lens) and fp4_kv is None:
             output = sparse_gqa_fwd_interface_triton(
                 q.contiguous(),
                 k[:num_valid_rows].contiguous(),
@@ -1872,6 +1971,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
         if self._kv_offload is not None:
+            self._reject_fp4_kv_with_offload(layer.layer_id)
             packed_k, packed_v = gather_offloaded_context(
                 backend=self,
                 layer=layer,
@@ -1882,6 +1982,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 output_dtype=q.dtype,
             )
         else:
+            if fp4_kv is None:
+                k_cache = pool.layer_router.read(layer.layer_id).key()
+                v_cache = pool.layer_router.read(layer.layer_id).value()
+                kv_scales = (None, None)
+            else:
+                k_cache, v_cache, kv_scales = fp4_kv
             req_to_token = self.req_to_token_pool.req_to_token
             req_indices = forward_batch.req_pool_indices
             if self._kv_shard_pool is not None:
@@ -1891,14 +1997,16 @@ class QwenSparseAttnBackend(AttentionBackend):
                     req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
                 )
             packed_k, packed_v = pack_qsa_prefill_kv(
-                k=pool.layer_router.read(layer.layer_id).key(),
-                v=pool.layer_router.read(layer.layer_id).value(),
+                k=k_cache,
+                v=v_cache,
                 req_to_token=req_to_token,
                 req_indices=req_indices,
                 cu_k=cu_seqlens_k,
                 total_k=sum(sequence_lens),
                 max_k=max(sequence_lens, default=1),
                 output_dtype=q.dtype,
+                k_scales=kv_scales[0],
+                v_scales=kv_scales[1],
             )
         output = sparse_gqa_fwd_interface_triton_ck(
             q.contiguous(),
@@ -2122,6 +2230,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         trtllm_decode,
         new_kv=None,
         source: Optional[QSAKVGatherSource] = None,
+        kv_scales=None,
     ) -> torch.Tensor:
         """Pack selected KV at page-aligned row strides for FlashInfer's paged decode,
         driven by a static arange block table and the per-row valid counts."""
@@ -2154,19 +2263,91 @@ class QwenSparseAttnBackend(AttentionBackend):
             if k_buffer.dtype == torch.float8_e4m3fn and is_sm100_supported()
             else q.dtype
         )
-        packed_k, packed_v = self._get_fa2_scratch(
-            max(capacity_rows, batch) * stride,
-            k_buffer.shape[1],
-            k_buffer.shape[2],
-            packed_dtype,
-            k_buffer.device,
-            in_graph=metadata.is_cuda_graph,
+        num_kv_heads = k_buffer.shape[1]
+        head_dim = k_buffer.shape[2] * (1 if kv_scales is None else 2)
+        native_fp4 = (
+            kv_scales is not None
+            and is_sm100_supported()
+            and _native_fp4_sparse_decode()
         )
-        if new_kv is not None:
-            k, v, loc, width = new_kv
-            slot_table, row_requests = self._gather_tables(
-                forward_batch=forward_batch, metadata=metadata, source=source
+        slot_table, row_requests = self._gather_tables(
+            forward_batch=forward_batch, metadata=metadata, source=source
+        )
+        scratch_rows = max(capacity_rows, batch) * stride
+        if native_fp4:
+            packed_k, packed_v = self._get_fa2_scratch(
+                scratch_rows,
+                num_kv_heads,
+                head_dim // 2,
+                torch.uint8,
+                device,
+                in_graph=metadata.is_cuda_graph,
             )
+            packed_k_scales, packed_v_scales = self._get_fa2_scratch(
+                scratch_rows,
+                num_kv_heads,
+                head_dim // 16,
+                torch.uint8,
+                device,
+                in_graph=metadata.is_cuda_graph,
+            )
+        else:
+            packed_k, packed_v = self._get_fa2_scratch(
+                scratch_rows,
+                num_kv_heads,
+                head_dim,
+                packed_dtype,
+                device,
+                in_graph=metadata.is_cuda_graph,
+            )
+        num_kv_heads = k_buffer.shape[1]
+        head_dim = k_buffer.shape[2] * (1 if kv_scales is None else 2)
+        native_fp4 = (
+            kv_scales is not None
+            and is_sm100_supported()
+            and _native_fp4_sparse_decode()
+        )
+        row_requests = metadata.row_req_pool_indices
+        if row_requests is None:
+            row_requests = forward_batch.req_pool_indices
+        scratch_rows = max(capacity_rows, batch) * stride
+        if native_fp4:
+            packed_k, packed_v = self._get_fa2_scratch(
+                scratch_rows, num_kv_heads, head_dim // 2, torch.uint8, device
+            )
+            packed_k_scales, packed_v_scales = self._get_fa2_scratch(
+                scratch_rows, num_kv_heads, head_dim // 16, torch.uint8, device
+            )
+        else:
+            packed_k, packed_v = self._get_fa2_scratch(
+                scratch_rows, num_kv_heads, head_dim, packed_dtype, device
+            )
+        if native_fp4:
+            assert new_kv is None
+            query = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=device)
+            qwen_sparse_fp4_kv_gather_paged_triton(
+                k_buffer,
+                v_buffer,
+                kv_scales[0],
+                kv_scales[1],
+        slot_table,
+                row_requests,
+                topk_indices,
+                sequence_lens,
+                packed_k,
+                packed_v,
+                packed_k_scales,
+                packed_v_scales,
+                q,
+                query,
+                valid_counts,
+                batch,
+                topk,
+                stride,
+                page,
+            )
+        elif new_kv is not None:
+            k, v, loc, width = new_kv
             fused_kv_prepare(
                 k_buffer,
                 v_buffer,
@@ -2211,19 +2392,34 @@ class QwenSparseAttnBackend(AttentionBackend):
                 batch,
                 topk,
                 zero_fill_cols=stride,
+                k_scales=None if kv_scales is None else kv_scales[0],
+                v_scales=None if kv_scales is None else kv_scales[1],
             )
-        num_kv_heads = k_buffer.shape[1]
-        head_dim = k_buffer.shape[2]
-        kc = (
-            packed_k[: batch * stride]
-            .view(-1, page, num_kv_heads, head_dim)
-            .permute(0, 2, 1, 3)
-        )
-        vc = (
-            packed_v[: batch * stride]
-            .view(-1, page, num_kv_heads, head_dim)
-            .permute(0, 2, 1, 3)
-        )
+        if native_fp4:
+
+            def paged(packed):
+                return packed[: batch * stride].view(
+                    -1, num_kv_heads, page, packed.shape[-1]
+                )
+
+            kc, vc = paged(packed_k), paged(packed_v)
+            kv_cache_sf = (
+                paged(packed_k_scales).view(torch.float8_e4m3fn),
+                paged(packed_v_scales).view(torch.float8_e4m3fn),
+            )
+        else:
+            kc = (
+                packed_k[: batch * stride]
+                .view(-1, page, num_kv_heads, head_dim)
+                .permute(0, 2, 1, 3)
+            )
+            vc = (
+                packed_v[: batch * stride]
+                .view(-1, page, num_kv_heads, head_dim)
+                .permute(0, 2, 1, 3)
+            )
+            kv_cache_sf = None
+            query = q.contiguous()
         if self._trtllm_workspace is None:
             self._trtllm_workspace = torch.zeros(
                 128 * 1024 * 1024, dtype=torch.uint8, device=device
@@ -2256,6 +2452,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             max_seq_len=stride,
             bmm1_scale=layer.scaling,
             bmm2_scale=1.0,
+            out_dtype=torch.float8_e4m3fn if native_fp4 else None,
+            kv_cache_sf=kv_cache_sf,
             multi_ctas_kv_counter_buffer=self._trtllm_counters[key],
         )
         return output[: q.shape[0]].reshape(q.shape[0], -1)
@@ -2338,6 +2536,23 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         save_kv_cache: bool = True,
         topk_indices: Optional[torch.Tensor] = None,
+        output_gate: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        output = self._forward_decode(
+            q, k, v, layer, forward_batch, save_kv_cache, topk_indices, **kwargs
+        )
+        return self._finish_output(output, q.dtype, output_gate)
+
+    def _forward_decode(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer,
+        forward_batch,
+        save_kv_cache: bool = True,
+        topk_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
         if topk_indices is None:
@@ -2362,6 +2577,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
         if self._kv_offload is not None:
+            self._reject_fp4_kv_with_offload(layer.layer_id)
             return forward_offloaded_attention(
                 backend=self,
                 q=q,
@@ -2371,8 +2587,13 @@ class QwenSparseAttnBackend(AttentionBackend):
                 trtllm_decode=_resolve_trtllm_sparse_decode(),
             )
         pool = self.token_to_kv_pool
-        k_buffer = pool.layer_router.read(layer.layer_id).key()
-        v_buffer = pool.layer_router.read(layer.layer_id).value()
+        fp4_kv = self._fp4_kv(layer.layer_id)
+        if fp4_kv is None:
+            k_buffer = pool.layer_router.read(layer.layer_id).key()
+            v_buffer = pool.layer_router.read(layer.layer_id).value()
+            kv_scales = None
+        else:
+            k_buffer, v_buffer, kv_scales = fp4_kv
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
@@ -2396,11 +2617,14 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata,
                 topk_indices,
                 trtllm_decode,
+                kv_scales=kv_scales,
             )
 
         flydsl_decode = _resolve_flydsl_sparse_decode()
-        if flydsl_decode is not None and flydsl_decode.can_use_flydsl_qsa_sparse_decode(
-            q, k_buffer, v_buffer
+        if (
+            kv_scales is None
+            and flydsl_decode is not None
+            and flydsl_decode.can_use_flydsl_qsa_sparse_decode(q, k_buffer, v_buffer)
         ):
             return self._forward_flydsl_fused_sparse(
                 flydsl_decode,
@@ -2414,7 +2638,14 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
 
         return self._forward_varlen_sparse(
-            q, k_buffer, v_buffer, layer, forward_batch, metadata, topk_indices
+            q,
+            k_buffer,
+            v_buffer,
+            layer,
+            forward_batch,
+            metadata,
+            topk_indices,
+            kv_scales=kv_scales,
         )
 
     def _forward_varlen_sparse(
@@ -2427,6 +2658,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata,
         topk_indices: torch.Tensor,
         source: Optional[QSAKVGatherSource] = None,
+        kv_scales=None,
     ) -> torch.Tensor:
         """Packed varlen decode (FA2/FA4, or ROCm) after the compact gather."""
         batch, topk = topk_indices.shape
@@ -2459,7 +2691,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         packed_k, packed_v = self._get_fa2_scratch(
             scratch_capacity,
             k_buffer.shape[1],
-            k_buffer.shape[2],
+            k_buffer.shape[2] * (1 if kv_scales is None else 2),
             q.dtype,
             k_buffer.device,
             in_graph=metadata.is_cuda_graph,
@@ -2479,6 +2711,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             packed_v,
             batch,
             topk,
+            k_scales=None if kv_scales is None else kv_scales[0],
+            v_scales=None if kv_scales is None else kv_scales[1],
         )
         if is_hip() or torch.cuda.get_device_capability(q.device) < (9, 0):
             # No FA2/FA4 varlen below SM90: the FA4 cute DSL does not even

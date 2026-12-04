@@ -46,6 +46,7 @@ from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     process_content_for_template_format,
 )
+from sglang.srt.function_call.core_types import ToolCallParseError
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_detection import ReasoningToggleConfig
 from sglang.srt.runtime_context import (
@@ -1221,6 +1222,30 @@ def test_streaming_harmony_context_continues_after_tool_output():
     assert final.channel == "final"
     assert final.content[0].text == "ok"
     assert context.num_output_tokens == len(call_ids) + len(final_ids)
+
+    def test_qwen4_call_unfinished_at_a_natural_stop_raises_the_typed_error(self):
+        serving = self.serving
+        output = "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
+        with patch.object(serving, "tool_call_parser", "qwen4"):
+            with self.assertRaises(ToolCallParseError) as raised:
+                serving._make_response_output_items(
+                    self._function_tool_request(),
+                    output,
+                    tokenizer=Mock(),
+                    require_reasoning=False,
+                    finish_reason={"type": "stop", "matched": None},
+                )
+            self.assertEqual(raised.exception.error_type, "incomplete_tool_call")
+
+            output_items = serving._make_response_output_items(
+                self._function_tool_request(),
+                output,
+                tokenizer=Mock(),
+                require_reasoning=False,
+                finish_reason={"type": "length"},
+            )
+        (message,) = output_items
+        self.assertEqual(message.content[0].text, "On it. ")
 
 
 if __name__ == "__main__":
