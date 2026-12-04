@@ -10,15 +10,7 @@ else
     exec >> "$LOG" 2>&1
 fi
 
-# The library the engines will get. site-packages carries its own lk_moe, and a
-# recipe that never says which one it means has measured a stale binary before.
-export PYTHONPATH="/home/guqiong/Downloads/lk_moe${PYTHONPATH:+:$PYTHONPATH}"
-echo "[launch] lk_moe package: $(python -c "import lk_moe, os; print(os.path.dirname(lk_moe.__file__))" 2>/dev/null)"
-echo "[launch] native library: $(python -c "
-import re
-maps = [l.split()[-1] for l in open('/proc/self/maps') if '_lk_moe_C' in l]
-print(sorted(set(maps))[0] if maps else 'not mapped yet')" 2>/dev/null)"
-/home/guqiong/.conda/envs/Lsglang/bin/python -c "import lk_moe; print('[launch] lk_moe:', lk_moe.__file__); print('[launch] so:', sorted({f.split()[-1] for f in open('/proc/self/maps') if '_lk_moe_C' in f}))"
+# The engines use the installed lk_moe.
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 GLOO_SOCKET_IFNAME=lo NCCL_SOCKET_IFNAME=lo \
