@@ -223,6 +223,47 @@ def _super_chunk_slice_positions(positions: torch.Tensor, tok: slice) -> torch.T
     return positions[tok]
 
 
+class Gemma4ScaledWordParallelEmbedding(VocabParallelEmbedding):
+    """Vocab-parallel word embedding that keeps Gemma's `embed_scale` multiply.
+
+    ``embed_tokens`` used to be built out of ``Gemma3TextScaledWordEmbedding``,
+    which is a plain ``nn.Embedding`` -- not TP-aware, so EVERY rank materialised
+    the whole table. With `tie_word_embeddings` that duplicate is also what the
+    logits head reads, so it is a resident copy of rows this rank never looks up
+    and no `--mem-fraction-static` change can hand it back.
+
+    The scale multiply belongs to the LOOKUP, not to the stored rows:
+    `logits_processor._compute_lm_head` reads ``lm_head.weight`` raw (Gemma's
+    logits cancel the same factor), so folding `embed_scale` into the weights would
+    silently change every logit. Multiplying in `forward` is what the nn.Embedding
+    version did, and it keeps both halves behaving as before -- a row is looked up
+    by exactly one rank and the reduce adds zeros, so the looked-up vector is
+    bit-identical to the replicated one.
+    """
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        padding_idx: Optional[int] = None,
+        embed_scale: float = 1.0,
+        *,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ):
+        super().__init__(
+            num_embeddings,
+            embedding_dim,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+        self.padding_idx = padding_idx
+        self.embed_scale = embed_scale
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return super().forward(input_ids) * self.embed_scale
+
+
 def load_tied_lm_head(
     loaded_weight, *, params_dict, loaded_params, head_param_name="lm_head.weight"
 ):
@@ -1187,11 +1228,13 @@ class Gemma4TextModel(PreTrainedModel):
                 )
 
         if self.pp_group.is_first_rank:
-            self.embed_tokens = Gemma4TextScaledWordEmbedding(
+            self.embed_tokens = Gemma4ScaledWordParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
                 self.padding_idx,
                 embed_scale=self.config.hidden_size**0.5,  # embedded normalizer
+                quant_config=quant_config,
+                prefix=add_prefix("embed_tokens", prefix),
             )
         else:
             self.embed_tokens = PPMissingLayer()
