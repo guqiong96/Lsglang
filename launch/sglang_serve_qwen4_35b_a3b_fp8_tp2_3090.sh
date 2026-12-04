@@ -29,13 +29,13 @@ LK_THREAD_BINDING=NUMA_NODE \
 LK_GPU_PREFILL_MIN_TOKENS=1024 \
 LK_GPU_PREFILL_ENGINE=cutlass \
 LK_GPU_PREFILL_WAVE_EXPERTS=128 \
-LK_GPU_PREFILL_SUB_M=32768 \
+LK_GPU_PREFILL_SUB_M=65536 \
 LK_GPU_PREFILL_D_SLOTS=16384 \
 LK_NUMA_INTERLEAVE=1 \
 LK_POWER_SAVING=1 \
-LK_GPU_RESIDENT_MOE_LAYERS="" \
-LK_GPU_RESIDENT_MOE_LAYERS_SPEC="" \
-LK_POOL_SLOTS=69 \
+LK_GPU_RESIDENT_MOE_LAYERS="0-2" \
+LK_GPU_RESIDENT_MOE_LAYERS_SPEC="0" \
+LK_POOL_SLOTS=128 \
 LK_POOL_LOG=0 \
 FLASHINFER_USE_CUDA_NORM=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
@@ -52,7 +52,7 @@ sglang serve --sleep-on-idle \
   --disable-shared-experts-fusion \
   --ple-offload-embedding \
   --ple-offload-backend pinned \
-  --chunked-prefill-size 1024 \
+  --chunked-prefill-size 4096 \
   --max-total-tokens 524288 \
   --enable-hierarchical-cache \
   --hicache-ratio 4 \
