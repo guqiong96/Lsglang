@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Kimi-K3 micro: 4 real MoE layers (paired-4:8 nvfp4) on 2x RTX 5060 Ti (SM120), TP2,
-# built by tools/make_micro_config.py. Its numbers are not accuracy numbers.
+# Kimi-K3-P48NVFP4-MoESQ sliced to 4 real MoE layers by tools/make_micro_config.py,
+# on 2x RTX 5060 Ti (SM120), TP2. Its numbers are not accuracy numbers.
 LOG="${LOG:-/tmp/opencode/serve_logs/sglang_serve_k3micro_tp2_5060ti.log}"
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"
@@ -48,7 +48,7 @@ FLASHINFER_USE_CUDA_NORM=1 \
 SGLANG_TORCH_PROFILER_DIR=/tmp/opencode/profiles \
 sglang serve --sleep-on-idle \
   --model ~/Downloads/models/k3_micro4 \
-  --served-model-name Kimi-K3-micro \
+  --served-model-name Kimi-K3-P48NVFP4-MoESQ \
   --host 0.0.0.0 \
   --port 8072 \
   --admin-api-key lkmoe-admin \
