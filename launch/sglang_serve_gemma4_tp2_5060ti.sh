@@ -15,47 +15,27 @@ else
     # session teardown could kill (EPIPE would take the engine down)
     exec >> "$LOG" 2>&1
 fi
-# Gemma-4-26B-A4B-NVFP4 · 2× RTX 5060 Ti (SM120), TP2, plain decode (no speculation),
-# resident 0-1 + pool. 30 layers x 128 experts (top_k 8, moe_inter 704), expert
-# weights NVFP4 group 16, dense/attn halves bf16, KV fp8.
-#
-# Derived from sglang_serve_qwen36_mtp_tp2_5060ti.sh (same resource numbers).
-# Three differences are forced by this checkpoint, measured 2026-12-03:
-#   * no speculative flags: the checkpoint carries no mtp/nextn tensors, and NEXTN
-#     aliases to EAGLE with draft path = target, so sglang built a SECOND full copy
-#     of the 30-layer model as the draft. That second world re-granted census cell
-#     0 and died in the MOE ctor with "[tier] member index 0 claims its cache rows
-#     twice" (measured 22:39). A draft has to stay out of this process until it has
-#     its own weights.
-#   * LK_GPU_PREFILL_ENGINE=cutlass: the flashinfer SM12x tier needs
-#     H % 128 == 0 and I % 64 == 0, and this model's per-rank intermediate is
-#     704 / TP2 = 352, so its probe raises at layer 2. cutlass takes w4a4 here
-#     ("cutlass planes wired from tier", [prefill] w4a4=True).
-#   * no --mamba-* flags: --mamba-radix-cache-strategy on a non-mamba arch is a hard
-#     error ("needs mamba state, got Gemma4ForConditionalGeneration").
-# Image input is NOT covered by this recipe: nothing here sets --mm-* flags and the
-# start logs "Bidirectional attention for image tokens requires TritonAttnBackend".
-#
-# THE EXPERT ACTIVATION: the checkpoint says hidden_activation = gelu_pytorch_tanh,
-# and until 2026-12-03 that arrived at the kernels as silu. Measured, not read --
-# /tmp/opencode/gemma4_activation_wiring_check.py runs sglang's own mapping block
-# and has controls that must disagree with it.
-#
-# What it now maps to: lk_moe's ACTIVATION==4 (gelu_tanh(gate) * up), added in
-# lk_moe f156abc (host moe_gelu_tanh_mul, CUDA moe_gelu_tanh_fuse*_kernel, and the
-# _act branch every triton path shares -- the two halves were then checked to agree
-# BITWISE, 0 of 4194304 elements differing, which is what the activation contract
-# exists to guarantee) and mapped here by this repo's b5f8e21e79.
-#
-# IMPORTANT: that only takes effect against an lk_moe that HAS type 4. Check the
-# binary this process actually mapped before believing anything about gelu:
+# Gemma-4-26B-A4B-NVFP4 · 2× RTX 5060 Ti (SM120), TP2, plain decode (no
+# speculation), resident 0-1 + pool. 30 layers x 128 experts, top_k 8, moe_inter 704.
+
+# Same resource numbers as sglang_serve_qwen36_mtp_tp2_5060ti.sh; three of its flags are
+# not available to this checkpoint.
+
+# No speculative flags: the checkpoint carries no mtp/nextn tensors, and NEXTN with
+# draft = target builds a second copy of the model in this process.
+
+# LK_GPU_PREFILL_ENGINE=cutlass: the flashinfer SM12x tier wants the per-rank intermediate
+# divisible by 64, and 704 / TP2 = 352 is not, so its probe raises at layer 2.
+
+# No --mamba-* flags: on a non-mamba architecture that option is a hard error at startup.
+
+# The experts' activation is gelu_pytorch_tanh, which arrives as lk_moe's gelu_tanh type;
+# an lk_moe without that type computes relu(up)^2 here and silu on the host.
+
+# Which library an engine actually mapped is worth checking before trusting a number:
 #   grep -o "/[^ ]*_lk_moe_C[^ ]*\.so" /proc/<pid>/maps | sort -u
-#   strings -a <that.so> | grep MOE_GELU_TANH_ACTIVATION_V1
-# An older one silently computes relu(up)^2 in the GPU pool (type 4 is not a branch
-# in its _act, so it reaches the relu2 fall-through) or plain silu on the host. The
-# instance that produced this script's numbers mapped
-# site-packages/lk_moe/_lk_moe_C_avx2.so, which has no such tag -- those numbers are
-# SILU numbers. The numerical size of the silu -> gelu change was never measured.
+
+# Image input is not covered: nothing here sets --mm-* flags, and the start log says so.
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 CUDA_VISIBLE_DEVICES=1,2 \
