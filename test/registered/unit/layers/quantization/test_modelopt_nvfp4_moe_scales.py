@@ -131,28 +131,18 @@ def _nvfp4_loader_layer(*, is_gated=True, tp_rank=0, hidden_size=4096):
 
 class TestNvfp4MoeScaleLoading(CustomTestCase):
 
-    def test_auto_runner_backend_avoids_trtllm_on_sm12x(self):
-        """Auto must not pick the TRT-LLM FP4 MoE kernels outside SM10x.
-
-        They only support SM10x; on SM12x (RTX PRO 6000, RTX 5090, GB10)
-        an auto launch failed while loading weights, so SM12x gets Marlin.
-        """
+    def test_auto_runner_backend_avoids_trtllm_off_sm100_family(self):
+        """Auto resolves off the worker's own GPU, and never to TRT-LLM's FP4 MoE
+        cubins, which ship sm100/103/107: SM80-SM99 get Marlin, SM12x CUTLASS."""
         expected = {
+            (8, 0): MoeRunnerBackend.MARLIN,
             (8, 9): MoeRunnerBackend.MARLIN,
             (9, 0): MoeRunnerBackend.MARLIN,
             (10, 0): MoeRunnerBackend.FLASHINFER_TRTLLM,
             (10, 3): MoeRunnerBackend.FLASHINFER_TRTLLM,
-            (12, 0): MoeRunnerBackend.MARLIN,
-            (12, 1): MoeRunnerBackend.MARLIN,
+            (12, 0): MoeRunnerBackend.FLASHINFER_CUTLASS,
+            (12, 1): MoeRunnerBackend.FLASHINFER_CUTLASS,
         }
-        with mock.patch.object(
-            modelopt_quant,
-            "get_platform",
-            return_value=SimpleNamespace(is_blackwell=True),
-        ):
-            method = ModelOptNvFp4FusedMoEMethod(
-                SimpleNamespace(use_per_token_activation=False)
-            )
         for capability, backend in expected.items():
             with (
                 self.subTest(capability=capability),
@@ -163,11 +153,18 @@ class TestNvfp4MoeScaleLoading(CustomTestCase):
                 mock.patch.object(
                     modelopt_quant, "get_device_capability", return_value=capability
                 ),
+                mock.patch.object(
+                    modelopt_quant, "get_cuda_version", return_value=(12, 8)
+                ),
                 mock.patch.object(modelopt_quant, "MoeRunner") as runner,
             ):
+                method = ModelOptNvFp4FusedMoEMethod(
+                    SimpleNamespace(use_per_token_activation=False, is_w4a16=False)
+                )
                 method.create_moe_runner(SimpleNamespace(), MoeRunnerConfig())
                 self.assertEqual(method.get_moe_runner_backend(None), backend)
                 runner.assert_called_once_with(backend, method.moe_runner_config)
+
     def test_global_scales_keep_gate_up_order_across_weight_layouts(self):
         """Changing backend layout must not change which projection an alpha scales.
 
