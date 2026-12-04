@@ -216,6 +216,9 @@ class Gemma4Router(nn.Module):
         """Fold scale * root_size into norm.weight so forward needs no extra mul."""
         fused = (self.scale * self.root_size).to(self.norm.weight.dtype)
         self.norm.weight.data.copy_(fused)
+        # The fold leaves a real scale on the norm; with_scale=False tells every path
+        # that consults it to skip the weight, dropping scale * root_size entirely.
+        self.norm.with_scale = True
         self._scale_fused = True
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
