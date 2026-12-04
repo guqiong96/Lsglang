@@ -1,9 +1,9 @@
-# lsglang 1.8.2 (from 1.8.1)
+# lsglang 1.8.3 (from 1.8.1)
 
 Needs lk_moe 2.9.3 -- the two ship as a pair.
 
 ```
-pip install lsglang==1.8.2
+pip install lsglang==1.8.3
 ```
 
 Adds model support for Qwen4-35B-A3B-FP8; run scripts are in the README. They are untuned
