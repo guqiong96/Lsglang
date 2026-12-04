@@ -1,26 +1,36 @@
-"""Build a one-MoE-layer K3 checkpoint out of a real one, without downloading it.
+"""Build a few-layer K3 checkpoint out of a real one, without downloading it.
 
-A Kimi-K3 layer's weights live in exactly one shard -- 13468 tensors in
-``model-0000N-of-00094.safetensors`` -- so "load one layer for real" is a
+A Kimi-K3 layer's weights live in exactly one shard -- 5404 tensors in
+``model-0000N-of-00094.safetensors`` -- so "load a few layers for real" is a
 byte-selection problem, not a truncation problem. This tool reads the shard headers
-over HTTP, Range-reads the tensors it needs, and writes them out unchanged next to a
-derived ``config.json``; ``--load-format dummy`` with a ``real_slice`` then puts them
-into an otherwise dummy model (see ``sglang/srt/model_loader/real_slice.py``).
+over HTTP, Range-reads the tensors it needs, renumbers them for the model it is
+building and writes them out next to a derived ``config.json``. The result is an
+ordinary small checkpoint: sglang loads it on its normal path, and nothing in the
+loader or the model knows it was cut out of something bigger.
 
 What the derived config changes, and why each one is forced:
 
-  * ``num_hidden_layers: 1``            -- the model is one layer; without this the
-    build allocates 93 layers and the exercise is over before it starts.
-  * ``first_k_dense_replace: 0``        -- with 1, the only layer would be a dense
-    MLP and no MoE code would run at all.
-  * ``linear_attn_config.kda_layers``   -- K3 lists layer numbers starting at 1
-    (``is_kda_layer(i)`` asks for ``i + 1``), so ``[1]`` means "layer 0 is KDA". K3
-    has no MLA layers to fall back on: layer 1 and layer 4 carry the same
-    ``A_log``/``dt_bias``/``*_conv1d`` tensors, so the KDA path is what the real
-    weights describe and it has to run.
+  * ``num_hidden_layers``               -- the model has as many layers as were
+    sliced; without this the build allocates 93 and measures layers nobody filled.
+  * the two ``linear_attn_config`` lists -- K3 numbers them from 1 (``is_kda_layer(i)``
+    asks for ``i + 1``) and sglang picks each layer's attention class from them, so
+    they have to say what the sliced layers ARE. They are read off the checkpoint's
+    tensor names -- ``*_conv1d`` is KDA, ``kv_a_proj_with_mqa`` is MLA -- rather than
+    off the config's own lists, because a slice whose config disagrees with its own
+    weights dies in the loader: an MLA-named layer asks for ``qkv_conv1d``, which its
+    checkpoint layer never had. At least one MLA layer is required: sglang builds a
+    full-attention backend for a hybrid model whatever the layer count, and with no
+    MLA layer the full KV pool is empty (triton_backend._value_widths ->
+    memory_pool.get_v_head_dim -> IndexError).
+  * ``first_k_dense_replace``           -- counts dense-MLP layers from the start, so
+    it is the number of leading sliced layers whose names say ``mlp``; a dense layer
+    after a sparse one cannot be expressed, and the tool says so rather than building
+    a model that is not the slice.
   * ``num_experts``                     -- experts are independent, so 64 of them
-    exercise the same code as 896 while costing 720 MiB instead of 10 GiB. Grouping
-    must still divide evenly, which is checked rather than assumed.
+    exercise the same code as 896 while costing 0.7 GiB instead of 10 GiB a layer.
+    The router's two tensors carry the expert axis and are cut to match; the expert
+    weights are named per expert and keep no such axis. Grouping must still divide
+    evenly, which is checked rather than assumed.
 
 Everything else -- hidden size, intermediate size, head counts, the SiTU activation
 pair, the nvfp4 quantisation block and its ``paired48_sparse`` declaration -- is
@@ -93,15 +103,59 @@ def _tensor(name: str, shard: str, repo: str, cache: Path) -> torch.Tensor:
         dtype).reshape(meta["shape"])
 
 
-def select(index: dict, layer: int, experts: int, prefix: str,
+def renamed(name: str, layers: list[int], prefix: str) -> str:
+    """The slice's name for a checkpoint tensor: model layer i is checkpoint layer
+    ``layers[i]``, so the numbers in the names are renumbered the way the derived
+    config counts them.
+
+    Doing it here is what keeps the model loader out of it. A slice whose tensors were
+    still called ``layers.4.*`` would make sglang build 5 layers to hold 4, and the
+    alternative -- renumbering during the load -- is a loader path that exists only to
+    serve slices.
+    """
+    match = re.match(rf"({re.escape(prefix)}layers\.\d+)\.", name)
+    if match is None:
+        return name
+    number = int(match.group(1).rsplit(".", 1)[1])
+    if number not in layers:
+        raise SystemExit(
+            f"{name}: its checkpoint layer {number} is not in --layers {layers}, so "
+            "it has no model layer to be renumbered into. Writing it out with its "
+            "original number would make the model build more layers than were sliced.")
+    return f"{prefix}layers.{layers.index(number)}." + name[match.end(1) + 1:]
+
+
+def fit_expert_axis(name: str, tensor: torch.Tensor, checkpoint_experts: int,
+                    experts: int) -> torch.Tensor:
+    """Keep the first ``experts`` rows of a tensor whose leading axis is the
+    checkpoint's expert count.
+
+    Only the router tensors have that axis -- the expert weights are named per expert
+    and carry no expert axis at all -- so this is what makes a 64-expert slice load
+    into a model whose config says 64. Doing it in the builder rather than in the
+    loader means the slice is a checkpoint that agrees with its own config, and an
+    out-of-range expert id can never be reached by asking for a tensor.
+    """
+    if (
+        tensor.ndim == 0
+        or ".experts." in name
+        or tensor.shape[0] != checkpoint_experts
+        or checkpoint_experts == experts
+    ):
+        return tensor
+    return tensor[:experts].contiguous()
+
+
+def select(index: dict, layers: list[int], experts: int, prefix: str,
            with_embed: bool) -> list[str]:
-    """The tensor names to copy: one layer's worth, ``experts`` of its experts, and
+    """The tensor names to copy: ``layers``' worth, ``experts`` of their experts, and
     the layer-free tensors that make a forward pass mean something."""
-    head = f"{prefix}layers.{layer}."
     root = f"{prefix.split('.')[0]}."       # the text weights all live under this
     chosen = []
+    heads = [f"{prefix}layers.{layer}." for layer in layers]
     for name in index:
-        if head in name:
+        head = next((h for h in heads if h in name), None)
+        if head is not None:
             match = EXPERT_RE.search(name)
             if match and int(match.group(1)) >= experts:
                 continue
@@ -118,7 +172,87 @@ def select(index: dict, layer: int, experts: int, prefix: str,
     return sorted(chosen)
 
 
-def derive(config: dict, layer: int, experts: int) -> dict:
+def layer_kind(index: dict, layer: int, prefix: str) -> tuple[str, str]:
+    """(attention, feed forward) this checkpoint layer actually stores, read off its
+    tensor names rather than off the config.
+
+    The whole point of deriving from names: the model class sglang builds for a layer
+    is decided by is_kda_layer() reading the config's lists, and if the config says
+    KDA for a layer whose weights are MLA the loader asks for a parameter that the
+    checkpoint never wrote (KeyError on qkv_conv1d, and the reverse leaves a real
+    layer with random weights). A slice whose config is read off its own weights
+    cannot get that wrong, so no model file has to be taught anything.
+    """
+    head = f"{prefix}layers.{layer}."
+    names = [n for n in index if n.startswith(head)]
+    if not names:
+        raise SystemExit(f"checkpoint layer {layer} has no tensors in this index")
+    attn_names = [n for n in names if f"{head}self_attn." in n]
+    if any("conv1d" in n for n in attn_names):
+        attn = "kda"
+    elif any("kv_a_proj_with_mqa" in n for n in attn_names):
+        attn = "full"
+    else:
+        raise SystemExit(
+            f"checkpoint layer {layer}: its self_attn tensors are neither the KDA "
+            f"(*_conv1d) nor the MLA (kv_a_proj_with_mqa) family, so nothing here "
+            "says which attention to configure for it")
+    has_moe = any(f"{head}block_sparse_moe." in n for n in names)
+    has_dense = any(f"{head}mlp." in n for n in names)
+    if has_moe and has_dense:
+        raise SystemExit(
+            f"checkpoint layer {layer} carries both block_sparse_moe and mlp tensors; "
+            "first_k_dense_replace cannot describe a layer that is both")
+    return attn, ("moe" if has_moe else "dense")
+
+
+def check_written(names: list[str], kda_layers: list[int],
+                  full_attn_layers: list[int], num_layers: int, prefix: str) -> None:
+    """Every written name must agree with the config the same run wrote.
+
+    This is the one place that proves the slice needs no help at load time: sglang
+    chooses a layer's attention class from the config lists, and its loader then asks
+    that class for parameters by name. If the two disagree, the load dies on a missing
+    parameter (a KDA-named layer asked to provide qkv_conv1d) or, worse, quietly leaves
+    a real layer with random weights. Names are the ground truth here.
+    """
+    seen = set()
+    for i in range(num_layers):
+        head = f"{prefix}layers.{i}."
+        attn = [n for n in names if f"{head}self_attn." in n]
+        if not attn:
+            raise SystemExit(
+                f"model layer {i} was written no attention tensors, so the config's "
+                f"claim about it cannot be checked")
+        seen.add(i)
+        if any("conv1d" in n for n in attn):
+            found = "kda_layers"
+        elif any("kv_a_proj_with_mqa" in n for n in attn):
+            found = "full_attn_layers"
+        else:
+            raise SystemExit(
+                f"model layer {i}: its written self_attn tensors are neither the KDA "
+                "(*_conv1d) nor the MLA (kv_a_proj_with_mqa) family")
+        says_kda, says_full = (i + 1) in kda_layers, (i + 1) in full_attn_layers
+        if says_kda != (found == "kda_layers") or says_full != (
+                found == "full_attn_layers"):
+            raise SystemExit(
+                f"model layer {i} holds {found} tensors but the config puts it in "
+                f"kda_layers={says_kda} "
+                f"full_attn_layers={says_full}: the loader would ask "
+                "the wrong class for its parameters")
+    extra = {int(n.split(f"{prefix}layers.")[1].split(".")[0])
+             for n in names if f"{prefix}layers." in n} - seen
+    if extra:
+        raise SystemExit(
+            f"names for model layers {sorted(extra)} were written for a model with "
+            f"{num_layers} layers")
+
+
+def derive(config: dict, layers: list[int], experts: int,
+           kinds: dict[int, tuple[str, str]]) -> dict:
+    """The config for exactly this slice. ``kinds[layer]`` is what each checkpoint
+    layer's tensor names say it is, from layer_kind()."""
     text = config.get("text_config", config)
     groups = text.get("num_expert_groups", 1) or 1
     if experts % groups:
@@ -128,26 +262,39 @@ def derive(config: dict, layer: int, experts: int) -> dict:
     top_k = text.get("num_experts_per_token") or text.get("num_experts_per_tok") or 1
     if top_k > experts:
         raise SystemExit(f"--experts {experts} cannot serve top-k {top_k}")
-    # Which attention the single model layer gets is decided by is_kda_layer alone, and
-    # that reads K3's 1-based list, so the derived entry is [1] for a KDA layer and []
-    # for any other. Both lists are kept complements of each other: a model with a layer
-    # in neither list, or in both, describes an attention type that is never built.
-    # sglang builds a full-attention backend whatever the layer count, and a KDA-only
-    # model has no full KV pool for it to read, so the layer that has to be sliced for a
-    # first run is a full-attention one (layers_attention/triton_backend.py _value_widths).
+    # The two lists are 1-based model-layer numbers and must stay complements: a layer
+    # in neither, or in both, is an attention type that never gets built.
+    kda_layers = [i + 1 for i, layer in enumerate(layers) if kinds[layer][0] == "kda"]
+    full_attn_layers = [i + 1 for i, layer in enumerate(layers)
+                        if kinds[layer][0] == "full"]
     la = text.setdefault("linear_attn_config", {})
-    kda_layer = layer in (la.get("kda_layers") or [])
-    kda_layers, full_attn_layers = ([1], []) if kda_layer else ([], [1])
+    if not full_attn_layers:
+        raise SystemExit(
+            f"layers {layers} are all KDA: sglang still builds a full-attention "
+            "backend for a hybrid model, and with no MLA layer the full KV pool is "
+            "empty, so it fails reading it. Add an MLA checkpoint layer "
+            "(this checkpoint's are 3, 7, 11, ...).")
+    # first_k_dense_replace counts dense-MLP layers FROM THE START, so a sliced set
+    # that is dense, sparse, dense cannot be described by it.
+    dense = [kinds[layer][1] == "dense" for layer in layers]
+    first_k_dense_replace = 0
+    while first_k_dense_replace < len(dense) and dense[first_k_dense_replace]:
+        first_k_dense_replace += 1
+    if any(dense[first_k_dense_replace:]):
+        raise SystemExit(
+            f"layers {layers} put a dense-MLP layer after a sparse one, which "
+            "first_k_dense_replace cannot express; reorder the slice")
     changed = {
-        "num_hidden_layers": (text.get("num_hidden_layers"), 1),
-        "first_k_dense_replace": (text.get("first_k_dense_replace"), 0),
+        "num_hidden_layers": (text.get("num_hidden_layers"), len(layers)),
+        "first_k_dense_replace": (
+            text.get("first_k_dense_replace"), first_k_dense_replace),
         "num_experts": (text.get("num_experts"), experts),
         "linear_attn_config.kda_layers": (la.get("kda_layers"), kda_layers),
         "linear_attn_config.full_attn_layers": (
             la.get("full_attn_layers"), full_attn_layers),
     }
-    text["num_hidden_layers"] = 1
-    text["first_k_dense_replace"] = 0
+    text["num_hidden_layers"] = len(layers)
+    text["first_k_dense_replace"] = first_k_dense_replace
     text["num_experts"] = experts
     la["kda_layers"] = kda_layers
     la["full_attn_layers"] = full_attn_layers
@@ -161,8 +308,10 @@ def derive(config: dict, layer: int, experts: int) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", default="ISTA-DASLab/Kimi-K3-P48NVFP4-MoESQ")
-    ap.add_argument("--layer", type=int, default=1,
-                    help="layer NUMBER IN THE CHECKPOINT to keep real")
+    ap.add_argument("--layers", type=lambda s: [int(x) for x in s.split(",") if x],
+                    default=[1],
+                    help="layer NUMBERS IN THE CHECKPOINT to keep real, in the order "
+                         "they become model layers 0,1,... (e.g. 1,2,3,4)")
     ap.add_argument("--experts", type=int, default=64)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--prefix", default="language_model.model.")
@@ -178,17 +327,31 @@ def main() -> int:
         RESOLVE.format(repo=args.repo, name="model.safetensors.index.json"),
         cache / "index.json"))["weight_map"]
 
-    names = select(index, args.layer, args.experts, args.prefix,
+    names = select(index, args.layers, args.experts, args.prefix,
                    not args.skip_embed)
+    if not args.layers:
+        raise SystemExit("--layers needs at least one checkpoint layer number")
+    if len(set(args.layers)) != len(args.layers):
+        raise SystemExit(
+            f"--layers {args.layers} repeats a layer: a checkpoint layer becomes "
+            "the model layer at its position in that list, so a repeated number "
+            "would fill only one model layer and leave the other random")
+    kinds = {layer: layer_kind(index, layer, args.prefix) for layer in args.layers}
     by_shard = collections.Counter(index[n] for n in names)
     experts_kept = len({EXPERT_RE.search(n).group(1) for n in names
                         if EXPERT_RE.search(n)})
-    print(f"  {len(names)} tensors from {args.layer + 1} checkpoint layer(s): "
-          f"{by_shard.most_common()}")
-    print(f"  {experts_kept} experts of layer {args.layer}, "
+    print(f"  {len(names)} tensors from {len(args.layers)} checkpoint layer(s) "
+          f"{args.layers}: {by_shard.most_common(4)}")
+    print("  read off the tensor names, so the config below is not a guess:")
+    for i, layer in enumerate(args.layers):
+        attn, ffn = kinds[layer]
+        print(f"    checkpoint layer {layer} -> model layer {i}: {attn} attention, "
+              f"{ffn} feed forward")
+    print(f"  {experts_kept} experts per layer, "
           f"embeddings {'skipped' if args.skip_embed else 'included'}")
     if args.dry_run:
-        _, changes = derive(json.loads(json.dumps(config)), args.layer, args.experts)
+        _, changes = derive(json.loads(json.dumps(config)), args.layers,
+                            args.experts, kinds)
         for key, (was, now) in changes.items():
             print(f"  {key}: {str(was)[:40]} -> {str(now)[:40]}")
         return 0
@@ -196,16 +359,31 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     buckets: list[dict[str, torch.Tensor]] = [{}]
     sizes = [0]
+    checkpoint_experts = (config.get("text_config") or config).get("num_experts")
+    trimmed: list[str] = []
     for name in names:
         tensor = _tensor(name, index[name], args.repo, cache)
+        out = renamed(name, args.layers, args.prefix)
+        fitted = fit_expert_axis(out, tensor, checkpoint_experts, args.experts)
+        if fitted is not tensor:
+            trimmed.append(out)
+        tensor = fitted
         if sizes[-1] + tensor.numel() * tensor.element_size() > MAX_SHARD_BYTES:
             buckets.append({})
             sizes.append(0)
-        buckets[-1][name] = tensor
+        buckets[-1][out] = tensor
         sizes[-1] += tensor.numel() * tensor.element_size()
         if len(buckets[-1]) % 200 == 0:
-            print(f"  {len(buckets[-1])} tensors in shard {len(buckets)}", end="\r")
+            # flushed: without this the whole read is silent when the output is a log
+            # file, and "is it stuck or just slow" is unanswerable at 4am.
+            print(f"  {len(buckets[-1])} tensors in shard {len(buckets)}",
+                  end="\r", flush=True)
     print()
+    if trimmed:
+        print(f"  {len(trimmed)} tensors whose leading axis was the checkpoint's "
+              f"{checkpoint_experts} experts were cut to {args.experts}:")
+        for name in sorted(trimmed)[:8]:
+            print(f"    {name}")
     weight_map = {}
     for i, bucket in enumerate(buckets):
         shard = f"micro-{i + 1:05d}-of-{len(buckets):05d}.safetensors"
@@ -216,8 +394,15 @@ def main() -> int:
         json.dumps({"metadata": {"total_size": sum(sizes)},
                     "weight_map": weight_map}, indent=1))
 
-    derived, changed = derive(json.loads(json.dumps(config)), args.layer, args.experts)
+    derived, changed = derive(json.loads(json.dumps(config)), args.layers,
+                              args.experts, kinds)
     (args.out / "config.json").write_text(json.dumps(derived, indent=2))
+    text = derived.get("text_config") or derived
+    check_written(list(weight_map), text["linear_attn_config"]["kda_layers"],
+                  text["linear_attn_config"]["full_attn_layers"], len(args.layers),
+                  args.prefix)
+    print("  written names agree with the config layer by layer: nothing in the "
+          "loader or the model has to know this directory was cut out of a bigger one")
     for extra in ("tokenizer_config.json", "generation_config.json",
                   "tokenizer.json", "tiktoken.model",
                   # The K3 tokenizer and processor are remote code. tokenizer_config
@@ -234,7 +419,9 @@ def main() -> int:
                 _get(RESOLVE.format(repo=args.repo, name=extra), cache / extra))
         except subprocess.CalledProcessError:
             print(f"  (no {extra} in the repo)")
-    note = {"repo": args.repo, "layer": args.layer, "experts": args.experts,
+    note = {"repo": args.repo, "layers": args.layers,
+            "kinds": {str(layer): list(kinds[layer]) for layer in args.layers},
+            "experts": args.experts,
             "tensors": len(names), "bytes": sum(sizes),
             "config_changed": {k: [str(a)[:60], str(b)[:60]]
                                for k, (a, b) in changed.items()}}

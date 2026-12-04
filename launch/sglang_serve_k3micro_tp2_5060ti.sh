@@ -1,33 +1,6 @@
 #!/usr/bin/env bash
-# Kimi-K3 micro: ONE real MoE layer on 2x RTX 5060 Ti (SM120), TP2.
-# Derived from sglang_serve_dsv41_tp2_5060ti.sh (the MoE/lk_moe base recipe); the
-# diff is printed by `git diff` -- what changed and why:
-#
-#   --model /tmp/opencode/k3_micro        built by tools/make_micro_config.py from
-#       ISTA-DASLab/Kimi-K3-P48NVFP4-MoESQ: layer 1's 64 experts (paired-4:8 sparse
-#       nvfp4, unpacked at load), that layer's KDA attention + router + shared
-#       expert, and the real embeddings / lm_head. 993 tensors, ~5 GiB.
-#   --load-format dummy + real_slice      every tensor the slice does not cover is
-#       RANDOM. The point of this launch is the code path: config, weight shapes,
-#       the nvfp4 unpack, routing to 64 experts, pool staging, graph capture,
-#       SiTU, decode and prefill. No number it prints describes accuracy.
-#   --port 8072                           the only port this box uses for tests.
-#   LK_POOL_SLOTS=64                      one layer x 64 experts, so the whole
-#       layer fits in cache; the byte budget is 64 x ~17 MiB = ~1.1 GiB.
-#   --max-total-tokens 16384              K3's config advertises a 256K context; a
-#       smoke test needs none of it and the KDA state rows are per-token.
-#   dropped vs the base                   every DeepSeek-specific flag (SWA replay,
-#       engram host table, paged-MQA logits, wo_a fp8, hc prenorm, SWA match debug)
-#       and the hicache pair: nothing here is DeepSeek, and hierarchical cache is a
-#       second variable in a run whose only question is "does the MoE path load and
-#       run".
-#   kept from the base                    CUDA_DEVICE_ORDER=PCI_BUS_ID with the
-#       index form CUDA_VISIBLE_DEVICES=1,2 (lk_moe and sglang's allreduce
-#       int()-parse it; a UUID silently degrades both), the lo interface names, the
-#       hybrid/thread/NUMA block, and cutlass w4a4 prefill.
-#
-# Not tuned: this recipe has never been booted before, so nothing in it is a
-# previously-measured resource setting.
+# Kimi-K3 micro: 4 real MoE layers (paired-4:8 nvfp4) on 2x RTX 5060 Ti (SM120), TP2,
+# built by tools/make_micro_config.py. Its numbers are not accuracy numbers.
 LOG="${LOG:-/tmp/opencode/serve_logs/sglang_serve_k3micro_tp2_5060ti.log}"
 mkdir -p /tmp/opencode/serve_logs
 echo "===== $(date "+%F %T") launch pid=$$ =====" >> "$LOG"
@@ -36,6 +9,16 @@ if [ -t 1 ]; then
 else
     exec >> "$LOG" 2>&1
 fi
+
+# The library the engines will get. site-packages carries its own lk_moe, and a
+# recipe that never says which one it means has measured a stale binary before.
+export PYTHONPATH="/home/guqiong/Downloads/lk_moe${PYTHONPATH:+:$PYTHONPATH}"
+echo "[launch] lk_moe package: $(python -c "import lk_moe, os; print(os.path.dirname(lk_moe.__file__))" 2>/dev/null)"
+echo "[launch] native library: $(python -c "
+import re
+maps = [l.split()[-1] for l in open('/proc/self/maps') if '_lk_moe_C' in l]
+print(sorted(set(maps))[0] if maps else 'not mapped yet')" 2>/dev/null)"
+/home/guqiong/.conda/envs/Lsglang/bin/python -c "import lk_moe; print('[launch] lk_moe:', lk_moe.__file__); print('[launch] so:', sorted({f.split()[-1] for f in open('/proc/self/maps') if '_lk_moe_C' in f}))"
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 GLOO_SOCKET_IFNAME=lo NCCL_SOCKET_IFNAME=lo \
@@ -64,10 +47,8 @@ SGLANG_SKIP_P2P_CHECK=1 \
 FLASHINFER_USE_CUDA_NORM=1 \
 SGLANG_TORCH_PROFILER_DIR=/tmp/opencode/profiles \
 sglang serve --sleep-on-idle \
-  --model /tmp/opencode/k3_micro \
+  --model ~/Downloads/models/k3_micro4 \
   --served-model-name Kimi-K3-micro \
-  --load-format dummy \
-  --model-loader-extra-config '{"real_slice": {"paths": ["/tmp/opencode/k3_micro"], "layers": [1]}}' \
   --host 0.0.0.0 \
   --port 8072 \
   --admin-api-key lkmoe-admin \
