@@ -1,3 +1,21 @@
+# lsglang 1.8.1 (from 1.8.0)
+
+Needs lk_moe 2.9.3 -- the two ship as a pair.
+
+```
+pip install lsglang==1.8.1
+```
+
+Serves Gemma-4-26B-A4B-NVFP4 on 2x 5060 Ti (TP2, 80-82 tok/s decode, no draft tensors in
+the checkpoint) and Kimi-K3's routed experts, including a checkpoint that stores them
+paired-4:8.
+
+Fixed: Gemma-4's experts compute the `gelu_pytorch_tanh` the checkpoint names instead of
+silu; a cross-rank autotune disagreement no longer aborts boot; decode with
+`LK_POOL_SLOTS=0` was wrong (Issue: #41); a 32-element nvfp4 expert scale and dspark's wkv
+weight scales were read at the wrong granularity; the 0731 recipe no longer sizes every
+forward above what the model builds.
+
 # lsglang 1.8.0 (from 1.7.8)
 
 Needs lk_moe 2.9.2 -- the two ship as a pair.
