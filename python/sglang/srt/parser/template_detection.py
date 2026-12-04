@@ -520,6 +520,9 @@ def _is_qwen4(ctx):
         ctx.has_text("Reasoning effort is set to ")
         and ctx.has_text("preserve_thinking")
         and _is_qwen3_coder(ctx)
+        # Qwen3.8 opens with the same three markers but validates {xhigh, medium,
+        # low}; its own effort list is what tells the two templates apart.
+        and ctx.has_text("xhigh, high, low and off")
     )
 
 
