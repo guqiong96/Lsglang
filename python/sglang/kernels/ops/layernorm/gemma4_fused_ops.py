@@ -59,12 +59,28 @@ def gemma_rmsnorm_residual_scalar(
     residual: torch.Tensor,
     scalar: torch.Tensor,
     eps: float = 1e-6,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fused (rmsnorm(x) + residual) * scalar."""
+    """Fused (rmsnorm(x) + residual) * scalar.
+
+    ``out``: caller-owned storage, which MAY be ``x`` itself. One program handles
+    one row and loads that row in full before its single store, so writing the
+    result back over an input that dies at this call is bit-identical and saves a
+    [tokens, hidden] buffer. It may not be ``residual``: that stream is the
+    caller's and has to survive.
+    """
     assert x.dim() == 2 and x.stride(-1) == 1, "Expected contiguous 2D input"
     M, N = x.shape
     BLOCK_SIZE = triton.next_power_of_2(N)
-    out = torch.empty_like(x)
+    if out is None:
+        out = torch.empty_like(x)
+    else:
+        assert (
+            out.shape == x.shape
+            and out.dtype == x.dtype
+            and out.stride(-1) == 1
+            and out.data_ptr() != residual.data_ptr()
+        ), "out must match x and may not alias the residual"
 
     _gemma_rmsnorm_residual_kernel[(M,)](
         x,
@@ -330,12 +346,28 @@ def gemma_dual_rmsnorm_residual_scalar(
     eps1: float = 1e-6,
     eps2: float = 1e-6,
     eps3: float = 1e-6,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Fused (rmsnorm(rmsnorm(x1,w1) + rmsnorm(x2,w2), w3) + residual) * scalar."""
+    """Fused (rmsnorm(rmsnorm(x1,w1) + rmsnorm(x2,w2), w3) + residual) * scalar.
+
+    ``out``: caller-owned storage, which MAY be ``x1`` or ``x2`` -- one program
+    handles one row and loads that row in full before its single store, so
+    reusing a branch output that dies at this call is bit-identical and saves a
+    [tokens, hidden] buffer. It may not be ``residual``: that stream belongs to
+    the caller and has to survive.
+    """
     assert x1.dim() == 2 and x1.stride(-1) == 1
     M, N = x1.shape
     BLOCK_SIZE = triton.next_power_of_2(N)
-    out = torch.empty_like(x1)
+    if out is None:
+        out = torch.empty_like(x1)
+    else:
+        assert (
+            out.shape == x1.shape
+            and out.dtype == x1.dtype
+            and out.stride(-1) == 1
+            and out.data_ptr() != residual.data_ptr()
+        ), "out must match x1 and may not alias the residual"
 
     _gemma_dual_rmsnorm_residual_kernel[(M,)](
         x1,
