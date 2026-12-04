@@ -371,6 +371,7 @@ Machine-level notes:
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 | **991 t/s** | **863 t/s** | **919 t/s** | 24-25 t/s | — | [plain](launch/sglang_serve_glm53_tp2_3090.sh) |
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 + 5060Ti x2 (TP4) | **825 t/s** | — | **818 t/s** | 27-29 t/s | — | [plain](launch/sglang_serve_glm53_tp4_3090.sh) |
 | [Gemma-4-26B-A4B-NVFP4](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4) | 5060Ti x2 | — | — | — | 80-82 t/s | — | [plain](launch/sglang_serve_gemma4_tp2_5060ti.sh) |
+| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | 3090 x2 | — | — | — | — | — | [PLE in RAM](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_3090.sh) |
 | [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | 5060Ti x2 | — | — | — | — | — | [PLE in RAM](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti.sh) · [PLE on NVMe](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti_nvme.sh) |
 
 Read as **median-peak**. **Prefill** = client wall time of one request of that input
@@ -406,7 +407,7 @@ Legend: ✅ tested · `ok` supported, not yet tested · blank = to be filled.
 
 | Model | sm80 | sm86 | sm89 | sm90 | sm100 | sm120+ | Launch | NVMe |
 |-------|:----:|:----:|:----:|:----:|:-----:|:------:|--------|------|
-| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | ok | ok | ok | ok | ok | ✅ | [5060Ti](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti.sh) | [PLE ON NVME](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti_nvme.sh) |
+| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | ok | ok | ok | ok | ok | ✅ | [3090](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_3090.sh) · [5060Ti](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti.sh) | [PLE ON NVME](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti_nvme.sh) |
 | [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | ok | ✅ | ok | ok | ok | ✅ | [launch](launch/sglang_serve_qwen38_tp2_3090.sh)  | [PLE ON NVME](launch/sglang_serve_qwen38_mtp_tp4_nvme.sh) |
 | [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | ok | ✅ | ok | ok | ok | ✅ | [launch](launch/sglang_serve_dsv41_tp2_3090.sh) · | [ENGRAM ON NVME](launch/sglang_serve_dsv41_tp2_3090_nvme.sh) |
 | [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | ok | ✅ | ok | ok | ok | ✅ | [3090](launch/sglang_serve_dsv41_tp2_3090.sh) · [5060Ti](launch/sglang_serve_dsv41_tp2_5060ti.sh) | [ENGRAM ON NVME](launch/sglang_serve_dsv41_tp2_3090_nvme.sh) |
