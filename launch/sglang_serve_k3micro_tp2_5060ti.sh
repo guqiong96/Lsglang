@@ -39,7 +39,7 @@ SGLANG_SKIP_P2P_CHECK=1 \
 FLASHINFER_USE_CUDA_NORM=1 \
 SGLANG_TORCH_PROFILER_DIR=/tmp/opencode/profiles \
 sglang serve --sleep-on-idle \
-  --model ~/Downloads/models/k3_micro4 \
+  --model ~/Downloads/models/Kimi-K3-P48NVFP4-MoESQ \
   --served-model-name Kimi-K3-P48NVFP4-MoESQ \
   --host 0.0.0.0 \
   --port 8072 \
