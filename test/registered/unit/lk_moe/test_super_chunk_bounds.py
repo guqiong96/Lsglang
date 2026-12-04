@@ -19,6 +19,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.layers.attention.super_chunk_backend import (
+    _slice_token_axis,
     _super_chunk_unsupported_reason,
     build_super_chunk_children,
     compute_super_chunk_token_bounds,
@@ -217,6 +218,59 @@ class TestSuperChunkBounds(CustomTestCase):
             )
             good = _fake_fb([33010, 5000])
             self.assertIsNone(_super_chunk_unsupported_reason(good, 1024))
+
+
+class TestSuperChunkTokenAxisSlicing(CustomTestCase):
+    """Every child's linear-attention inputs must cover exactly hi - lo tokens.
+
+    Callers disagree about the layout: GDN (models/qwen3_5.py) hands mixed_qkv/a/b
+    token-major, KDA (models/kimi_k3.py) pre-packs its gate with unsqueeze(0), so
+    the gate is [1, tokens, heads, dim]. Slicing either of them on a hard-coded
+    axis 0 hands the first child the whole gate and a later child an EMPTY one,
+    which surfaces as "assert g.shape[0] == 1" inside chunk_kda (repro: one
+    prompt longer than --chunked-prefill-size with SUB_M > that).
+    """
+
+    TOTAL, CHUNK, HEADS, GATE = 1800, 1024, 4, 64
+
+    def _bounds(self):
+        return [(0, self.CHUNK), (self.CHUNK, self.TOTAL)]
+
+    def test_prepacked_gate_covers_hi_minus_lo_per_child(self):
+        gate = torch.zeros(1, self.TOTAL, self.HEADS, self.GATE)
+        for lo, hi in self._bounds():
+            chunk = _slice_token_axis(gate, self.TOTAL, lo, hi)
+            self.assertEqual(chunk.shape[1], hi - lo)
+            self.assertEqual(chunk.shape[0], 1)  # still batch-major
+
+    def test_token_major_inputs_covers_hi_minus_lo_on_axis_zero(self):
+        for tensor in (
+            torch.zeros(self.TOTAL, self.HEADS * self.GATE),  # mixed_qkv
+            torch.zeros(self.TOTAL, self.HEADS),  # a / b
+        ):
+            for lo, hi in self._bounds():
+                chunk = _slice_token_axis(tensor, self.TOTAL, lo, hi)
+                self.assertEqual(chunk.shape[0], hi - lo)
+
+    def test_gate_of_another_length_raises_instead_of_empties(self):
+        # A gate that does not carry this forward's tokens is a broken
+        # assumption, not a child to run.
+        for bad in (
+            torch.zeros(1, self.TOTAL + 1, self.HEADS, self.GATE),
+            torch.zeros(1, self.TOTAL - self.CHUNK, self.HEADS, self.GATE),
+            torch.zeros(0, self.TOTAL, self.HEADS, self.GATE),
+            torch.zeros(self.TOTAL + 1, self.HEADS),
+        ):
+            with self.assertRaises(AssertionError):
+                _slice_token_axis(bad, self.TOTAL, self.CHUNK, self.TOTAL)
+
+    def test_child_bounds_cover_the_forward_exactly_once(self):
+        # The length assert only means something if the last child ends on
+        # extend_num_tokens, which is where total comes from.
+        fb = _fake_fb([self.TOTAL])
+        bounds = compute_super_chunk_token_bounds(fb, self.CHUNK)
+        self.assertEqual(bounds[-1][1], fb.extend_num_tokens)
+        self.assertEqual(bounds, self._bounds())
 
 
 if __name__ == "__main__":

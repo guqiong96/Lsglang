@@ -381,6 +381,28 @@ _SC_VERIFY_FIELDS = (
 
 
 
+def _token_axis(tensor: torch.Tensor, token_total: int) -> int:
+    """The token axis, by this file's one convention: a leading length-1 axis is
+    the batch, so a pre-packed tensor keeps its tokens on dim 1, else dim 0.
+    """
+    axis = 1 if (tensor.dim() > 1 and tensor.shape[0] == 1) else 0
+    assert tensor.shape[axis] == token_total, (
+        f"{tuple(tensor.shape)} puts {tensor.shape[axis]} rows on the token axis "
+        f"(dim {axis}) but this forward carries {token_total} tokens"
+    )
+    return axis
+
+
+def _slice_token_axis(tensor: torch.Tensor, token_total: int, lo: int, hi: int):
+    axis = _token_axis(tensor, token_total)
+    chunk = tensor.narrow(axis, lo, hi - lo)
+    assert chunk.shape[axis] == hi - lo, (
+        f"child slice of {tuple(tensor.shape)} covers {chunk.shape[axis]} of "
+        f"{hi - lo} tokens on dim {axis}"
+    )
+    return chunk
+
+
 class SuperChunkAttnBackend(AttentionBackend):
     """Wraps a full attention backend; EXTEND forwards bigger than
     inner_size run their attention as serial sub-chunk passes."""
@@ -732,9 +754,9 @@ class SuperChunkAttnBackend(AttentionBackend):
                     layer,
                     child_fb,
                     save_kv_cache=save_kv_cache,
-                    mixed_qkv=mixed_qkv[lo:hi],
-                    a=None if a is None else a[lo:hi],
-                    b=None if b is None else b[lo:hi],
+                    mixed_qkv=_slice_token_axis(mixed_qkv, total, lo, hi),
+                    a=None if a is None else _slice_token_axis(a, total, lo, hi),
+                    b=None if b is None else _slice_token_axis(b, total, lo, hi),
                     **extra,
                 )
             if mixed_qkv is None and r.dim() >= 1:
