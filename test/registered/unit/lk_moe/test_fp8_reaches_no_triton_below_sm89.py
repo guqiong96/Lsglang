@@ -47,6 +47,15 @@ GEOMETRY = (2048, 512, 32, 8, 8)
 CHILD = "--fp8-census-child"
 
 
+def _host_runs_fp8():
+    """Whether fp8e4nv MMA can execute here (SM89+), not merely be compiled for.
+
+    Below it a cell cannot use the native fp8 route as its reference, which is why the numeric
+    cells compare against torch and the compile cells ask Triton to build for another arch.
+    """
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9)
+
+
 @triton.jit
 def _decode_bytes(Values, Out, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
@@ -97,11 +106,13 @@ def fp8_block_recipces_on_box():
 
 
 def run_census(component, fake_capability, block, save_path=None, perturb=None,
-               compile_for=None):
+               compile_for=None, mode="route"):
     """Ask a fresh process what its Triton launches carry, believing it is another GPU.
 
     compile_for makes Triton build every kernel for that arch before running it, which is how
     a cell answers "would this boot on that chip" instead of only "which dtypes moved".
+    mode="reference" runs the same numbers in torch instead of Triton, which is the only
+    reference a GPU without fp8 MMA can execute.
     Returns (fp8 argument list, how many launches ran, how the run ended).
     """
     env = dict(os.environ, LK_TEST_FAKE_CAP=str(fake_capability),
@@ -113,7 +124,7 @@ def run_census(component, fake_capability, block, save_path=None, perturb=None,
         cache_dir = tempfile.mkdtemp(prefix="fp8-census-")
         env["TRITON_CACHE_DIR"] = cache_dir
     command = [sys.executable, __file__, CHILD, component, str(block),
-               str(save_path or "-"), str(perturb or "-")]
+               str(save_path or "-"), str(perturb or "-"), mode]
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=1800,
                                 env=env)
@@ -157,8 +168,8 @@ def fp8_name(value):
 
 
 def run_and_record(self, *args, **kwargs):
-    out = _RUN(self, *args, **kwargs)
-    TOTAL[0] += 1
+    # Record what the launcher hands Triton before running it: on a GPU that cannot compile fp8
+    # the run raises, and the launch it attempted is still the verdict being asked for.
     names = list(getattr(self, "arg_names", []))
     bound = list(args) + [v for k, v in kwargs.items() if k in names]
     carried = []
@@ -167,9 +178,10 @@ def run_and_record(self, *args, **kwargs):
         if name:
             carried.append([self.fn.__name__, names[index] if index < len(names)
                             else f"pos{index}", name])
+    TOTAL[0] += 1
     if carried:
         RECORDED.extend(carried)
-    return out
+    return _RUN(self, *args, **kwargs)
 
 
 jit.JITFunction.run = run_and_record
@@ -177,6 +189,7 @@ jit.JITFunction.run = run_and_record
 component, block = sys.argv[2], int(sys.argv[3])
 save_path = sys.argv[4] if len(sys.argv) > 4 else "-"
 perturb = sys.argv[5] if len(sys.argv) > 5 else "-"
+mode = sys.argv[6] if len(sys.argv) > 6 else "route"
 compile_for = os.environ.get("LK_TEST_COMPILE_FOR")
 if compile_for:
     # Read at compile time; the JIT cache ignores it, so this process must compile before it
@@ -227,12 +240,14 @@ if component == "moe":
                                         block_shape=[block, block])
     config = chosen[0] if isinstance(chosen, tuple) else chosen
 
+    STAGES = (
+        (torch.randn(M, H, dtype=torch.bfloat16, device=device), w1, scales[1], TOPK, 2 * I),
+        (torch.randn(M * TOPK, I, dtype=torch.bfloat16, device=device), w2, scales[2], 1, H),
+    )
+
     def go():
-        out = None
-        for A, W, scale, top_k, out_width in (
-            (torch.randn(M, H, dtype=torch.bfloat16, device=device), w1, scales[1], TOPK, 2 * I),
-            (torch.randn(M * TOPK, I, dtype=torch.bfloat16, device=device), w2, scales[2], 1, H),
-        ):
+        outs = []
+        for A, W, scale, top_k, out_width in STAGES:
             sorted_ids, expert_ids, padded = moe_align_block_size(
                 ids, config["BLOCK_SIZE_M"], E, None)
             out = torch.empty(A.shape[0], top_k, out_width, dtype=torch.bfloat16,
@@ -241,7 +256,29 @@ if component == "moe":
                 A, W, None, out, None, scale, None, weights, ids, sorted_ids, expert_ids,
                 padded, False, top_k, config, tl.bfloat16, True, False, False, False,
                 False, [block, block])
-        return out
+            outs.append(out.flatten(0, 1))
+        return torch.cat(outs, dim=1)
+
+    if mode == "reference":
+        # The arithmetic both Triton routes claim, done in torch fp32, so that a GPU without
+        # fp8 MMA still has a reference the route it ships can be faced with.
+        def go():
+            outs = []
+            for A, W, scale, top_k, out_width in STAGES:
+                experts = ids.reshape(-1).long()
+                rows = torch.arange(experts.numel(), device=device) // top_k
+                result = torch.empty(experts.numel(), out_width, dtype=torch.float32,
+                                     device=device)
+                for expert in range(E):
+                    chosen = experts == expert
+                    if not bool(chosen.any()):
+                        continue
+                    dequant = (W[expert].float()
+                               * scale[expert].repeat_interleave(block, 0)
+                               .repeat_interleave(block, 1))
+                    result[chosen] = A.float()[rows[chosen]] @ dequant.t()
+                outs.append(result)
+            return torch.cat(outs, dim=1)
 elif component == "kv":
     from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_cast_triton
 
@@ -258,6 +295,15 @@ elif component == "kv":
         set_mla_kv_buffer_cast_triton(rows, LOC, nope, rope,
                                       dcp_world_size=1, dcp_rank=0)
         return rows.view(torch.uint8).float()
+
+    if mode == "reference":
+        # torch's own e4m3 cast is what SM89+ hardware does, and it runs on every arch, so it
+        # is the only bit-exact reference an Ampere card can execute for this write.
+        def go():
+            rows = torch.full((SLOTS, NOPE_DIM + ROPE_DIM), float("nan"),
+                              dtype=torch.bfloat16, device=device).to(f8).view(torch.uint8)
+            rows[LOC] = torch.cat([nope, rope], dim=1).to(f8).view(torch.uint8)
+            return rows.float()
 else:
     from sglang.srt.layers.quantization.fp8_utils import dispatch_w8a8_block_fp8_linear
 
@@ -274,8 +320,10 @@ if perturb == "shift":
     # A shift the compared output must notice: one block along K for a GEMM (what a wrong
     # block-scale index would do), one row for the KV write (what a wrong loc would do).
     if component == "moe":
-        scales = {key: torch.roll(value, shifts=1, dims=value.ndim - 1)
-                  for key, value in scales.items()}
+        # In place: the stage tuple holds these same tensors, so rebinding the dict would roll
+        # a copy and the control would move nothing.
+        for value in scales.values():
+            value.copy_(torch.roll(value, shifts=1, dims=value.ndim - 1))
     elif component == "kv":
         LOC = (LOC + 1) % SLOTS
     else:
@@ -382,42 +430,62 @@ class TestFp8ReachesNoTritonBelowSm89(unittest.TestCase):
         self.assertEqual(decoded[[0x7F, 0xFF]].tolist(), [480.0, -480.0])
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
-    def test_the_ampere_route_computes_the_same_experts_as_the_fp8_dot_route(self):
-        """Asking for Ampere must still compute the experts the fp8-dot route computes.
+    def test_the_ampere_route_computes_the_experts_the_byte_route_claims(self):
+        """The route Ampere ships must compute what decoding the same bytes in torch computes.
 
-        The route also stops quantizing the activations, and that is the whole difference:
-        e4m3 keeps three mantissa bits, so the gap is about that large and no larger. The
-        control shifts every block scale one block along K -- what a wrong scale index would
-        do -- and must move the output clearly more than the gap being asserted.
+        The fp8-dot route cannot be the reference on this silicon: fp8e4nv MMA is an SM89
+        instruction, so asking for it here only makes Triton refuse to build it. The reference
+        is therefore the arithmetic the kernel claims -- the same e4m3 bytes decoded, scaled per
+        block, accumulated in fp32 -- and the gap left to explain is bf16 output rounding. The
+        control shifts every block scale one block along K, what a wrong scale index would do.
         """
         with tempfile.TemporaryDirectory() as work:
 
-            def run(capability, name, perturb=None):
+            def run(name, capability=None, perturb=None, mode="route"):
                 path = os.path.join(work, name)
-                _, launches, note = run_census("moe", capability,
-                                                 BLOCK_RECIPES[0], save_path=path,
-                                                 perturb=perturb)
-                self.assertGreater(launches, 0, f"{name}: nothing ran ({note})")
+                _, launches, note = run_census("moe", capability or 8.6, BLOCK_RECIPES[0],
+                                               save_path=path, perturb=perturb, mode=mode)
+                if mode == "reference":
+                    self.assertEqual(launches, 0,
+                                     f"{name}: a torch reference launched {launches} Triton "
+                                     f"kernels, so it is not independent of the route")
+                else:
+                    self.assertGreater(launches, 0, f"{name}: nothing ran ({note})")
                 self.assertEqual(note, "ran", f"{name}: {note}")
                 return torch.load(path, weights_only=True)
 
-            reference = run(12.0, "fp8-dot")
-            route = run(8.6, "w8a16")
-            control = run(8.6, "shifted-scales", perturb="shift")
+            reference = run("reference", mode="reference")
+            route = run("w8a16")
+            control = run("shifted-scales", perturb="shift")
+            scale = reference.norm().clamp_min(1.0)
+            gap = float((route - reference).norm() / scale)
+            control_gap = float((control - reference).norm() / scale)
 
         self.assertTrue(torch.isfinite(route).all(), "the Ampere route produced NaNs")
-        scale = reference.norm().clamp_min(1.0)
-        gap = float((route - reference).norm() / scale)
-        control_gap = float((control - reference).norm() / scale)
         self.assertLess(
-            gap, 0.06,
-            f"the two routes disagree by {gap:.4f}, far more than an e4m3 activation "
-            f"quantization explains: the byte decode or the block-scale indexing is wrong")
+            gap, 0.01,
+            f"the byte route is {gap:.4f} away from decoding the same bytes in torch, more "
+            f"than bf16 output rounding explains: the byte decode or the block-scale indexing "
+            f"is wrong")
         self.assertGreater(
             control_gap, 3 * gap,
             f"shifting the block scales moved the output by {control_gap:.4f} against the "
             f"{gap:.4f} being asserted, so this comparison could not tell a scale-index "
             f"mistake from a correct result")
+        if _host_runs_fp8():
+            # Where fp8 MMA executes the two Triton routes can be faced with each other too;
+            # e4m3 activations are the whole difference then.
+            with tempfile.TemporaryDirectory() as work:
+                path = os.path.join(work, "fp8-dot")
+                _, launches, note = run_census("moe", 12.0, BLOCK_RECIPES[0], save_path=path)
+                self.assertGreater(launches, 0, f"the fp8-dot route ran nothing ({note})")
+                self.assertEqual(note, "ran", f"the fp8-dot route: {note}")
+                native = torch.load(path, weights_only=True)
+            native_gap = float((native - reference).norm() / scale)
+            self.assertLess(
+                native_gap, 0.06,
+                f"the fp8-dot route is {native_gap:.4f} away from the same arithmetic in torch, "
+                f"more than quantizing the activations to e4m3 explains")
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
     def test_the_ampere_kv_write_stores_the_same_bytes_as_the_native_one(self):
@@ -429,23 +497,31 @@ class TestFp8ReachesNoTritonBelowSm89(unittest.TestCase):
         """
         with tempfile.TemporaryDirectory() as work:
 
-            def run(capability, name, perturb=None):
+            def run(capability, name, perturb=None, mode="route"):
                 path = os.path.join(work, name)
                 _, launches, note = run_census("kv", capability, BLOCK_RECIPES[0],
-                                               save_path=path, perturb=perturb)
-                self.assertEqual(launches, 1, f"{name}: one write was expected ({note})")
+                                               save_path=path, perturb=perturb, mode=mode)
+                self.assertEqual(launches, 1 if mode == "route" else 0,
+                                 f"{name}: {1 if mode == 'route' else 'no'} Triton write was "
+                                 f"expected ({note})")
                 self.assertEqual(note, "ran", f"{name}: {note}")
                 return torch.load(path, weights_only=True)
 
-            reference = run(12.0, "native")
+            reference = run(8.6, "torch-cast", mode="reference")
             route = run(8.6, "bytes")
             control = run(8.6, "shifted", perturb="shift")
+            native = run(12.0, "native") if _host_runs_fp8() else None
 
         self.assertTrue(torch.equal(reference, route),
-                        f"the two KV writes differ in {int((reference != route).sum())} of "
-                        f"{reference.numel()} bytes: the in-kernel e4m3 encode is not the cast")
+                        f"the byte route differs from torch's e4m3 cast in "
+                        f"{int((reference != route).sum())} of {reference.numel()} bytes: the "
+                        f"in-kernel e4m3 encode is not the cast")
         self.assertFalse(bool(torch.equal(reference, control)),
                          "even a shifted write agreed, so this comparison sees no data")
+        if native is not None:
+            self.assertTrue(torch.equal(native, route),
+                            f"the fused cast kernel and the byte route differ in "
+                            f"{int((native != route).sum())} bytes on a GPU that can run both")
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
     def test_the_route_we_choose_compiles_for_the_chip_we_ship(self):
@@ -480,9 +556,14 @@ class TestFp8ReachesNoTritonBelowSm89(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
     def test_census_sees_fp8_where_the_arch_allows_it(self):
-        """Non-vacuity: the MoE census must report fp8 args on an arch that allows them."""
+        """Non-vacuity: choosing the native route must put fp8 in the launch, and be seen doing it.
+
+        What is counted is what the launcher hands Triton, so a GPU that then refuses to compile
+        fp8e4nv still gives the verdict -- the census would otherwise be blind exactly on the
+        cards this file is about.
+        """
         carried, launches, note = run_census("moe", 12.0, 128)
-        self.assertGreater(launches, 0, f"nothing ran ({note})")
+        self.assertGreater(launches, 0, f"nothing was launched ({note})")
         self.assertTrue([name for _, _, name in carried],
                         f"the census cannot see fp8 at all ({note}): its other verdicts "
                         f"would pass on an empty record")
