@@ -12,6 +12,8 @@ import triton.language as tl
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.numerics import silu_approx_f32
 from sglang.kernels.ops.quantization.fp8_kernel import (
+    _e4m3_u8_to_f32,
+    fp8_dot_supported,
     per_token_group_quant_fp8,
     scaled_fp8_quant,
     sglang_per_token_group_quant_fp8,
@@ -361,6 +363,7 @@ def fused_moe_kernel(
     top_k: tl.constexpr,
     compute_type: tl.constexpr,
     use_fp8_w8a8: tl.constexpr,
+    use_fp8_w8a16: tl.constexpr,
     use_int8_w8a8: tl.constexpr,
     use_int8_w8a16: tl.constexpr,
     per_channel_quant: tl.constexpr,
@@ -511,13 +514,16 @@ def fused_moe_kernel(
         )
         b_scale = tl.load(b_scale_ptrs)
 
-    if use_fp8_w8a8 or use_int8_w8a8:
+    if use_fp8_w8a8 or use_fp8_w8a16 or use_int8_w8a8:
         # block-wise
         if group_k > 0 and group_n > 0:
-            if a_desc is not None:
-                a_scale_ptrs = a_scale_ptr + offs_token_id * stride_asm
-            else:
-                a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
+            if not use_fp8_w8a16:
+                # w8a16 keeps the activations in the compute type, so there is no
+                # activation scale to read
+                if a_desc is not None:
+                    a_scale_ptrs = a_scale_ptr + offs_token_id * stride_asm
+                else:
+                    a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
             if BLOCK_SIZE_N > group_n:
                 offs_bsn = offs_bn // group_n
             else:
@@ -581,6 +587,16 @@ def fused_moe_kernel(
         # We accumulate along the K dimension.
         if use_int8_w8a16:
             accumulator = tl.dot(a, b.to(compute_type), acc=accumulator)
+        elif use_fp8_w8a16:
+            # Triton has no fp8e4nv type on this arch, so the weight bytes are decoded
+            # here and the activations are not quantized at all.
+            offs_ks = k_start // group_k
+            b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
+            if b_scale.dtype == tl.uint8:
+                b_scale = ue8m0_to_fp32(b_scale)
+            accumulator += tl.dot(a, _e4m3_u8_to_f32(b).to(compute_type)) * b_scale[
+                None, :
+            ]
         elif use_fp8_w8a8 or use_int8_w8a8:
             if group_k > 0 and group_n > 0:
                 offs_ks = k_start // group_k
@@ -881,13 +897,32 @@ def invoke_fused_moe_kernel(
         assert not lora_preserve_base
         assert compute_type == tl.bfloat16
 
-    if use_fp8_w8a8:
+    # Before SM89 Triton cannot compile an fp8e4nv operand, so fp8 experts are read as raw
+    # e4m3 bytes and decoded in-register, as sm8_w8a16_block_fp8_linear does for dense.
+    fp8_w8a8 = use_fp8_w8a8 and fp8_dot_supported()
+    use_fp8_w8a16 = use_fp8_w8a8 and not fp8_w8a8
+    if use_fp8_w8a16:
+        assert block_shape is not None and B_scale is not None, (
+            "before SM89 only block-quantized fp8 experts are supported: the e4m3 "
+            "bytes are decoded in-register, which needs their block scales"
+        )
+        assert A.dtype != torch.float8_e4m3fn and A_scale is None, (
+            "activations must not be fp8 here: this route keeps them in their own dtype"
+        )
+        assert not (a_use_tma or b_use_tma), (
+            "the e4m3 byte route reads B through plain pointers"
+        )
+        assert triton.cdiv(B.shape[-2], block_shape[0]) == B_scale.shape[-2]
+        assert triton.cdiv(B.shape[-1], block_shape[1]) == B_scale.shape[-1]
+        B = B.view(torch.uint8)
+
+    if fp8_w8a8:
         swap_ab = should_enable_swap_ab(config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"])
     else:
         swap_ab = False
 
     padded_size = 0
-    if use_fp8_w8a8:
+    if fp8_w8a8:
         assert B_scale is not None
         if block_shape is None:
             # activation tensor-wise fp8 quantization, dynamic or static
@@ -941,7 +976,8 @@ def invoke_fused_moe_kernel(
     elif use_int8_w8a16 or use_int4_w4a16:
         assert B_scale is not None
         assert block_shape is None or block_shape[0] == 0
-    else:
+    elif not use_fp8_w8a16:
+        # The e4m3 byte route audited its own scales where it chose the route.
         assert A_scale is None
         assert B_scale is None
 
@@ -1106,7 +1142,8 @@ def invoke_fused_moe_kernel(
             MUL_ROUTED_WEIGHT=mul_routed_weight,
             top_k=top_k,
             compute_type=compute_type,
-            use_fp8_w8a8=use_fp8_w8a8,
+            use_fp8_w8a8=fp8_w8a8,
+            use_fp8_w8a16=use_fp8_w8a16,
             use_int8_w8a8=use_int8_w8a8,
             use_int8_w8a16=use_int8_w8a16,
             per_channel_quant=per_channel_quant,

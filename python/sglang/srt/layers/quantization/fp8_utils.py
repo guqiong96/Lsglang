@@ -2532,6 +2532,12 @@ def triton_w8a8_block_fp8_linear(
     act_scale_ue8m0: bool = False,
     weight_bf16: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if weight.dtype == torch.float8_e4m3fn and not fp8_dot_supported():
+        # Every backend's fallback finally lands here, so this is the one place that can
+        # keep an fp8 operand from reaching the Triton compiler, which has no such type.
+        return sm8_w8a16_block_fp8_linear(
+            input, weight, block_size, weight_scale, input_scale, bias
+        )
     if input_scale is not None:
         # Pre-quantized input: ``input`` is already fp8 and ``input_scale`` is
         # its per-group scale (row-major (M, cdiv(K, 128))). Produced on HIP by
