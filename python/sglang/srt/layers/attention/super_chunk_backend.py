@@ -49,6 +49,70 @@ _SC_DEBUG = is_super_chunk_debug()
 _SC_ACTIVE_LOGGED = False
 _SC_WARNED_REASONS = set()
 
+# Values that address a space a child view cannot express, each one a feature whose layout is
+# not the wrapper's sequential [lo, hi) one; unset on a plain EXTEND, so the test is one read.
+_CHILD_REFUSALS = (
+    ("attn_cp_metadata", "context parallel", None),
+    ("attn_dcp_metadata", "decode context parallel", None),
+    ("cp_positions", "context parallel", None),
+    ("cp_input_ids", "context parallel", None),
+    ("dcp_kv_mask", "decode context parallel", None),
+    ("encoder_lens", "encoder-decoder cross attention", None),
+    ("encoder_out_cache_loc", "encoder-decoder cross attention", None),
+    ("encoder_swa_replay", "encoder-decoder cross attention", None),
+    ("encoder_swa_row_floor", "encoder-decoder cross attention", None),
+    ("encoder_swa_compress_rows", "encoder-decoder cross attention", None),
+    ("dllm_prompt_mask", "diffusion-LM extend", None),
+    ("llada_image_conditioning_text_lens_cpu", "llada image conditioning", None),
+    ("multi_item_delimiter_indices", "multi-item delimiter rows", None),
+    ("ragged_verify_layout", "ragged verify layout", None),
+    # Per request, counting that request's own extend tokens: a child covering the middle of a
+    # request has no value for it, and the dsv4 backend zips it against the child's extend lens.
+    ("extend_logprob_start_lens_cpu", "prefill logprobs with a mid-request sub-chunk",
+     lambda fb: bool(getattr(fb, "return_logprob", False))
+     and bool(getattr(fb, "extend_logprob_start_lens_cpu", None))),
+)
+
+
+def _child_refused_reason(fb):
+    """Why a child view cannot describe this forward, or None if it can."""
+    for field, reason, predicate in _CHILD_REFUSALS:
+        value = getattr(fb, field, None)
+        if (value is not None) if predicate is None else predicate(fb):
+            return reason
+    return None
+
+# What a child may inherit because nothing it runs reads it as rows: a scalar, a forward-level
+# decision, or a feature the gate refuses. See the coverage cell in the test named below.
+_CHILD_BATCH_OWNED_FIELDS = {
+    "forward_mode": "an enum, identical for every child",
+    "global_forward_mode": "an enum, identical for every child",
+    "spec_algorithm": "an enum; a child drops spec_info instead",
+    "capture_hidden_mode": "a forward-level capture decision, one answer per forward",
+    "return_logprob": "a bool; the logprob rows are gathered above the token loop",
+    "is_extend_in_batch": "a bool about the batch, taken above the token loop",
+    "is_prefill_only": "a bool about the batch, taken above the token loop",
+    "dp_padding_mode": "an enum; dp-attention forwards are refused",
+    "num_token_non_padded": "a scalar padding count, not a per-token row",
+    "global_num_token_non_padded": "a scalar padding count, not a per-token row",
+    "global_num_token_non_padded_cpu": "a scalar padding count, not a per-token row",
+    "global_num_tokens_cpu": "a dp-attention list; such forwards are refused",
+    "max_seq_len_override": "a debug scalar, identical for every child",
+    "max_seq_len_host": "a debug scalar, identical for every child",
+    "reuse_dsa_topk_indices": "a bool set once per forward by index_topk_share",
+    "minimax_m3_precached_sparse_layers": "a list of layer numbers, not rows",
+    "iteration_ids": "an object of per-forward ids; spec forwards are refused",
+    "out_cache_loc_is_physical": "a bool saying whether out_cache_loc is physical",
+    "_attn_output": "a graph-replay buffer; capture is refused",
+    "_original_batch_size": "two-batch-overlap bookkeeping; TBO is refused",
+    "_original_forward_mode": "two-batch-overlap bookkeeping; TBO is refused",
+    "_original_num_tokens": "two-batch-overlap bookkeeping; TBO is refused",
+    "tbo_parent_dp_offset": "two-batch-overlap bookkeeping; TBO is refused",
+    "cross_attention_custom_mask": "encoder-decoder only; refused above",
+    "attn_tp_sequence_sharded": "a bool about the TP layout, one answer per forward",
+    "draft_step_fold": "a speculative-decoding flag; spec forwards are refused",
+}
+
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -125,7 +189,9 @@ def _super_chunk_unsupported_reason(
             )
         ):
             return "child would straddle a sequence boundary"
-    return None
+    # Worth the attribute reads only now that the forward is known to be cut: reading a value
+    # that addresses a space a child cannot express would be silent, so it runs monolithic.
+    return _child_refused_reason(fb)
 
 
 def _child_cut_align(primary: AttentionBackend) -> int:
@@ -269,6 +335,12 @@ def build_super_chunk_children(
         child.out_cache_loc = fb.out_cache_loc[tok]
         if fb.out_cache_loc_virtual is not None:
             child.out_cache_loc_virtual = fb.out_cache_loc_virtual[tok]
+        # mrope keeps tokens on dim 1, so the axis is declared, as in _SLICEABLE_KWARGS: the QSA
+        # backend ropes from it whenever it is set, and a child would rope the parent's rows.
+        if getattr(fb, "mrope_positions", None) is not None:
+            child.mrope_positions = _slice_token_axis(
+                fb.mrope_positions, fb.extend_num_tokens, lo, hi, axis=1
+            )
         dsv4_loc = fb.out_cache_loc_dsv4
         if dsv4_loc is not None:
             # The four packed pool locs are per-extend-token rows (the gate
@@ -362,25 +434,6 @@ def build_super_chunk_children(
     return children
 
 
-_SC_VERIFY_FIELDS = (
-    "raw_out_loc",
-    "seq_lens_casual",
-    "positions_casual",
-    "c4_out_loc",
-    "c128_out_loc",
-    "c1_out_loc",
-    "c2_out_loc",
-    "swa_page_indices",
-    "swa_topk_lengths",
-    "c4_topk_lengths_raw",
-    "c4_topk_lengths_clamp1",
-    "c128_topk_lengths_clamp1",
-    "c128_page_indices",
-)
-
-
-
-
 def _token_axis(tensor: torch.Tensor, token_total: int) -> int:
     """The token axis, by this file's one convention: a leading length-1 axis is
     the batch, so a pre-packed tensor keeps its tokens on dim 1, else dim 0.
@@ -393,8 +446,16 @@ def _token_axis(tensor: torch.Tensor, token_total: int) -> int:
     return axis
 
 
-def _slice_token_axis(tensor: torch.Tensor, token_total: int, lo: int, hi: int):
-    axis = _token_axis(tensor, token_total)
+def _slice_token_axis(tensor: torch.Tensor, token_total: int, lo: int, hi: int, axis=None):
+    """The tokens of a field, by axis or by the convention in _token_axis. The axis is
+    explicit wherever this file already knows it (see _SLICEABLE_KWARGS)."""
+    if axis is None:
+        axis = _token_axis(tensor, token_total)
+    else:
+        assert tensor.shape[axis] == token_total, (
+            f"{tuple(tensor.shape)} puts {tensor.shape[axis]} rows on the declared token "
+            f"axis {axis} but this forward carries {token_total} tokens"
+        )
     chunk = tensor.narrow(axis, lo, hi - lo)
     assert chunk.shape[axis] == hi - lo, (
         f"child slice of {tuple(tensor.shape)} covers {chunk.shape[axis]} of "
