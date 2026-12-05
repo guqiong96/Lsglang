@@ -98,8 +98,15 @@ class _Mode:
 
 
 def _parent(**extra):
-    """A three-request EXTEND batch with the fields the builders need."""
+    """A three-request EXTEND batch: every field at its real default, then what is needed."""
     fb = types.SimpleNamespace()
+    # Start from the dataclass defaults, so a field whose default is False or an empty list is
+    # present here exactly as it is in a forward: a fixture that omits fields hides refusals.
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+    for field in dataclasses.fields(ForwardBatch):
+        if field.default is not dataclasses.MISSING:
+            setattr(fb, field.name, field.default)
     fb.forward_mode = _Mode()
     fb.spec_info = None
     fb.tbo_children = None
@@ -251,6 +258,31 @@ class TestSuperChunkChildFieldCoverage(CustomTestCase):
                 _parent(mrope_positions=torch.arange(8, dtype=torch.int64).unsqueeze(0)),
                 [(0, 8)],
             )
+
+    def test_a_batch_at_its_real_defaults_is_not_refused(self):
+        """Every field defaults to off, so a default-shaped forward must still be cut."""
+        with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+            reason = _super_chunk_unsupported_reason(_parent(), 8)
+            self.assertIsNone(reason, f"a forward where every feature is off was refused: {reason}")
+
+    def test_a_refusal_field_refuses_only_while_it_holds_rows(self):
+        """Off must not refuse, rows must: the two directions of the same declaration."""
+        with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+            for field, reason, predicate in _CHILD_REFUSALS:
+                if predicate is not None or field in PROBE_SKIPPED:
+                    continue
+                for off in (False, torch.zeros(0, dtype=torch.int64), [], ()):
+                    self.assertIsNone(
+                        _super_chunk_unsupported_reason(_parent(**{field: off}), 8),
+                        f"{field}={off!r} holds no rows, so refusing it disables every forward",
+                    )
+                self.assertEqual(
+                    _super_chunk_unsupported_reason(
+                        _parent(**{field: PROBES.get(field, _tokens)()}), 8
+                    ),
+                    reason,
+                    f"{field} holding rows did not refuse, so a child reads it as the parent's",
+                )
 
     def test_each_refusal_refuses_for_its_feature(self):
         """A declared refusal has to refuse, or the declaration is a comment."""

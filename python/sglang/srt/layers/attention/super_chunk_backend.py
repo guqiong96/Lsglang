@@ -50,7 +50,7 @@ _SC_ACTIVE_LOGGED = False
 _SC_WARNED_REASONS = set()
 
 # Values that address a space a child view cannot express, each one a feature whose layout is
-# not the wrapper's sequential [lo, hi) one; unset on a plain EXTEND, so the test is one read.
+# not the wrapper's sequential [lo, hi) one; one counts only while it holds rows.
 _CHILD_REFUSALS = (
     ("attn_cp_metadata", "context parallel", None),
     ("attn_dcp_metadata", "decode context parallel", None),
@@ -74,11 +74,23 @@ _CHILD_REFUSALS = (
 )
 
 
+def _holds_rows(value) -> bool:
+    """Whether a field value carries rows: False, None and an empty container are all off --
+    a bool field defaults to False, so ``is not None`` alone would refuse every forward."""
+    if value is None or value is False:
+        return False
+    if torch.is_tensor(value):
+        return value.numel() > 0
+    if isinstance(value, (list, tuple, dict, set)):
+        return len(value) > 0
+    return True
+
+
 def _child_refused_reason(fb):
     """Why a child view cannot describe this forward, or None if it can."""
     for field, reason, predicate in _CHILD_REFUSALS:
         value = getattr(fb, field, None)
-        if (value is not None) if predicate is None else predicate(fb):
+        if predicate(fb) if predicate is not None else _holds_rows(value):
             return reason
     return None
 
