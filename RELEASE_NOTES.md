@@ -6,24 +6,19 @@ Needs lk_moe 2.9.4 -- the two ship as a pair.
 pip install lsglang==1.8.4
 ```
 
-## Fixed
+Two answers that depended on who else was in the forward no longer do. On the GPU-prefill path
+(`LK_GPU_PREFILL_SUB_M`), a prompt long enough to run in pieces roped the rows of the pieces in
+front of it -- wrong positions on a multimodal checkpoint, and a neighbour's rows when a second
+request shared the forward -- and where your prompt got cut came from whichever request happened
+to run in front. A request that runs alone is cut where it was cut before.
 
-- **A super-chunk child no longer ropes rows that are not its own.** A child sub-chunk handed
-  attention the parent's whole `mrope_positions`, so every sub-chunk after the first roped the
-  rows of the tokens before it -- beside a neighbour in the same forward, those rows belonged
-  to the neighbour. And a field that a child view cannot express is now read as absent when it
-  holds no rows: its `False` default used to refuse every forward, so nothing was ever cut.
-  Which rows each child ropes is asserted per sub-chunk under `LK_SUPER_CHUNK_DEBUG=1`.
-- **A prefill sub-chunk grid belongs to the request, not to the batch.** Cutting the packed
-  token axis at global multiples slid a later request's seams by whatever ran in front of it;
-  every sequence is now cut at its own multiples, so a neighbour cannot move them.
-- GPUs before SM89 read fp8 KV caches and fp8 weight blocks as e4m3 bytes and decode them
-  in-register, where Triton has no `fp8e4nv`; the shared e4m3 decoder returns NaN for the NaN
-  byte instead of the maximum value, and the dsv4 indexer names the decoder the way the merge
-  left it -- the old import failed at boot for any module loaded lazily.
+An fp8 KV cache or fp8 block-quantized experts used to fail at the first forward on a GPU before
+SM89 -- a 3090, an A100 -- because the kernels named a type Triton cannot compile there. They
+carry the bytes and read them back inside the kernel now. Checked byte for byte against the
+reference here; no end-to-end 3090 number yet.
 
-`launch/` gains the qwen38 5060 Ti recipe mirrored onto an nvme-resident PLE table, and the
-README links the Qwen4 3090 recipe.
+`launch/` has the qwen38 5060 Ti recipe with its PLE table on nvme. The README links the Qwen4
+recipe for 2x 3090.
 
 # lsglang 1.8.3 (from 1.8.1)
 
