@@ -27,6 +27,7 @@ import torch
 from sglang.srt.layers.attention.super_chunk_backend import (
     _CHILD_BATCH_OWNED_FIELDS,
     _CHILD_REFUSALS,
+    SuperChunkAttnBackend,
     _super_chunk_unsupported_reason,
     build_super_chunk_children,
 )
@@ -180,6 +181,57 @@ def _uncovered(reads, covered):
     return sorted(name for name in reads if name not in covered)
 
 
+def _rope_rows(fb):
+    """The rows a batch ropes from, as the [tokens, 3] layout the QSA kernel reads.
+
+    Asked of the consumer's own builder: the claim is about the rows the kernel sees, so
+    restating the axis here would put this file's reading above the code's.
+    """
+    from sglang.srt.layers.attention.qsa.metadata import build_rope_position_matrix
+
+    source = fb.mrope_positions if fb.mrope_positions is not None else fb.positions
+    return build_rope_position_matrix(source, fb.extend_num_tokens)
+
+
+class _RecordingBackend:
+    """Stands in for the attention backend: remembers every batch it was told to serve.
+
+    The wrapper builds children through ``creator``, so one class is both the primary and
+    each child; the log is what lets a cell tell a cut forward from a quiet monolithic one.
+    """
+
+    def __init__(self, log, role):
+        self.log = log
+        self.role = role
+        self.token_to_kv_pool = None
+        self.req_to_token_pool = None
+
+    def init_forward_metadata(self, forward_batch=None, **kwargs):
+        self.log.append((self.role, forward_batch))
+
+    def forward(self, q=None, k=None, v=None, layer=None, forward_batch=None, **kwargs):
+        self.log.append((self.role, forward_batch))
+        return torch.zeros(0, dtype=torch.bfloat16)
+
+
+def _drive_the_wrapper(parent, inner):
+    """Run the wrapper's own entry point; return (its plan, the batches it handed out)."""
+    log = []
+    backend = SuperChunkAttnBackend(
+        primary=_RecordingBackend(log, "primary"),
+        inner_size=inner,
+        creator=lambda: _RecordingBackend(log, "child"),
+    )
+    with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+        backend.init_forward_metadata(parent)
+    return backend.super_chunk_plan(), log
+
+
+def _mrope_fixture():
+    """[3, tokens] with three different axes, so a slice on the wrong one shows up."""
+    return torch.stack([_tokens(), 2 * _tokens(), 3 * _tokens()])
+
+
 class TestSuperChunkChildFieldCoverage(CustomTestCase):
     def test_every_field_the_attention_path_reads_is_covered(self):
         """Sliced, recomputed, declared batch-owned, or refused: a read has to pick one."""
@@ -313,6 +365,78 @@ class TestSuperChunkChildFieldCoverage(CustomTestCase):
             )
             fb.return_logprob = False
             self.assertIsNone(_super_chunk_unsupported_reason(fb, 8))
+
+    def test_every_child_ropes_the_parent_rows_it_covers(self):
+        """Through the loop rather than a hand-built child: the rows each child hands a backend.
+
+        Comparing a child this file built itself stayed green on a machine whose served
+        forwards never cut at all, so this cell runs the wrapper and first requires a cut.
+        """
+        for label, mrope in (
+            ("mrope_positions [3, tokens]", _mrope_fixture()),
+            ("positions [tokens]", None),
+        ):
+            with self.subTest(rope_source=label):
+                parent = _parent(**({} if mrope is None else {"mrope_positions": mrope}))
+                plan, log = _drive_the_wrapper(parent, 8)
+                self.assertIsNotNone(
+                    plan, "the forward ran monolithic, so no child row was ever compared"
+                )
+                self.assertGreater(
+                    len(plan), 1, f"one child cannot show a cut kept its rows apart: {plan}"
+                )
+                told = [(role, id(fb)) for role, fb in log]
+                for i, (_lo, _hi, child) in enumerate(plan):
+                    self.assertIn(
+                        ("child", id(child)),
+                        told,
+                        f"child {i} was never handed to a backend, so the plan is decoration",
+                    )
+                wanted = _rope_rows(parent)
+                rows = []
+                for i, (lo, hi, child) in enumerate(plan):
+                    got = _rope_rows(child)
+                    self.assertEqual(
+                        got.shape, wanted[lo:hi].shape,
+                        f"child {i} over [{lo}, {hi}) ropes {tuple(got.shape)} rows",
+                    )
+                    self.assertTrue(
+                        torch.equal(got, wanted[lo:hi]),
+                        f"child {i} over [{lo}, {hi}) ropes rows that are not the parent's: "
+                        f"{got[:, 0].tolist()} != {wanted[lo:hi, 0].tolist()}",
+                    )
+                    rows.append(got)
+                self.assertTrue(
+                    torch.equal(torch.cat(rows), wanted),
+                    "the children do not tile the parent's rope rows exactly once",
+                )
+
+    def test_a_child_handed_the_parent_rows_does_not_pass_the_cell_above(self):
+        """The control: give the builder back the parent tensor and the comparison must go red.
+
+        Only the children after the first are required to differ, because the first chunk's
+        rows are the same rows either way -- that is why the other cell compares per child.
+        """
+        parent = _parent(mrope_positions=_mrope_fixture())
+        wanted = _rope_rows(parent)
+        target = "sglang.srt.layers.attention.super_chunk_backend._slice_token_axis"
+        with mock.patch(target, lambda tensor, total, lo, hi, axis=None: tensor):
+            plan, _ = _drive_the_wrapper(parent, 8)
+            self.assertIsNotNone(
+                plan, "the patched build stopped cutting, so nothing below was tested"
+            )
+            wrong = []
+            for i, (lo, hi, child) in enumerate(plan):
+                try:
+                    ropes_parent_rows = not torch.equal(_rope_rows(child), wanted[lo:hi])
+                except (AssertionError, IndexError, RuntimeError):
+                    ropes_parent_rows = True  # cannot even state its own rows
+                if ropes_parent_rows:
+                    wrong.append(i)
+        self.assertTrue(
+            wrong,
+            "a child holding the parent's rope rows passed, so the row comparison proves nothing",
+        )
 
 
 if __name__ == "__main__":

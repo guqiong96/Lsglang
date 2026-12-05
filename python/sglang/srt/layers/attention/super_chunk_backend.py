@@ -349,7 +349,7 @@ def build_super_chunk_children(
             child.out_cache_loc_virtual = fb.out_cache_loc_virtual[tok]
         # mrope keeps tokens on dim 1, so the axis is declared, as in _SLICEABLE_KWARGS: the QSA
         # backend ropes from it whenever it is set, and a child would rope the parent's rows.
-        if getattr(fb, "mrope_positions", None) is not None:
+        if fb.mrope_positions is not None:
             child.mrope_positions = _slice_token_axis(
                 fb.mrope_positions, fb.extend_num_tokens, lo, hi, axis=1
             )

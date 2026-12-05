@@ -12,6 +12,7 @@ exactly one sequence (short remainder children are fine).
 Pure-python: no GPU, CPU tensors only.
 """
 
+import dataclasses
 import types
 import unittest
 from unittest import mock
@@ -45,6 +46,13 @@ def _fake_fb(seq_lens, prefix_lens=None, with_seq_lens=True, total=None):
             return False
 
     fb = types.SimpleNamespace()
+    # Every field at its real default first: a batch that omits fields hides the reads a
+    # child view makes, and the gate stays green on a field the served forward does carry.
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+    for _field in dataclasses.fields(ForwardBatch):
+        if _field.default is not dataclasses.MISSING:
+            setattr(fb, _field.name, _field.default)
     fb.forward_mode = _Mode()
     fb.spec_info = None
     fb.out_cache_loc_dsv4 = None
