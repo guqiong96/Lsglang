@@ -8,6 +8,10 @@ import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.kvcache.paged_rows import paged_layout, paged_row_offset
+from sglang.kernels.ops.quantization.fp8_emulate import (
+    f32_to_e4m3fn_u8,
+    fp8_native_supported,
+)
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -30,6 +34,8 @@ def set_mla_kv_buffer_kernel(
     # A paged buffer (`paged_layout`): buffer_stride is then its row stride.
     PAGE_SIZE: tl.constexpr = 1,
     PAGE_STRIDE: tl.constexpr = 0,
+    # With a uint8 buffer on a GPU whose Triton has no fp8e4nv type: encode the byte here.
+    E4M3_BYTES: tl.constexpr = False,
 ):
     pid_loc = tl.program_id(0)
     pid_blk = tl.program_id(1)
@@ -85,7 +91,10 @@ def set_mla_kv_buffer_kernel(
 
         src = tl.where(is_nope, src_nope, src_rope)
 
-    tl.store(dst_ptr, src, mask=mask & is_valid)
+    if E4M3_BYTES:
+        tl.store(dst_ptr, f32_to_e4m3fn_u8(src), mask=mask & is_valid)
+    else:
+        tl.store(dst_ptr, src, mask=mask & is_valid)
 
     if USE_GDC:
         tl.extra.cuda.gdc_launch_dependents()
@@ -379,9 +388,12 @@ def set_mla_kv_buffer_cast_triton(
     """Scatter bf16 rows into a lower-precision buffer (raw fp8), casting on
     store: one kernel instead of a cast per input plus the copy."""
     nope_dim, rope_dim = cache_k_nope.shape[-1], cache_k_rope.shape[-1]
+    # Before SM89 Triton cannot name fp8e4nv, so the buffer goes in as bytes and the
+    # kernel encodes each e4m3 byte instead of casting it.
+    e4m3_bytes = not fp8_native_supported()
     pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     set_mla_kv_buffer_kernel[(loc.numel(), 1)](
-        kv_buffer,
+        kv_buffer.view(torch.uint8) if e4m3_bytes else kv_buffer,
         cache_k_nope,
         cache_k_rope,
         loc,
@@ -394,6 +406,7 @@ def set_mla_kv_buffer_cast_triton(
         BLOCK=triton.next_power_of_2(nope_dim + rope_dim),
         DCP_RANK=dcp_rank,
         DCP_WORLD_SIZE=dcp_world_size,
+        E4M3_BYTES=e4m3_bytes,
         **pdl_kwargs,
     )
 

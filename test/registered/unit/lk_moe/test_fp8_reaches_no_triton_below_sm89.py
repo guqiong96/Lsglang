@@ -2,11 +2,12 @@
 
 Below Ada Triton has no ``fp8e4nv`` type at all: it raises while building the IR, so one
 fp8 tensor argument is enough to kill a boot with
-``type fp8e4nv not supported in this architecture``. Both halves of this fork keep the
-bytes out of it -- the dense half through ``sm8_w8a16_block_fp8_linear``, the MoE half
-through the in-register decode in ``fused_moe_kernel`` -- and this file is what catches it
-when one of them starts handing fp8 over again, as a 3090 boot with no resident expert
-layer did. Every model the launch directory names must boot on SM80+.
+``type fp8e4nv not supported in this architecture``. All three places this fork hands fp8
+to Triton keep the bytes out of it -- dense through ``sm8_w8a16_block_fp8_linear``, MoE
+through the in-register decode in ``fused_moe_kernel``, the MLA fp8 KV write through the
+in-register encode in ``set_mla_kv_buffer_kernel`` -- and this file is what catches it when
+one of them starts handing fp8 over again, as a 3090 boot with no resident expert layer did.
+Every model the launch directory names must boot on SM80+.
 
 The census below records what each Triton launch is handed and asks Triton's own option
 parser which fp8 names an arch compiles; the rule is never re-derived here. Cells run in a
@@ -29,7 +30,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.quantization.fp8_kernel import _e4m3_u8_to_f32
+from sglang.kernels.ops.quantization.fp8_emulate import e4m3fn_u8_to_f32
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -49,7 +50,7 @@ CHILD = "--fp8-census-child"
 @triton.jit
 def _decode_bytes(Values, Out, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
-    tl.store(Out + offs, _e4m3_u8_to_f32(tl.load(Values + offs)))
+    tl.store(Out + offs, e4m3fn_u8_to_f32(tl.load(Values + offs)))
 
 
 def supported_fp8_names(capability):
@@ -186,10 +187,10 @@ if compile_for:
 torch.cuda.init()
 from sglang.srt.runtime_context import publish
 from sglang.srt.server_args import ServerArgs
-from sglang.kernels.ops.quantization import fp8_kernel
+from sglang.kernels.ops.quantization import fp8_emulate
 
 publish(ServerArgs(model_path="dummy"), role="test")
-fp8_kernel.fp8_dot_supported.cache_clear()
+fp8_emulate.fp8_native_supported.cache_clear()
 
 H, I, E, TOPK, M = GEOMETRY
 device = "cuda"
@@ -241,6 +242,22 @@ if component == "moe":
                 padded, False, top_k, config, tl.bfloat16, True, False, False, False,
                 False, [block, block])
         return out
+elif component == "kv":
+    from sglang.kernels.ops.kvcache.mla_buffer import set_mla_kv_buffer_cast_triton
+
+    NOPE_DIM, ROPE_DIM, SLOTS = 512, 64, 32
+    ROWS = min(M, SLOTS // 2)
+    nope = torch.randn(ROWS, NOPE_DIM, dtype=torch.bfloat16, device=device)
+    rope = torch.randn(ROWS, ROPE_DIM, dtype=torch.bfloat16, device=device)
+    LOC = torch.randperm(SLOTS, device=device, dtype=torch.int64)[:ROWS]
+
+    def go():
+        # NaN-filled rows: a byte the write forgets stays visible in the saved result.
+        rows = torch.full((SLOTS, NOPE_DIM + ROPE_DIM), float("nan"),
+                          dtype=torch.bfloat16, device=device).to(f8)
+        set_mla_kv_buffer_cast_triton(rows, LOC, nope, rope,
+                                      dcp_world_size=1, dcp_rank=0)
+        return rows.view(torch.uint8).float()
 else:
     from sglang.srt.layers.quantization.fp8_utils import dispatch_w8a8_block_fp8_linear
 
@@ -254,10 +271,13 @@ else:
             [block, block], SCALE)
 
 if perturb == "shift":
-    # One block along K: the test that a wrong block-scale index would move the output too.
+    # A shift the compared output must notice: one block along K for a GEMM (what a wrong
+    # block-scale index would do), one row for the KV write (what a wrong loc would do).
     if component == "moe":
         scales = {key: torch.roll(value, shifts=1, dims=value.ndim - 1)
                   for key, value in scales.items()}
+    elif component == "kv":
+        LOC = (LOC + 1) % SLOTS
     else:
         SCALE = torch.roll(SCALE, shifts=1, dims=SCALE.ndim - 1)
 
@@ -306,7 +326,7 @@ class TestFp8ReachesNoTritonBelowSm89(unittest.TestCase):
                 f"block {block}x{block}: the MoE Triton launcher hands fp8 bytes to an arch "
                 f"that cannot compile them, so a 3090 boot dies inside fused_moe_kernel. "
                 f"Offenders: {sorted(set(bad))}. invoke_fused_moe_kernel is meant to pass "
-                f"B.view(torch.uint8) with use_fp8_w8a16 when fp8_dot_supported() is false.")
+                f"B.view(torch.uint8) with use_fp8_w8a16 when fp8_native_supported() is false.")
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
     def test_dense_block_fp8_sends_no_fp8_arg_below_sm89(self):
@@ -321,6 +341,23 @@ class TestFp8ReachesNoTritonBelowSm89(unittest.TestCase):
             self.assertEqual(self._uncompilable(carried), [],
                              f"dense block {block} ({launches} launches): "
                              f"{sorted({tuple(item) for item in carried})} ({note})")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
+    def test_mla_fp8_kv_write_sends_no_fp8_arg_below_sm89(self):
+        """The MLA fp8 KV write is the third place an fp8 value could reach Triton.
+
+        It needs the same treatment as a GEMM: Triton refuses fp8e4nv however it appears,
+        so the fused cast-on-store kernel has to encode the byte itself.
+        """
+        carried, launches, note = run_census("kv", 8.6, BLOCK_RECIPES[0])
+        self.assertNotEqual(launches, 0, f"no launch ran at all ({note})")
+        bad = self._uncompilable(carried)
+        self.assertFalse(
+            bad,
+            f"the MLA fp8 KV write hands fp8 to an arch that cannot compile it, so an "
+            f"MLA model with --kv-cache-dtype fp8_e4m3 dies at its first write. "
+            f"Offenders: {sorted(set(bad))}. set_mla_kv_buffer_cast_triton is meant to "
+            f"pass the buffer as bytes with E4M3_BYTES when fp8_native_supported() is false.")
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
     def test_the_e4m3_byte_decode_matches_the_fp8_type(self):
@@ -383,6 +420,34 @@ class TestFp8ReachesNoTritonBelowSm89(unittest.TestCase):
             f"mistake from a correct result")
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
+    def test_the_ampere_kv_write_stores_the_same_bytes_as_the_native_one(self):
+        """The byte route must store what the hardware cast would have, byte for byte.
+
+        Nothing is lost on this route -- the encoder is the e4m3 cast done in int/fp32 -- so
+        the comparison is exact rather than approximate. Shifting the loc is the control that
+        proves the two buffers are being read and not just allocated the same size.
+        """
+        with tempfile.TemporaryDirectory() as work:
+
+            def run(capability, name, perturb=None):
+                path = os.path.join(work, name)
+                _, launches, note = run_census("kv", capability, BLOCK_RECIPES[0],
+                                               save_path=path, perturb=perturb)
+                self.assertEqual(launches, 1, f"{name}: one write was expected ({note})")
+                self.assertEqual(note, "ran", f"{name}: {note}")
+                return torch.load(path, weights_only=True)
+
+            reference = run(12.0, "native")
+            route = run(8.6, "bytes")
+            control = run(8.6, "shifted", perturb="shift")
+
+        self.assertTrue(torch.equal(reference, route),
+                        f"the two KV writes differ in {int((reference != route).sum())} of "
+                        f"{reference.numel()} bytes: the in-kernel e4m3 encode is not the cast")
+        self.assertFalse(bool(torch.equal(reference, control)),
+                         "even a shifted write agreed, so this comparison sees no data")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
     def test_the_route_we_choose_compiles_for_the_chip_we_ship(self):
         """Compile the chosen route *for* SM80 rather than infer it from the dtypes.
 
@@ -400,6 +465,18 @@ class TestFp8ReachesNoTritonBelowSm89(unittest.TestCase):
             self.assertIn("refused", control,
                           f"block {block}: the fp8-dot route {control_args} also built for "
                           f"SM80, so this verdict proves nothing ({control})")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
+    def test_the_kv_write_we_choose_compiles_for_sm80(self):
+        """The compile verdict for the KV writer, with the native write as its control."""
+        _, launches, note = run_census("kv", 8.6, BLOCK_RECIPES[0], compile_for="sm80")
+        self.assertNotEqual(launches, 0, f"nothing ran at all ({note})")
+        self.assertNotIn("refused", note,
+                         f"the KV write chosen for Ampere does not compile for SM80 ({note})")
+        _, _, control = run_census("kv", 12.0, BLOCK_RECIPES[0], compile_for="sm80")
+        self.assertIn("refused", control,
+                      f"the native fp8 write also built for SM80, so this verdict proves "
+                      f"nothing ({control})")
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
     def test_census_sees_fp8_where_the_arch_allows_it(self):

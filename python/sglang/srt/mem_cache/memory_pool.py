@@ -58,6 +58,7 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
     quantize_k_cache,
     quantize_k_cache_separate,
 )
+from sglang.kernels.ops.quantization.fp8_emulate import fp8_native_supported
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
@@ -5287,6 +5288,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
     ) -> None:
+        if cache_k_nope.dtype == fp8_dtype and not fp8_native_supported():
+            # Triton has no fp8e4nv type before SM89, not even as a load: scatter the bytes
+            # of the same write, which is what the DSA path already hands it.
+            dst_buffer = dst_buffer.view(torch.uint8)
+            cache_k_nope = cache_k_nope.view(torch.uint8)
+            if cache_k_rope is not None:
+                cache_k_rope = cache_k_rope.view(torch.uint8)
         if self.write_loc_is_dcp_resolved or self.dcp_replicated:
             set_mla_kv_buffer_triton(dst_buffer, loc, cache_k_nope, cache_k_rope)
         else:
