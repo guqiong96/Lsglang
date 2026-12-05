@@ -747,7 +747,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     global_late_layer_num_tokens_cpu: Optional[List[int]] = None
     global_late_layer_tail_graph_compatible: bool = False
 
-    # For Qwen2-VL
+    # mrope checkpoints (VL): [axes, tokens], tokens on the LAST axis.
     mrope_positions: torch.Tensor = None
 
     # For two-batch overlap
