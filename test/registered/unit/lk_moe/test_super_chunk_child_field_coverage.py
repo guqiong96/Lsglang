@@ -48,8 +48,8 @@ PREFIX = [100, 0, 50]
 CUTS = [(0, 8), (8, 20), (20, 24)]
 
 
-def _tokens():
-    return torch.arange(TOTAL, dtype=torch.int64)
+def _tokens(total=TOTAL):
+    return torch.arange(total, dtype=torch.int64)
 
 
 def _packed_locs():
@@ -98,8 +98,12 @@ class _Mode:
         return False
 
 
-def _parent(**extra):
-    """A three-request EXTEND batch: every field at its real default, then what is needed."""
+def _parent(new_seqs=None, new_prefix=None, **extra):
+    """An EXTEND batch: every field at its real default, then what is needed.
+
+    The token axis follows ``new_seqs``, so one builder serves both the three-request fixture
+    and a packed batch where the subject shares its forward with a neighbour.
+    """
     fb = types.SimpleNamespace()
     # Start from the dataclass defaults, so a field whose default is False or an empty list is
     # present here exactly as it is in a forward: a fixture that omits fields hides refusals.
@@ -108,6 +112,14 @@ def _parent(**extra):
     for field in dataclasses.fields(ForwardBatch):
         if field.default is not dataclasses.MISSING:
             setattr(fb, field.name, field.default)
+    seqs = list(SEQ_LENS) if new_seqs is None else list(new_seqs)
+    if new_prefix is not None:
+        prefix = list(new_prefix)
+    elif new_seqs is None:
+        prefix = list(PREFIX)
+    else:
+        prefix = [0] * len(seqs)  # a caller that changed the batch owns its prefixes too
+    total = sum(seqs)
     fb.forward_mode = _Mode()
     fb.spec_info = None
     fb.tbo_children = None
@@ -116,18 +128,18 @@ def _parent(**extra):
     fb.out_cache_loc_dsv4 = None
     fb.global_num_tokens_cpu = None
     fb.return_logprob = False
-    fb.batch_size = len(SEQ_LENS)
-    fb.extend_num_tokens = TOTAL
-    fb.extend_seq_lens_cpu = list(SEQ_LENS)
-    fb.extend_prefix_lens_cpu = list(PREFIX)
-    fb.input_ids = _tokens()
-    fb.positions = _tokens()
-    fb.out_cache_loc = _tokens()
+    fb.batch_size = len(seqs)
+    fb.extend_num_tokens = total
+    fb.extend_seq_lens_cpu = seqs
+    fb.extend_prefix_lens_cpu = prefix
+    fb.input_ids = _tokens(total)
+    fb.positions = _tokens(total)
+    fb.out_cache_loc = _tokens(total)
     fb.out_cache_loc_virtual = None
-    fb.req_pool_indices = torch.arange(len(SEQ_LENS), dtype=torch.int64) + 100
-    fb.seq_lens = torch.tensor([p + s for p, s in zip(PREFIX, SEQ_LENS)], dtype=torch.int64)
+    fb.req_pool_indices = torch.arange(len(seqs), dtype=torch.int64) + 100
+    fb.seq_lens = torch.tensor([p + s for p, s in zip(prefix, seqs)], dtype=torch.int64)
     fb.seq_lens_cpu = fb.seq_lens.to("cpu")
-    fb.seq_lens_sum = int(sum(PREFIX) + sum(SEQ_LENS))
+    fb.seq_lens_sum = int(sum(prefix) + sum(seqs))
     fb.forward_metadata_ready = True
     for name, value in extra.items():
         setattr(fb, name, value)
@@ -227,9 +239,55 @@ def _drive_the_wrapper(parent, inner):
     return backend.super_chunk_plan(), log
 
 
-def _mrope_fixture():
+def _mrope_fixture(total=TOTAL):
     """[3, tokens] with three different axes, so a slice on the wrong one shows up."""
-    return torch.stack([_tokens(), 2 * _tokens(), 3 * _tokens()])
+    tokens = _tokens(total)
+    return torch.stack([tokens, 2 * tokens, 3 * tokens])
+
+
+def _own_rope_fields(prefixes, seq_lens, mrope):
+    """Positions a request owns (prefix + its own index), laid out in batch order.
+
+    A request's positions come from its own sequence, not from where its rows happen to sit in a
+    packed batch, so a batch-shape comparison has to say so or it only compares layout offsets.
+    """
+    positions = torch.cat(
+        [p + torch.arange(length, dtype=torch.int64) for p, length in zip(prefixes, seq_lens)]
+    )
+    if not mrope:
+        return {"positions": positions}
+    return {"mrope_positions": torch.stack([positions, 2 * positions, 3 * positions])}
+
+
+def _same_rows(first, second):
+    """Whether two per-token row maps hold the same rows (dict equality cannot ask tensors)."""
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    if sorted(first) != sorted(second):
+        return False
+    return all(torch.equal(first[k], second[k]) for k in first)
+
+
+def _rows_each_token_ropes(fb, offset, inner):
+    """Rows the wrapper hands a backend, per token of the request that starts at ``offset``.
+
+    Keyed by that request's own token index, so two batch shapes of the same request can be
+    compared without either one's layout leaking into the comparison.
+    """
+    plan, _ = _drive_the_wrapper(fb, inner)
+    if plan is None:
+        return None
+    rows = {}
+    for lo, hi, child in plan:
+        if hi <= offset:
+            continue  # a child of somebody else's
+        try:
+            got = _rope_rows(child)
+        except Exception:
+            return "unstateable"  # a child that cannot state its own rows
+        for k in range(max(lo, offset), hi):
+            rows[k - offset] = got[k - lo]
+    return rows
 
 
 class TestSuperChunkChildFieldCoverage(CustomTestCase):
@@ -456,6 +514,69 @@ class TestSuperChunkChildFieldCoverage(CustomTestCase):
             with self.assertRaises(AssertionError) as caught:
                 build_super_chunk_children(parent, CUTS)
         self.assertIn("ropes", str(caught.exception))
+
+    def test_a_request_ropes_the_same_rows_alone_and_beside_a_neighbour(self):
+        """The dual-request shape: packing must not reach a request's rope rows.
+
+        Cuts are at grid UNION sequence boundaries, so a child sits inside one sequence and its
+        rows are its own request's, whoever else shares the forward. The neighbour is put FIRST,
+        so a child handed the parent's tensor would rope the neighbour's rows.
+        """
+        neighbour, subject, inner = 6, 18, 8
+        for source, mrope in (
+            ("mrope_positions [3, tokens]", True), ("positions [tokens]", False)
+        ):
+            with self.subTest(rope_source=source):
+                alone = _parent(
+                    new_seqs=[subject], new_prefix=[7],
+                    **_own_rope_fields([7], [subject], mrope),
+                )
+                packed = _parent(
+                    new_seqs=[neighbour, subject], new_prefix=[0, 7],
+                    **_own_rope_fields([0, 7], [neighbour, subject], mrope),
+                )
+                runs = {}
+                # The subject starts at 0 alone and after the neighbour's rows when packed.
+                for batch, fb, offset in (("alone", alone, 0), ("packed", packed, neighbour)):
+                    rows = _rows_each_token_ropes(fb, offset, inner)
+                    self.assertIsInstance(
+                        rows, dict, f"{batch}: no cut ran, so no row was compared"
+                    )
+                    self.assertEqual(
+                        sorted(rows), list(range(subject)),
+                        f"{batch}: the subject's children do not cover its {subject} tokens once",
+                    )
+                    runs[batch] = rows
+                moved = [
+                    k for k in sorted(runs["alone"])
+                    if not torch.equal(runs["alone"][k], runs["packed"][k])
+                ]
+                self.assertEqual(
+                    moved, [],
+                    f"{len(moved)} of {subject} tokens rope different rows because a neighbour "
+                    f"shared the forward, first at token {moved[:1]}",
+                )
+
+    def test_a_packed_batch_shows_a_child_that_inherited_the_parent_rows(self):
+        """The control: hand every child the parent's rows and the packed run must go red.
+
+        Run alone, inherited rows are right for the first child and wrong for the rest; only the
+        neighbour-first batch makes them belong to another request.
+        """
+        neighbour, subject, offset, inner = 6, 18, 6, 8
+        packed = _parent(
+            new_seqs=[neighbour, subject], new_prefix=[0, 7],
+            **_own_rope_fields([0, 7], [neighbour, subject], True),
+        )
+        clean = _rows_each_token_ropes(packed, offset, inner)
+        self.assertIsInstance(clean, dict, "the packed batch stopped cutting")
+        target = "sglang.srt.layers.attention.super_chunk_backend._slice_token_axis"
+        with mock.patch(target, lambda tensor, total, lo, hi, axis=None: tensor):
+            broken = _rows_each_token_ropes(packed, offset, inner)
+        self.assertFalse(
+            _same_rows(clean, broken),
+            "a child holding the parent's rows passed the packed comparison too",
+        )
 
 
 if __name__ == "__main__":
