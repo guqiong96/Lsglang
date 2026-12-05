@@ -28,6 +28,10 @@ from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
+from sglang.kernels.ops.quantization.fp8_emulate import (
+    e4m3fn_u8_to_f32,
+    kv_cache_reads_as_e4m3_bytes,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
 
@@ -461,6 +465,7 @@ def _fwd_kernel(
     PAGE_SIZE: tl.constexpr = 1,
     IDENTITY_KV_INDICES: tl.constexpr = False,
     BF16_DOT: tl.constexpr = False,
+    KV_E4M3_BYTES: tl.constexpr = False,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
     aux0_stride_t=0,
@@ -632,6 +637,8 @@ def _fwd_kernel(
                 mask=(mask_n[None, :]) & (mask_d[:, None]),
                 other=0.0,
             )
+            if KV_E4M3_BYTES:
+                k = e4m3fn_u8_to_f32(k).to(q.dtype)
             # gfx1250: triton tl.dot(fp8, fp8) returns garbage (~1e34+) for contraction
             # dim K>=128 (K=64 ok). This prefix read fires when a radix-cache prefix is
             # reused (prefill reads the cached fp8 KV), and the MLA nope dot has K=512,
@@ -663,6 +670,8 @@ def _fwd_kernel(
                     mask=mask_n[None, :],
                     other=0.0,
                 )
+                if KV_E4M3_BYTES:
+                    kpe = e4m3fn_u8_to_f32(kpe).to(qpe.dtype)
                 if IS_GFX1250 or BF16_DOT:
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 else:
@@ -726,6 +735,8 @@ def _fwd_kernel(
                 mask=mask_n[:, None] & mask_dv[None, :],
                 other=0.0,
             )
+            if KV_E4M3_BYTES:
+                v = e4m3fn_u8_to_f32(v).to(q.dtype)
             if USE_FP8_PREFIX:
                 p_dot = (p * FP8_MAX).to(v.dtype)
                 acc = acc * re_scale[:, None] + tl.dot(p_dot, v) * (v_scale / FP8_MAX)
@@ -1188,6 +1199,13 @@ def extend_attention_fwd(
         v_buffer, page_size
     )
 
+    # Below Ada Triton cannot name the fp8 type, so the cache is handed over as bytes and
+    # decoded in registers (see kv_cache_reads_as_e4m3_bytes).
+    kv_e4m3_bytes = kv_cache_reads_as_e4m3_bytes(k_buffer.dtype)
+    if kv_e4m3_bytes:
+        k_buffer = k_buffer.view(torch.uint8)
+        v_buffer = v_buffer.view(torch.uint8)
+
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
         score_mod, aux_tensors
     )
@@ -1258,6 +1276,7 @@ def extend_attention_fwd(
         PAGE_SIZE=page_size,
         IDENTITY_KV_INDICES=identity_kv_indices,
         BF16_DOT=bf16_dot,
+        KV_E4M3_BYTES=kv_e4m3_bytes,
         SCORE_MOD=score_mod,
         Aux0=aux0,
         aux0_stride_t=aux0_stride_t,
@@ -1314,6 +1333,7 @@ def _fwd_kernel_unified(
     HAS_SINK: tl.constexpr,
     IS_GFX1250: tl.constexpr = False,
     PAGE_SIZE: tl.constexpr = 1,
+    KV_E4M3_BYTES: tl.constexpr = False,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
     aux0_stride_t=0,
@@ -1496,6 +1516,8 @@ def _fwd_kernel_unified(
                 mask=(mask_n[None, :]) & (mask_d[:, None]),
                 other=0.0,
             )
+            if KV_E4M3_BYTES:
+                k = e4m3fn_u8_to_f32(k).to(q.dtype)
 
             # gfx1250: triton tl.dot(fp8, fp8) returns garbage (~1e34+) for contraction
             # dim K>=128 (K=64 ok). This prefix read fires when a radix-cache prefix is
@@ -1527,6 +1549,8 @@ def _fwd_kernel_unified(
                     mask=mask_n[None, :],
                     other=0.0,
                 )
+                if KV_E4M3_BYTES:
+                    kpe = e4m3fn_u8_to_f32(kpe).to(qpe.dtype)
                 if IS_GFX1250:
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 else:
@@ -1584,6 +1608,8 @@ def _fwd_kernel_unified(
                 mask=mask_n[:, None] & mask_dv[None, :],
                 other=0.0,
             )
+            if KV_E4M3_BYTES:
+                v = e4m3fn_u8_to_f32(v).to(q.dtype)
             # keep softmax weights p in fp32 for the P·V dot (do not downcast to bf16)
             # on gfx1250; on other platforms restore the original p.to(v.dtype) cast.
             # TODO: remove this branch once the gfx1250 bf16 P·V issue is resolved.
@@ -1716,6 +1742,13 @@ def extend_attention_fwd_unified(
         score_mod, aux_tensors
     )
 
+    # Below Ada Triton cannot name the fp8 type, so the cache is handed over as bytes and
+    # decoded in registers (see kv_cache_reads_as_e4m3_bytes).
+    kv_e4m3_bytes = kv_cache_reads_as_e4m3_bytes(k_buffer.dtype)
+    if kv_e4m3_bytes:
+        k_buffer = k_buffer.view(torch.uint8)
+        v_buffer = v_buffer.view(torch.uint8)
+
     _fwd_kernel_unified[grid](
         q,
         o,
@@ -1759,6 +1792,7 @@ def extend_attention_fwd_unified(
         HAS_SINK=HAS_SINK,
         IS_GFX1250=_is_gfx1250,
         PAGE_SIZE=page_size,
+        KV_E4M3_BYTES=kv_e4m3_bytes,
         SCORE_MOD=score_mod,
         Aux0=aux0,
         aux0_stride_t=aux0_stride_t,

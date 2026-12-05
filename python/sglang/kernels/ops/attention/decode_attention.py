@@ -32,6 +32,10 @@ from sglang.kernels.ops.attention.score_mod import (
     relative_bias_score_mod,
     unpack_aux_tensors,
 )
+from sglang.kernels.ops.quantization.fp8_emulate import (
+    e4m3fn_u8_to_f32,
+    kv_cache_reads_as_e4m3_bytes,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_core_count,
@@ -294,6 +298,7 @@ def _fwd_kernel_stage1(
     aux0_len=0,
     uneven_batch=None,
     ROTATE_BATCH: tl.constexpr = False,
+    KV_E4M3_BYTES: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -366,6 +371,8 @@ def _fwd_kernel_stage1(
                 mask=(offs_n[:, None] < split_kv_end) & (mask_d[None, :]),
                 other=0.0,
             )
+            if KV_E4M3_BYTES:
+                k = e4m3fn_u8_to_f32(k).to(q.dtype)
             # Reduce in fp32; a bf16 tl.sum rounds each partial sum in compiler order.
             # Cast the product, not q and k, to avoid a fp32 [BLOCK_N, D] tile.
             qk = tl.sum((q[None, :] * k).to(tl.float32), 1)
@@ -411,6 +418,8 @@ def _fwd_kernel_stage1(
                 mask=(offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
                 other=0.0,
             )
+            if KV_E4M3_BYTES:
+                v = e4m3fn_u8_to_f32(v).to(q.dtype)
 
             n_e_max = tl.maximum(tl.max(qk, 0), e_max)
             re_scale = tl.exp(e_max - n_e_max)
@@ -471,6 +480,13 @@ def _decode_att_m_fwd(
     MAX_KV_SPLITS = max_kv_splits
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
+
+    # Below Ada Triton cannot name the fp8 type, so the cache is handed over as bytes and
+    # decoded in registers (see kv_cache_reads_as_e4m3_bytes).
+    kv_e4m3_bytes = kv_cache_reads_as_e4m3_bytes(k_buffer.dtype)
+    if kv_e4m3_bytes:
+        k_buffer = k_buffer.view(torch.uint8)
+        v_buffer = v_buffer.view(torch.uint8)
 
     kv_head_num = k_buffer.shape[-2]
 
@@ -542,6 +558,7 @@ def _decode_att_m_fwd(
         aux0_len=aux0_len,
         uneven_batch=uneven_batch,
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
+        KV_E4M3_BYTES=kv_e4m3_bytes,
     )
 
 
@@ -597,6 +614,7 @@ def _fwd_grouped_kernel_stage1(
     uneven_batch=None,
     ROTATE_BATCH: tl.constexpr = False,
     SPLIT_STRIDE: tl.constexpr = 0,
+    KV_E4M3_BYTES: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(0)
     cur_head_id = tl.program_id(1)
@@ -698,7 +716,7 @@ def _fwd_grouped_kernel_stage1(
             # bf16 cache. (Do NOT "optimize" this back to q.to(fp8) on gfx1250.)
             # On all other platforms keep the original downcast of q to the KV dtype.
             # TODO: remove this branch once the gfx1250 fp8 tl.dot issue is resolved.
-            if IS_GFX1250:
+            if IS_GFX1250 or KV_E4M3_BYTES:
                 q_k = q
             else:
                 q_k = q.to(K_Buffer.dtype.element_ty)
@@ -729,6 +747,8 @@ def _fwd_grouped_kernel_stage1(
                     mask=(offs_n[None, :] < split_kv_end) & (mask_d[:, None]),
                     other=0.0,
                 )
+                if KV_E4M3_BYTES:
+                    k = e4m3fn_u8_to_f32(k).to(q_k.dtype)
                 if IS_GFX1250:
                     qk = tl.dot(q_k, k.to(q_k.dtype))
                 else:
@@ -747,6 +767,8 @@ def _fwd_grouped_kernel_stage1(
                         mask=(offs_n[None, :] < split_kv_end) & (mask_dpe[:, None]),
                         other=0.0,
                     )
+                    if KV_E4M3_BYTES:
+                        kpe = e4m3fn_u8_to_f32(kpe).to(qpe.dtype)
                     qk += tl.dot(qpe, kpe.to(qpe.dtype))
                 qk *= sm_scale_withk
 
@@ -795,6 +817,8 @@ def _fwd_grouped_kernel_stage1(
                         mask=(offs_n[:, None] < split_kv_end) & (mask_dv[None, :]),
                         other=0.0,
                     )
+                    if KV_E4M3_BYTES:
+                        v = e4m3fn_u8_to_f32(v).to(q.dtype)
 
                 n_e_max = tl.maximum(tl.max(qk, 1), e_max)
                 re_scale = tl.exp(e_max - n_e_max)
@@ -867,6 +891,13 @@ def _decode_grouped_att_m_fwd(
     BLOCK = 32
     Lk = k_buffer.shape[-1]
     Lv = v_buffer.shape[-1]
+
+    # Below Ada Triton cannot name the fp8 type, so the cache is handed over as bytes and
+    # decoded in registers (see kv_cache_reads_as_e4m3_bytes).
+    kv_e4m3_bytes = kv_cache_reads_as_e4m3_bytes(k_buffer.dtype)
+    if kv_e4m3_bytes:
+        k_buffer = k_buffer.view(torch.uint8)
+        v_buffer = v_buffer.view(torch.uint8)
 
     # [TODO] work around shmem limit on MI3xx
     if _is_hip and Lk >= 576:
@@ -985,6 +1016,7 @@ def _decode_grouped_att_m_fwd(
         USE_FORCED=forced_kv_splits > 0,
         uneven_batch=uneven_batch,
         ROTATE_BATCH=_rotate_batch(batch, uneven_batch),
+        KV_E4M3_BYTES=kv_e4m3_bytes,
         SPLIT_STRIDE=split_stride,
         **extra_kargs,
     )

@@ -34,7 +34,7 @@ from sglang.kernels.ops.quantization.fp8_emulate import e4m3fn_u8_to_f32
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-register_cuda_ci(est_time=330, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=900, stage="base-b", runner_config="1-gpu-small")
 
 BELOW_SM89 = (80, 86)
 AT_OR_ABOVE_SM89 = (89, 120)
@@ -198,6 +198,10 @@ if compile_for:
 
     triton.knobs.runtime.override_arch = compile_for
 torch.cuda.init()
+# A child that dies on a CUDA OOM has to say what it saw on the card: the parent cannot tell a
+# real shortage from a card a process from an earlier cell still holds.
+_free, _total = torch.cuda.mem_get_info()
+print(f"MEMFREE|{_free}|{_total}", file=sys.stderr)
 from sglang.srt.runtime_context import publish
 from sglang.srt.server_args import ServerArgs
 from sglang.kernels.ops.quantization import fp8_emulate
@@ -304,6 +308,148 @@ elif component == "kv":
                               dtype=torch.bfloat16, device=device).to(f8).view(torch.uint8)
             rows[LOC] = torch.cat([nope, rope], dim=1).to(f8).view(torch.uint8)
             return rows.float()
+elif component == "kvread":
+    from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
+    from sglang.kernels.ops.attention.extend_attention import (
+        extend_attention_fwd,
+        extend_attention_fwd_unified,
+    )
+
+    SLOTS, SPLITS = 256, 1
+    # The rope split is only live at Lk 576, which is where MLA puts nope and rope.
+    NOPE, ROPE = 512, 64
+
+    def cache(rows, heads, dim):
+        return torch.randn(rows, heads, dim, device=device).to(f8)
+
+    def indptr(lens):
+        assert int(sum(lens)) <= SLOTS, "one distinct row per token, or the ids run off the end"
+        steps = torch.tensor(list(torch.tensor(lens).cumsum(0)), dtype=torch.int32)
+        offsets = torch.cat([torch.zeros(1, dtype=torch.int32), steps]).to(device)
+        return offsets, torch.randperm(SLOTS, device=device, dtype=torch.int32)[:int(sum(lens))]
+
+    # MHA decode hits _fwd_kernel_stage1, MLA decode hits _fwd_grouped_kernel_stage1
+    # (its rope half too), and the two extend wrappers read the cached prefix.
+    A_BATCH, A_HEADS, A_DIM, A_LENS = 4, 4, 64, [8, 16, 24, 32]
+    a_q = torch.randn(A_BATCH, A_HEADS, A_DIM, dtype=torch.bfloat16, device=device)
+    a_k, a_v = cache(SLOTS, A_HEADS, A_DIM), cache(SLOTS, A_HEADS, A_DIM)
+    a_indptr, a_ids = indptr(A_LENS)
+
+    B_BATCH, B_HEADS, B_LENS = 2, 8, [48, 96]
+    b_q = torch.randn(B_BATCH, B_HEADS, NOPE + ROPE, dtype=torch.bfloat16, device=device)
+    b_k, b_v = cache(SLOTS, 1, NOPE + ROPE), cache(SLOTS, 1, NOPE)
+    b_indptr, b_ids = indptr(B_LENS)
+
+    C_HEADS, C_KV_HEADS, C_DIM = 4, 2, 64
+    C_PREFIX, C_EXTEND = [16, 24], [6, 4]
+    C_ROWS = sum(C_EXTEND)
+    c_head_of_kv = C_HEADS // C_KV_HEADS
+    c_qe = torch.randn(C_ROWS, C_HEADS, C_DIM, dtype=torch.bfloat16, device=device)
+    # The extend half carries KV heads, not query heads: that is what the wrapper divides by
+    # to get kv_group_num.
+    c_ke = torch.randn(C_ROWS, C_KV_HEADS, C_DIM, dtype=torch.bfloat16, device=device)
+    c_ve = torch.randn(C_ROWS, C_KV_HEADS, C_DIM, dtype=torch.bfloat16, device=device)
+    c_k, c_v = cache(SLOTS, C_KV_HEADS, C_DIM), cache(SLOTS, C_KV_HEADS, C_DIM)
+    c_qo_indptr = torch.tensor([0] + list(torch.tensor(C_EXTEND).cumsum(0)),
+                               device=device, dtype=torch.int32)
+    c_indptr, c_ids = indptr(C_PREFIX)
+    d_ids = torch.cat([c_ids, torch.randperm(SLOTS, device=device, dtype=torch.int32)[:C_ROWS]])
+    d_indptr = torch.tensor(
+        [0] + list(torch.tensor([p + e for p, e in zip(C_PREFIX, C_EXTEND)]).cumsum(0)),
+        device=device, dtype=torch.int32)
+
+    def attention(query, keys, values, scale, causal_prefix=0):
+        logits = torch.einsum("qhd,khd->hqk", query, keys) * scale
+        if causal_prefix:
+            rows = torch.arange(query.shape[0], device=device) + causal_prefix
+            columns = torch.arange(keys.shape[0], device=device)
+            visible = (columns[None, :] <= rows[:, None]).unsqueeze(0)
+            logits = logits.masked_fill(~visible, -float("inf"))
+        return torch.einsum("hqk,khd->qhd", torch.softmax(logits, -1), values)
+
+    def attention_one(query, keys, values, scale):
+        logits = torch.einsum("hd,thd->ht", query, keys) * scale
+        return torch.einsum("ht,thd->hd", torch.softmax(logits, -1), values)
+
+    def decode_call(q, k, v, o, offsets, ids, heads, v_dim, scale, has_mla):
+        logits = torch.empty(q.shape[0], heads, SPLITS, v_dim, dtype=torch.float32,
+                             device=device)
+        lse = torch.full((q.shape[0], heads, SPLITS), -float("inf"), dtype=torch.float32,
+                         device=device)
+        decode_attention_fwd(
+            q, k, v, o, offsets, ids, logits, lse,
+            torch.full((q.shape[0],), SPLITS, dtype=torch.int32, device=device), SPLITS,
+            scale, 1.0, 1.0, has_mla=has_mla)
+
+    def go():
+        out = {}
+        a_o = torch.empty(A_BATCH, A_HEADS, A_DIM, dtype=torch.float32, device=device)
+        decode_call(a_q, a_k, a_v, a_o, a_indptr, a_ids, A_HEADS, A_DIM,
+                    A_DIM ** -0.5, False)
+        out["mha-decode"] = a_o
+
+        b_o = torch.empty(B_BATCH, B_HEADS, NOPE, dtype=torch.float32, device=device)
+        decode_call(b_q, b_k, b_v, b_o, b_indptr, b_ids, B_HEADS, NOPE,
+                    (NOPE + ROPE) ** -0.5, True)
+        out["mla-decode"] = b_o
+
+        c_o = torch.empty(C_ROWS, C_HEADS, C_DIM, dtype=torch.bfloat16, device=device)
+        extend_attention_fwd(
+            c_qe, c_ke, c_ve, c_o, c_k, c_v, c_qo_indptr, c_indptr, c_ids, None, True,
+            None, max(C_EXTEND), 1.0, 1.0)
+        out["extend-prefix"] = c_o.float()
+
+        d_o = torch.empty(C_ROWS, C_HEADS, C_DIM, dtype=torch.bfloat16, device=device)
+        extend_attention_fwd_unified(
+            c_qe, d_o, c_k, c_v, 1.0, 1.0, c_qo_indptr, d_indptr, d_ids,
+            torch.tensor(C_PREFIX, device=device, dtype=torch.int32), max(C_EXTEND))
+        out["extend-unified"] = d_o.float()
+        return out
+
+    if mode == "reference":
+        # The same attentions decoded in torch: e4m3 into bf16 is exact, so the byte route
+        # reads an fp8 cache as a bf16 one and this is the answer on any arch.
+        def go():
+            out = {}
+            a = []
+            for batch in range(A_BATCH):
+                rows = a_ids[a_indptr[batch]:a_indptr[batch + 1]].long()
+                a.append(attention_one(a_q[batch].float(), a_k[rows].float(),
+                                       a_v[rows].float(), A_DIM ** -0.5))
+            out["mha-decode"] = torch.stack(a)
+
+            b = []
+            for batch in range(B_BATCH):
+                rows = b_ids[b_indptr[batch]:b_indptr[batch + 1]].long()
+                row = b_k[rows].float().squeeze(1)
+                logits = (torch.einsum("hd,td->ht", b_q[batch, :, :NOPE].float(),
+                                       row[:, :NOPE])
+                          + torch.einsum("hd,td->ht", b_q[batch, :, NOPE:].float(),
+                                         row[:, NOPE:])) * (NOPE + ROPE) ** -0.5
+                b.append(torch.einsum("ht,td->hd", torch.softmax(logits, -1), row[:, :NOPE]))
+            out["mla-decode"] = torch.stack(b)
+
+            cached, unified = [], []
+            heads = torch.arange(C_HEADS, device=device) // c_head_of_kv
+            for seq in range(len(C_PREFIX)):
+                prefix, extend = C_PREFIX[seq], C_EXTEND[seq]
+                start = int(c_qo_indptr[seq])
+                rows = c_ids[c_indptr[seq]:c_indptr[seq + 1]].long()
+                queries = c_qe[start:start + extend].float()
+                out_k = c_k[rows].float()[:, heads]
+                out_v = c_v[rows].float()[:, heads]
+                cached.append(attention(
+                    queries,
+                    torch.cat([out_k, c_ke[start:start + extend].float()[:, heads]]),
+                    torch.cat([out_v, c_ve[start:start + extend].float()[:, heads]]),
+                    C_DIM ** -0.5, causal_prefix=prefix))
+                rows = d_ids[d_indptr[seq]:d_indptr[seq + 1]].long()
+                unified.append(attention(queries, c_k[rows].float()[:, heads],
+                                         c_v[rows].float()[:, heads], C_DIM ** -0.5,
+                                         causal_prefix=prefix))
+            out["extend-prefix"] = torch.cat(cached)
+            out["extend-unified"] = torch.cat(unified)
+            return out
 else:
     from sglang.srt.layers.quantization.fp8_utils import dispatch_w8a8_block_fp8_linear
 
@@ -326,6 +472,9 @@ if perturb == "shift":
             value.copy_(torch.roll(value, shifts=1, dims=value.ndim - 1))
     elif component == "kv":
         LOC = (LOC + 1) % SLOTS
+    elif component == "kvread":
+        for ids in (a_ids, b_ids, c_ids, d_ids):
+            ids.add_(1).remainder_(SLOTS)
     else:
         SCALE = torch.roll(SCALE, shifts=1, dims=SCALE.ndim - 1)
 
@@ -333,7 +482,8 @@ try:
     result = go()
     note = "ran"
     if save_path != "-":
-        torch.save(result.float().cpu(), save_path)
+        torch.save({name: value.float().cpu() for name, value in result.items()}
+                   if isinstance(result, dict) else result.float().cpu(), save_path)
 except Exception as error:
     # A compile refusal buries the fp8 line under the kernel source, so name it explicitly.
     prefix = "Triton refused the arch: " if (
@@ -553,6 +703,83 @@ class TestFp8ReachesNoTritonBelowSm89(unittest.TestCase):
         self.assertIn("refused", control,
                       f"the native fp8 write also built for SM80, so this verdict proves "
                       f"nothing ({control})")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
+    def test_the_fp8_kv_read_we_choose_compiles_for_sm80(self):
+        """The KV read Ampere ships must build for SM80, with the fp8 read as its control."""
+        carried, launches, note = run_census("kvread", 8.6, 128, compile_for="sm80")
+        self.assertGreater(launches, 0, f"nothing ran at all ({note})")
+        self.assertNotIn("refused", note,
+                         f"the KV read chosen for Ampere does not compile for SM80 ({note})")
+        self.assertEqual([entry for entry in carried if "fp8" in entry[2]], [],
+                         f"the Ampere KV read still hands Triton an fp8 value: {carried}")
+        native, _, native_note = run_census("kvread", 12.0, 128, compile_for="sm80")
+        self.assertIn("refused", native_note,
+                      f"reading the cache as an fp8 type also built for SM80, so the verdict "
+                      f"above would prove nothing ({native_note})")
+        self.assertTrue([entry for entry in native if "fp8" in entry[2]],
+                        f"the census sees no fp8 in these launches ({native_note}), so the "
+                        f"empty list above would pass on a blind record")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
+    def test_the_ampere_kv_read_reads_the_cache_the_byte_route_claims(self):
+        """Every fp8 KV read must compute what torch computes from the same bytes.
+
+        e4m3 into bf16 is exact, so the only difference left to explain is bf16 output
+        rounding. Shifting every kv_indices entry one slot is the control: it is what a
+        wrong row would look like, and it must move the output far more than the gap.
+        """
+        with tempfile.TemporaryDirectory() as work:
+
+            def run(name, perturb=None, mode="route"):
+                path = os.path.join(work, name)
+                _, launches, note = run_census("kvread", 8.6, 128, save_path=path,
+                                               perturb=perturb, mode=mode)
+                if mode == "reference":
+                    self.assertEqual(launches, 0,
+                                     f"{name}: a torch reference launched {launches} Triton "
+                                     f"kernels, so it is not independent of the route")
+                else:
+                    self.assertGreater(launches, 0, f"{name}: nothing ran ({note})")
+                self.assertEqual(note, "ran", f"{name}: {note}")
+                return torch.load(path, weights_only=True)
+
+            reference = run("torch", mode="reference")
+            route = run("bytes")
+            control = run("shifted", perturb="shift")
+
+        self.assertEqual(set(reference), set(route),
+                         "the parts compared are not the parts the census names")
+        for name in reference:
+            self.assertTrue(torch.isfinite(route[name]).all(), f"{name}: the route made NaNs")
+            scale = reference[name].norm().clamp_min(1.0)
+            gap = float((route[name] - reference[name]).norm() / scale)
+            control_gap = float((control[name] - reference[name]).norm() / scale)
+            self.assertLess(
+                gap, 0.01,
+                f"{name}: the byte route is {gap:.4f} away from decoding the same cache in "
+                f"torch, more than bf16 output rounding explains")
+            self.assertGreater(
+                control_gap, 3 * gap,
+                f"{name}: shifting every kv index moved the output by {control_gap:.4f} "
+                f"against the {gap:.4f} being asserted, so this comparison could not tell a "
+                f"wrong row from a correct one")
+        if _host_runs_fp8():
+            # Where fp8 MMA executes both routes can run, and there the byte route is the
+            # more accurate one: the fp8 dot quantizes q itself to three mantissa bits.
+            with tempfile.TemporaryDirectory() as work:
+                path = os.path.join(work, "fp8-dot")
+                _, launches, note = run_census("kvread", 12.0, 128, save_path=path)
+                self.assertGreater(launches, 0, f"the fp8-dot read ran nothing ({note})")
+                self.assertEqual(note, "ran", f"the fp8-dot read: {note}")
+                native = torch.load(path, weights_only=True)
+            for name in native:
+                scale = reference[name].norm().clamp_min(1.0)
+                native_gap = float((native[name] - reference[name]).norm() / scale)
+                self.assertLess(
+                    native_gap, 0.06,
+                    f"{name}: the fp8-dot route is {native_gap:.4f} away from the same "
+                    f"attention in torch, more than quantizing q to e4m3 explains")
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
     def test_census_sees_fp8_where_the_arch_allows_it(self):

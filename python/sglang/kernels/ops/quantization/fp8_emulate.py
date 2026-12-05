@@ -37,6 +37,15 @@ def fp8_native_supported() -> bool:
     return cap >= (8, 9) and cap != (8, 9)
 
 
+def kv_cache_reads_as_e4m3_bytes(dtype: torch.dtype) -> bool:
+    """Whether a KV cache of this dtype has to be read as raw e4m3 bytes.
+
+    Only e4m3 takes that route: Triton has named fp8e5 since SM80, so an e5m2 cache reads
+    natively on every arch here, and fp8e4nv is the only type missing below Ada.
+    """
+    return dtype == torch.float8_e4m3fn and not fp8_native_supported()
+
+
 # The encoder that pairs with e4m3fn_u8_to_f32, for the store side of a kernel on a
 # GPU where Triton cannot form an fp8e4nv pointer (see fp8_native_supported). Moved
 # here from the DSA act-quant kernel so every in-register e4m3 store shares it.
