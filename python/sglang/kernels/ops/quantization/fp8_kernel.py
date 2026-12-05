@@ -23,6 +23,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.quantization.fp8_emulate import e4m3fn_u8_to_f32
 from sglang.kernels.ops.quantization.fp8_utils import fp8_dtype_to_triton
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
@@ -42,26 +43,6 @@ _is_xpu = is_xpu()
 _is_cpu = is_cpu()
 _use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 
-
-@lru_cache(maxsize=1)
-def fp8_dot_supported() -> bool:
-    """Whether Triton can lower an ``fp8e4nv`` ``tl.dot`` on this device.
-
-    Triton has no fp8 MMA path before Ada (SM89): compiling one raises
-    ``type fp8e4nv not supported in this architecture``. SM80/SM86 therefore
-    have to run block-fp8 GEMMs through the in-register bf16-upcast kernel.
-    """
-    if not _is_cuda or not torch.cuda.is_available():
-        return True
-    from sglang.kernels.ops.quantization.cap_override import device_capability
-
-    cap = device_capability()
-    # Ada (8.9) is deliberately treated like Ampere here. Its fp8-dot / split-K
-    # Triton route is the only one a 4080/4090 ever takes differently from a
-    # 30-series card, and a 4x4090 field report has that route producing garbage
-    # on DeepSeek-V4.1-Flash-1017 (block 32x32 fp8 + ue8m0). The Ampere kernel
-    # (in-register bf16 upcast) is the one that is validated here.
-    return cap >= (8, 9) and cap != (8, 9)
 
 if _is_cuda:
     from sglang.kernels.ops.quantization import sgl_per_token_quant_fp8
@@ -1392,29 +1373,6 @@ def dequant_group_fp8_to_bf16(x: torch.Tensor, scale: torch.Tensor) -> torch.Ten
     return out
 
 
-# input  - [M, K]
-# weight - [K, N]
-# Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/compressed_tensors/triton_scaled_mm.py
-@triton.jit
-def _e4m3_u8_to_f32(u):
-    """Decode an ``e4m3fn`` byte (1-4-3, exp bias 7) to f32 without ever
-    materializing Triton's ``fp8e4nv`` type, which SM80/SM86 cannot represent.
-    Same decoding as ``kernels/ops/attention/dsv4/dequant_k_cache.py``; kept
-    local so the quant kernels do not depend on the attention module.
-    """
-    ui = u.to(tl.int32)
-    sign = (ui >> 7) & 1
-    exp = (ui >> 3) & 0xF
-    man = ui & 0x7
-    mant = man.to(tl.float32) * 0.125
-    val = tl.where(
-        exp != 0,
-        tl.exp2((exp - 7).to(tl.float32)) * (1.0 + mant),
-        0.015625 * mant,
-    )
-    return tl.where(sign != 0, -val, val)
-
-
 @triton.jit
 def _reduce_block_fp8_split_k(
     Parts, Out, ELEMENTS, SPLITS: tl.constexpr, BLOCK: tl.constexpr
@@ -1438,6 +1396,7 @@ def _reduce_block_fp8_split_k(
     tl.store(Out + offsets, tl.sum(values, axis=0), offsets < ELEMENTS)
 
 
+# Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/compressed_tensors/triton_scaled_mm.py
 @triton.jit
 def _w8a8_block_fp8_matmul_w8a16(
     A,
@@ -1514,7 +1473,7 @@ def _w8a8_block_fp8_matmul_w8a16(
         a = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
         b_u8 = tl.load(b_ptrs, mask=n_mask[None, :] & k_mask[:, None], other=0)
         b_s = tl.load(Bs_ptrs, mask=n_mask, other=0.0)
-        b = _e4m3_u8_to_f32(b_u8).to(tl.bfloat16)
+        b = e4m3fn_u8_to_f32(b_u8).to(tl.bfloat16)
         accumulator += tl.dot(a, b) * b_s[None, :]
         a_ptrs += BLOCK_SIZE_K
         b_ptrs += BLOCK_SIZE_K

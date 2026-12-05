@@ -20,15 +20,20 @@ from triton.language.extra import libdevice
 
 @lru_cache(maxsize=1)
 def fp8_native_supported() -> bool:
-    """Whether Triton can form ``fp8e4nv`` pointers / casts on this device
-    (SM89 / Ada and newer)."""
-    if not torch.cuda.is_available():
+    """Whether Triton can name ``fp8e4nv`` on this device (SM89 / Ada and newer).
+
+    The one answer for every route that would put fp8 in a Triton kernel: below Ada the
+    type fails to build however it appears -- an fp8 tensor argument, a load, a cast on
+    store, or a ``tl.dot`` -- so those routes must carry raw e4m3 bytes and use the
+    helpers here. Ada is treated like Ampere on purpose: the route only a 40-series card
+    takes is the one a 4x4090 field report shows garbling block-fp8 weights.
+    """
+    # Non-CUDA builds name fp8 their own way; this gate is about NVIDIA Triton only.
+    if torch.version.hip is not None or not torch.cuda.is_available():
         return True
     from sglang.kernels.ops.quantization.cap_override import device_capability
 
     cap = device_capability()
-    # Ada joins the emulated path (see fp8_kernel.fp8_dot_supported): the fork
-    # that only a 40-series card takes is the one under suspicion.
     return cap >= (8, 9) and cap != (8, 9)
 
 

@@ -19,9 +19,9 @@ from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
     use_hopper_fp8_block_gemv,
     use_hopper_fp8_block_gemv_side,
 )
+from sglang.kernels.ops.quantization.fp8_emulate import fp8_native_supported
 from sglang.kernels.ops.quantization.fp8_kernel import (
     dequant_group_fp8_to_bf16,
-    fp8_dot_supported,
     fp8_dtype,
     fp8_max,
     fp8_min,
@@ -867,7 +867,7 @@ def dispatch_w8a8_block_fp8_linear(
             )
         # Before Ada, Triton cannot compile an fp8 operand at all, so use the
         # bf16-activation w8a16 kernel instead of the fp8-dot one.
-        if not fp8_dot_supported():
+        if not fp8_native_supported():
             return sm8_w8a16_block_fp8_linear
         if _is_ada_sm89():
             # Ada: fp8-dot at prefill-M, w8a16 at decode-M (see auto backend).
@@ -1599,7 +1599,7 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
     else:
         # Before Ada, Triton cannot compile an fp8 operand at all, so use the
         # bf16-activation w8a16 kernel instead of the fp8-dot one.
-        if not fp8_dot_supported():
+        if not fp8_native_supported():
             return sm8_w8a16_block_fp8_linear
         if _is_ada_sm89():
             # Ada has fp8 tensor cores, so route by M instead of pinning w8a16:
@@ -2532,7 +2532,7 @@ def triton_w8a8_block_fp8_linear(
     act_scale_ue8m0: bool = False,
     weight_bf16: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    if weight.dtype == torch.float8_e4m3fn and not fp8_dot_supported():
+    if weight.dtype == torch.float8_e4m3fn and not fp8_native_supported():
         # Every backend's fallback finally lands here, so this is the one place that can
         # keep an fp8 operand from reaching the Triton compiler, which has no such type.
         return sm8_w8a16_block_fp8_linear(

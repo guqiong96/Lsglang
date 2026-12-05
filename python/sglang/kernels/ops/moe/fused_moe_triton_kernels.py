@@ -11,9 +11,11 @@ import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.numerics import silu_approx_f32
+from sglang.kernels.ops.quantization.fp8_emulate import (
+    e4m3fn_u8_to_f32,
+    fp8_native_supported,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import (
-    _e4m3_u8_to_f32,
-    fp8_dot_supported,
     per_token_group_quant_fp8,
     scaled_fp8_quant,
     sglang_per_token_group_quant_fp8,
@@ -594,7 +596,7 @@ def fused_moe_kernel(
             b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
             if b_scale.dtype == tl.uint8:
                 b_scale = ue8m0_to_fp32(b_scale)
-            accumulator += tl.dot(a, _e4m3_u8_to_f32(b).to(compute_type)) * b_scale[
+            accumulator += tl.dot(a, e4m3fn_u8_to_f32(b).to(compute_type)) * b_scale[
                 None, :
             ]
         elif use_fp8_w8a8 or use_int8_w8a8:
@@ -899,7 +901,7 @@ def invoke_fused_moe_kernel(
 
     # Before SM89 Triton cannot compile an fp8e4nv operand, so fp8 experts are read as raw
     # e4m3 bytes and decoded in-register, as sm8_w8a16_block_fp8_linear does for dense.
-    fp8_w8a8 = use_fp8_w8a8 and fp8_dot_supported()
+    fp8_w8a8 = use_fp8_w8a8 and fp8_native_supported()
     use_fp8_w8a16 = use_fp8_w8a8 and not fp8_w8a8
     if use_fp8_w8a16:
         assert block_shape is not None and B_scale is not None, (
