@@ -119,20 +119,21 @@ class TestSuperChunkBounds(CustomTestCase):
         self._assert_cover(bounds, total)
         self.assertIsNone(_straddles(bounds, seq_lens))
         self.assertIn(33010, [lo for lo, _ in bounds])
-        # grid multiples that stay inside one sequence are still cut points
+        # seq A's own grid reaches 32768, leaving a 242-row tail child.
         self.assertIn(32768, [lo for lo, _ in bounds])
-        # seq A tail child: 32768 -> 33010 (242 rows, single seq)
         self.assertIn((32768, 33010), bounds)
-        # seq B: first child 33010 -> next grid multiple 33792, ..., and the
-        # total remainder tail 37888 -> 38010.
-        self.assertIn((33010, 33792), bounds)
-        self.assertIn((37888, 38010), bounds)
+        # seq B is cut by ITS grid, so the seam the packed axis leaves at 33792 must not return.
+        self.assertIn((33010, 34034), bounds)
+        self.assertIn((37106, 38010), bounds)
+        self.assertNotIn(
+            33792, [lo for lo, _ in bounds], "a seam from seq A's token count, not from seq B"
+        )
 
     def test_small_multi_seq_exact_cut(self):
-        # 900+130 with inner 1024: boundary 900 must split the first 1024
-        # window; the seam at 1024 stays inside seq B.
+        # 900+130 with inner 1024: the boundary at 900 splits the window, and seq B's own
+        # first seam (900+1024) is past its end, so its 130 rows stay one child.
         bounds = compute_super_chunk_token_bounds(_fake_fb([900, 130]), 1024)
-        self.assertEqual(bounds, [(0, 900), (900, 1024), (1024, 1030)])
+        self.assertEqual(bounds, [(0, 900), (900, 1030)])
 
     def test_single_seq_grid_cut_unchanged(self):
         # Single sequence: no interior boundaries, so the plain grid cut (the
@@ -160,20 +161,16 @@ class TestSuperChunkBounds(CustomTestCase):
         self.assertEqual(bounds.count((2048, 3072)), 1)
 
     def test_children_views_lie_in_one_sequence(self):
-        # Child views of the new bounds: batch_size==1 everywhere, and the
-        # per-sequence (prefix, prefix+extend) windows tile the parent window
-        # exactly once -- including mid-sequence slices with nonzero prefix
-        # (the (900,1024) child of seq B starts at prefix 0 length 124; the
-        # (1024,1030) child is mid-sequence with prefix 124).
+        # Child views of these bounds: batch_size==1 everywhere, and the per-sequence
+        # (prefix, prefix+extend) windows tile the parent window exactly once.
         seq_lens, prefix_lens = [900, 130], [64, 0]
         fb = _fake_fb(seq_lens, prefix_lens)
         bounds = compute_super_chunk_token_bounds(fb, 1024)
         children = build_super_chunk_children(fb, bounds)
-        self.assertEqual(len(children), 3)
+        self.assertEqual(len(children), 2)
         expected = [
             (1, [900], [64], [100]),  # seq A whole
-            (1, [124], [0], [101]),   # seq B head
-            (1, [6], [124], [101]),   # seq B mid-sequence tail
+            (1, [130], [0], [101]),  # seq B whole
         ]
         for child, (bs, ext, pref, pool) in zip(children, expected):
             self.assertEqual(child.batch_size, bs)
@@ -226,6 +223,41 @@ class TestSuperChunkBounds(CustomTestCase):
             )
             good = _fake_fb([33010, 5000])
             self.assertIsNone(_super_chunk_unsupported_reason(good, 1024))
+
+
+    def _own_seams(self, bounds, seq_lens, index, inner):
+        """A sequence's cut points, measured from its own start rather than the batch layout."""
+        start = sum(seq_lens[:index])
+        end = start + seq_lens[index]
+        self.assertTrue(
+            all(hi - lo <= inner for lo, hi in bounds),
+            f"{seq_lens} gave a child more than inner_size rows, so the CAP bound is gone",
+        )
+        return sorted(lo - start for lo, _ in bounds if start <= lo < end)
+
+    def test_a_sequence_keeps_its_own_grid_beside_any_neighbour(self):
+        # A request's grid belongs to the request, not to the batch it happened to share:
+        # scheduler chunking already cuts it from its own prefix, so a neighbour answers that too.
+        inner, seq = 1024, 33010
+        reference = None
+        for seqs in ([seq], [5000, seq], [1, seq], [seq, 5000], [4096, 7, seq], [1024, seq]):
+            bounds = compute_super_chunk_token_bounds(_fake_fb(seqs), inner)
+            self.assertIsNone(
+                _straddles(bounds, seqs), f"{seqs} packed a boundary inside a child"
+            )
+            seams = self._own_seams(bounds, seqs, seqs.index(seq), inner)
+            if reference is None:
+                reference = seams
+            self.assertEqual(seams, reference, f"{seqs} moved the sequence's own seams")
+        self.assertEqual(reference, [0] + [k * inner for k in range(1, 33)])
+        # Not vacuous: the packed grid this replaces really did move these seams.
+        anchor = [
+            lo for lo, _ in _old_grid_bounds(5000 + seq, inner)
+            if 33010 < lo < 5000 + seq and (lo - 33010) % inner
+        ]
+        self.assertTrue(
+            anchor, "no packed-grid seam ever fell inside that sequence, so nothing was shown"
+        )
 
 
 class TestSuperChunkTokenAxisSlicing(CustomTestCase):

@@ -226,40 +226,35 @@ def _child_cut_align(primary: AttentionBackend) -> int:
 def compute_super_chunk_token_bounds(
     fb: ForwardBatch, inner_size: int, cut_align: int = 1
 ) -> List[Tuple[int, int]]:
-    """Token-axis [lo, hi) bounds, cut at multiples of inner_size AND at every
-    sequence boundary (cumulative extend_seq_lens_cpu).
+    """Token-axis [lo, hi) bounds: every sequence cut at its OWN multiples of inner_size.
 
-    The scheduler sizes EXTEND batches to CAP=LK_GPU_PREFILL_SUB_M, so one
-    forward can pack several requests; a grid-only cut then puts a seam
-    inside one request's rows while the same child covers the next request's
-    head, and that child view misdescribes its rows: the attention kernels
-    trap (Xid 43, scheduler SIGABRT). Cutting at grid UNION sequence
-    boundaries makes every child lie within exactly one sequence; short
-    remainder children are fine (single-sequence slices are supported at any
-    length). When extend_seq_lens_cpu is unavailable the grid-only cut is
-    kept (no allocation here); the gate in _super_chunk_unsupported_reason is
-    what disables the wrapper for batches whose children would straddle.
+    The scheduler sizes EXTEND batches to CAP=LK_GPU_PREFILL_SUB_M, so one forward can pack
+    several requests. Two things follow. A child may not straddle two requests: one that covers
+    the tail of one request and the head of the next misdescribes its rows and the attention
+    kernels trap (Xid 43, scheduler SIGABRT), so every sequence boundary is a cut. And a batch
+    may not decide where a request's seams fall: cutting the packed axis slides a later
+    request's seams by whatever sits in front of it, which neither the request nor any later
+    run can see or undo, while scheduler chunking gives that same request seams measured from
+    its own start. So the grid is sequence-local, which is the scheduler's answer. Short
+    remainder children are fine (single-sequence slices are supported at any length). When
+    extend_seq_lens_cpu is unavailable the grid-only cut is kept (no allocation here); the gate
+    in _super_chunk_unsupported_reason is what disables the wrapper for batches whose children
+    would straddle.
 
-    ``cut_align`` (the child's compression ratio, see _child_cut_align) fixes the
-    other half of the same mistake. A grid cut is a multiple of the BATCH grid,
-    but what a child needs is an offset that is a multiple of its ratio measured
-    from its OWN sequence start, and those differ by cum[r] % cut_align: a packed
-    batch whose earlier requests contribute a token count that is not a multiple
-    of the ratio hands the later request's mid-sequence child a prefix with a
-    nonzero residue. Sequence-boundary cuts need no snapping (their child's
-    prefix is the request's own prefix, which the paging already aligns), so a
-    single long request never hit this - which is why months of 65536-row
-    single-sequence prefills were clean and only a long-tail-plus-short-ride
-    batch did (the 02:53 crash: qsa extend assert, empty message pre-naming).
-    Snapping down keeps the cut inside the same sequence, so a child grows by at
-    most cut_align - 1 rows and still covers exactly one sequence.
+    ``cut_align`` (the child's compression ratio, see _child_cut_align) is the other half of the
+    same mistake: a child may start only where its index grid can land, and it reads that start
+    straight out of the cut (build_super_chunk_children sets ``prefix = pref + (cut - seq_start)``),
+    so an offset that is not a multiple of the ratio means "a group is half written". That bit of
+    it was the 02:53 crash (qsa extend assert, empty message pre-naming): a long-tail-plus-
+    short-ride batch, whose packed grid had put a residue-carrying offset inside the later
+    request, where months of single-sequence prefills had never put one. A sequence-local grid
+    keeps every mid-sequence offset a multiple of inner_size on its own, so this loop now has
+    work only when inner_size itself is not a multiple of the ratio; snapping down stays inside
+    the same sequence, so a child grows by at most cut_align - 1 rows and still covers exactly
+    one sequence.
     """
     total = fb.extend_num_tokens
     cuts = {0, total}
-    grid = inner_size
-    while grid < total:
-        cuts.add(grid)
-        grid += inner_size
     ext_lens = getattr(fb, "extend_seq_lens_cpu", None)
     if ext_lens is not None and sum(int(el) for el in ext_lens) == total:
         cum = 0
@@ -271,6 +266,10 @@ def compute_super_chunk_token_bounds(
             cum += lengths[-1]
             if 0 < cum < total:
                 cuts.add(cum)
+            seam = starts[-1] + inner_size  # the sequence's own grid, not the packed one
+            while seam < cum:
+                cuts.add(seam)
+                seam += inner_size
         if cut_align > 1:
             import bisect
 
@@ -281,6 +280,13 @@ def compute_super_chunk_token_bounds(
                     if off % cut_align:
                         cuts.discard(c)
                         cuts.add(starts[r] + (off // cut_align) * cut_align)
+    else:
+        # No sequence lengths to measure from, so no local grid can be placed; the straddle gate
+        # in _super_chunk_unsupported_reason is what keeps such a batch from being cut at all.
+        grid = inner_size
+        while grid < total:
+            cuts.add(grid)
+            grid += inner_size
     pts = sorted(cuts)
     return list(zip(pts, pts[1:]))
 
