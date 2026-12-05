@@ -31,9 +31,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     aiter_q_indexer_fp4,
     logits_rows_per_chunk,
 )
-from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
-    _e4m3_uint8_to_f32,
-)
+from sglang.kernels.ops.quantization.fp8_emulate import e4m3fn_u8_to_f32
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.environ import envs
@@ -224,7 +222,7 @@ def _fp8_paged_mqa_logits_rowwise_kernel(
     handles one logical row (``batch * next_n + q_pos``) across a
     ``BLOCK_N``-wide window of token positions, and masks to each row's live
     ``context_len``. Ampere has no fp8 tensor cores, so Q/K are loaded as
-    uint8 and decoded to f32 via ``_e4m3_uint8_to_f32``, and the dot runs at
+    uint8 and decoded to f32 via ``e4m3fn_u8_to_f32``, and the dot runs at
     ``input_precision="tf32"``. This replaces the pure-torch
     ``fp8_paged_mqa_logits_torch`` which dequantizes the ENTIRE padded cache
     on every decode step.
@@ -314,8 +312,8 @@ def _fp8_paged_mqa_logits_rowwise_kernel(
                     out_dtype=tl.float32,
                 )
             else:
-                q = _e4m3_uint8_to_f32(q_bytes)
-                k = _e4m3_uint8_to_f32(k_bytes)
+                q = e4m3fn_u8_to_f32(q_bytes)
+                k = e4m3fn_u8_to_f32(k_bytes)
                 scores += tl.dot(q.to(tl.bfloat16), k.to(tl.bfloat16))
 
         weighted = tl.maximum(scores * scale[None, :], 0.0)
