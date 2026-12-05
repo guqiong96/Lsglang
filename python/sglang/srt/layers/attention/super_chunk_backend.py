@@ -46,7 +46,6 @@ from sglang.srt.utils.common import (
 # by default: they are useful while chasing a layout bug and pure noise in a
 # production boot log. The name is parsed once, in the LK_* registry.
 _SC_DEBUG = is_super_chunk_debug()
-_SC_ACTIVE_LOGGED = False
 _SC_WARNED_REASONS = set()
 
 # Values that address a space a child view cannot express, each one a feature whose layout is
@@ -440,10 +439,39 @@ def build_super_chunk_children(
                 value = value & ended_in_chunk
             setattr(child, field, value)
 
+        if _SC_DEBUG:
+            # Against the parent's own rows, so a served forward needs no run-to-run repeatability.
+            _check_child_rope_rows(fb, child, lo, hi)
+
         children.append(child)
         r0 = r1
 
     return children
+
+
+def _check_child_rope_rows(parent, child, lo: int, hi: int) -> None:
+    """LK_SUPER_CHUNK_DEBUG only: a child ropes exactly the parent's rows for [lo, hi).
+
+    The contract is the cell named
+    test_the_debug_tripwire_rejects_a_child_with_parent_rows; this is the same claim checked
+    where a wrong axis would otherwise show up as numbers instead of a red cell. torch.equal
+    costs a device sync, so a served run pays it only under the debug variable.
+    """
+    for parent_rows, child_rows, axis in (
+        (parent.positions, child.positions, 0),
+        (parent.mrope_positions, child.mrope_positions, 1),
+    ):
+        if parent_rows is None:
+            continue
+        want = parent_rows.narrow(axis, lo, hi - lo)
+        assert child_rows is not None and child_rows.shape == want.shape, (
+            f"super-chunk child over [{lo}, {hi}) ropes "
+            f"{'None' if child_rows is None else tuple(child_rows.shape)} rows where the "
+            f"parent has {tuple(want.shape)}"
+        )
+        assert torch.equal(child_rows, want), (
+            f"super-chunk child over [{lo}, {hi}) ropes rows the parent does not have there"
+        )
 
 
 def _token_axis(tensor: torch.Tensor, token_total: int) -> int:
@@ -540,7 +568,6 @@ class SuperChunkAttnBackend(AttentionBackend):
         self._warned_kwargs = set()
         self._warned_unknown_kwargs = set()
         self._warned_reasons = set()
-        self._dbg_active_logged = False
 
     @classmethod
     def init_new(
@@ -663,9 +690,9 @@ class SuperChunkAttnBackend(AttentionBackend):
         # be sliced by token-axis child views).
         self.primary.init_forward_metadata(forward_batch=forward_batch)
         self._active = True
-        global _SC_ACTIVE_LOGGED
-        if _SC_DEBUG and not _SC_ACTIVE_LOGGED:
-            _SC_ACTIVE_LOGGED = True
+        if _SC_DEBUG:
+            # Per cut forward: log-once let warmup spend the line, leaving only the absence of a
+            # refusal as evidence, and refusals are deduplicated per reason, so absence proves naught.
             logger.info(
                 "[sc-dbg] wrapper active rows=%s chunks=%d inner=%s",
                 forward_batch.extend_num_tokens,

@@ -438,6 +438,25 @@ class TestSuperChunkChildFieldCoverage(CustomTestCase):
             "a child holding the parent's rope rows passed, so the row comparison proves nothing",
         )
 
+    def test_the_debug_tripwire_rejects_a_child_with_parent_rows(self):
+        """The served-run check has to bite: right rows pass, the pre-fix slice raises.
+
+        This is the check that lets a production launch verify the fix, so its two directions
+        are both here: an ordinary build must stay quiet under it, and a child handed the
+        parent's rows must raise rather than pass on to the kernels.
+        """
+        debug = "sglang.srt.layers.attention.super_chunk_backend._SC_DEBUG"
+        parent = _parent(mrope_positions=_mrope_fixture())
+        with mock.patch(debug, True):
+            build_super_chunk_children(parent, CUTS)  # must not raise
+        patched = "sglang.srt.layers.attention.super_chunk_backend._slice_token_axis"
+        with mock.patch(debug, True), mock.patch(
+            patched, lambda tensor, total, lo, hi, axis=None: tensor
+        ):
+            with self.assertRaises(AssertionError) as caught:
+                build_super_chunk_children(parent, CUTS)
+        self.assertIn("ropes", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
