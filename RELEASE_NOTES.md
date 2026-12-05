@@ -1,3 +1,30 @@
+# lsglang 1.8.4 (from 1.8.3)
+
+Needs lk_moe 2.9.4 -- the two ship as a pair.
+
+```
+pip install lsglang==1.8.4
+```
+
+## Fixed
+
+- **A super-chunk child no longer ropes rows that are not its own.** A child sub-chunk handed
+  attention the parent's whole `mrope_positions`, so every sub-chunk after the first roped the
+  rows of the tokens before it -- beside a neighbour in the same forward, those rows belonged
+  to the neighbour. And a field that a child view cannot express is now read as absent when it
+  holds no rows: its `False` default used to refuse every forward, so nothing was ever cut.
+  Which rows each child ropes is asserted per sub-chunk under `LK_SUPER_CHUNK_DEBUG=1`.
+- **A prefill sub-chunk grid belongs to the request, not to the batch.** Cutting the packed
+  token axis at global multiples slid a later request's seams by whatever ran in front of it;
+  every sequence is now cut at its own multiples, so a neighbour cannot move them.
+- GPUs before SM89 read fp8 KV caches and fp8 weight blocks as e4m3 bytes and decode them
+  in-register, where Triton has no `fp8e4nv`; the shared e4m3 decoder returns NaN for the NaN
+  byte instead of the maximum value, and the dsv4 indexer names the decoder the way the merge
+  left it -- the old import failed at boot for any module loaded lazily.
+
+`launch/` gains the qwen38 5060 Ti recipe mirrored onto an nvme-resident PLE table, and the
+README links the Qwen4 3090 recipe.
+
 # lsglang 1.8.3 (from 1.8.1)
 
 Needs lk_moe 2.9.3 -- the two ship as a pair.
