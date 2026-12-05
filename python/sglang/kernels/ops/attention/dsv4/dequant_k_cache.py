@@ -7,6 +7,7 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_hip_runtime
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.quantization.fp8_emulate import e4m3fn_u8_to_f32
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32 as _ue8m0_to_fp32
 from sglang.srt.utils import is_gfx95_supported
@@ -24,28 +25,6 @@ TILE_SIZE = 64  # one nope scale tile = 64 fp8 values
 NUM_SCALE_TILES = DIM_NOPE // TILE_SIZE  # 7
 NOPE_ROPE_BYTES = DIM_NOPE + DIM_ROPE * 2  # 576
 PADDED_SCALE_PER_TOKEN = NUM_SCALE_TILES + 1  # 8
-
-
-@triton.jit
-def _e4m3_uint8_to_f32(u):
-    """Decode an ``e4m3fn`` byte (1-4-3, exp bias 7) to f32 without ever
-    materializing Triton's ``fp8e4nv`` type, which Ampere (SM80/SM86) cannot
-    represent. ``u`` is the raw uint8 bit pattern. NaN (S.1111.111) is not
-    produced by quantized weights and is decoded as a finite value."""
-    ui = u.to(tl.int32)
-    sign = (ui >> 7) & 1
-    exp = (ui >> 3) & 0xF
-    man = ui & 0x7
-    mant = man.to(tl.float32) * 0.125
-    # normal: 2^(exp-7) * (1+mant); subnormal (exp==0): 2^-6 * mant
-    val = tl.where(
-        exp != 0,
-        tl.exp2((exp - 7).to(tl.float32)) * (1.0 + mant),
-        0.015625 * mant,
-    )
-    return tl.where(sign != 0, -val, val)
-
-
 
 
 def dequantize_k_cache_paged_dsv4(
@@ -257,7 +236,7 @@ def _dequantize_combined_kv_paged_kernel(
 
     nope_offs = tl.arange(0, TILE_SIZE)
     for tile_id in tl.static_range(NUM_SCALE_TILES):
-        fp8_vals = _e4m3_uint8_to_f32(
+        fp8_vals = e4m3fn_u8_to_f32(
             tl.load(
                 tl.where(is_extra, extra_buf_uint8_ptr, swa_buf_uint8_ptr)
                 + token_data_base
@@ -527,7 +506,7 @@ def _dequantize_k_cache_paged_kernel(
     # Load e4m3 bytes as uint8 and decode in-register. This works on every
     # arch (including Ampere, which cannot materialize Triton's fp8e4nv
     # type) and is numerically lossless: e4m3 widens exactly into fp32.
-    fp8_vals = _e4m3_uint8_to_f32(
+    fp8_vals = e4m3fn_u8_to_f32(
         tl.load(buf_uint8_ptr + fp8_off, mask=tile_mask, other=0)
     )
     scale_u8 = tl.load(
@@ -720,7 +699,7 @@ def _gather_dequant_requant_fp8_paged_kernel(
         # arch (including Ampere, which cannot materialize Triton's fp8e4nv
         # type) and is numerically lossless: e4m3 widens exactly into fp32.
         fp8_off = token_data_base + tile_id * TILE_SIZE + nope_offs
-        fp8_vals = _e4m3_uint8_to_f32(tl.load(buf_uint8_ptr + fp8_off))
+        fp8_vals = e4m3fn_u8_to_f32(tl.load(buf_uint8_ptr + fp8_off))
 
         scale_u8 = tl.load(buf_uint8_ptr + token_scale_base + tile_id).to(tl.int32)
         scale_pow2 = tl.exp2((scale_u8 - 127).to(tl.float32))

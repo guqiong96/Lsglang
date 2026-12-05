@@ -561,23 +561,27 @@ class TestFp8ReachesNoTritonBelowSm89(unittest.TestCase):
     def test_the_e4m3_byte_decode_matches_the_fp8_type(self):
         """The in-register decode must be what Triton's own fp8 type would have read.
 
-        Every byte except the two NaN encodings, exactly: this is the one place the bit
-        pattern is written down, and a wrong exponent bias would only show up as drift.
+        All 256 byte patterns, exactly: this is the one place the bit pattern is written
+        down, and a wrong exponent bias would only show up as drift.
         """
         values = torch.arange(256, dtype=torch.uint8, device="cuda")
         decoded = torch.empty(256, dtype=torch.float32, device="cuda")
         _decode_bytes[(1,)](values, decoded, BLOCK=256)
         expected = values.view(torch.float8_e4m3fn).to(torch.float32)
-        nan_bytes = torch.tensor([0x7F, 0xFF], dtype=torch.uint8, device="cuda")
-        # The two NaN encodings are excluded below: they compare unequal to themselves.
-        mismatch = ~torch.isin(values, nan_bytes) & ~torch.eq(decoded, expected)
+        # NaN never compares equal to itself, so NaN is matched by its own predicate and
+        # excluded from the value comparison; a decode that lost NaN would fail above.
+        mismatch = torch.isnan(expected) != torch.isnan(decoded)
+        mismatch |= torch.nan_to_num(decoded, nan=0.0) != torch.nan_to_num(expected, nan=0.0)
         self.assertFalse(bool(mismatch.any()),
                          f"the e4m3 byte decode no longer matches float8_e4m3fn at bytes "
                          f"{values[mismatch].tolist()}: {decoded[mismatch].tolist()} vs "
                          f"{expected[mismatch].tolist()}")
-        # Decoding by shift and add has no NaN to give those two, so they land on the largest
-        # magnitude it builds. A quantized checkpoint must never hold them.
-        self.assertEqual(decoded[[0x7F, 0xFF]].tolist(), [480.0, -480.0])
+        self.assertEqual(int(torch.isnan(expected).sum()), 2,
+                         "e4m3fn has no byte left that decodes to NaN, so the NaN branch "
+                         "above would pass on an empty set")
+        self.assertTrue(bool(torch.isnan(decoded[[0x7F, 0xFF]]).all()),
+                        "S.1111.111 decoded to a finite value, so a corrupt cache row reads "
+                        "as the largest magnitude instead of failing loudly")
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU to run the launchers")
     def test_the_ampere_route_computes_the_experts_the_byte_route_claims(self):

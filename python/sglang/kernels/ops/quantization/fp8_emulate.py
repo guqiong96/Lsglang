@@ -121,8 +121,8 @@ def f32_to_e4m3fn_u8(x):
 
 @triton.jit
 def e4m3fn_u8_to_f32(u):
-    """Decode an ``e4m3fn`` byte (1-4-3, exp bias 7) to f32. NaN (S.1111.111)
-    decodes to +/-480 (never stored by a quantizer that saturates at 448)."""
+    """Decode an ``e4m3fn`` byte (1-4-3, exp bias 7) to f32, every one of the 256
+    patterns matching a cast of Triton's own ``fp8e4nv`` -- NaN stays NaN."""
     ui = u.to(tl.int32)
     sign = (ui >> 7) & 1
     exp = (ui >> 3) & 0xF
@@ -133,6 +133,9 @@ def e4m3fn_u8_to_f32(u):
         tl.exp2((exp - 7).to(tl.float32)) * (1.0 + mant),
         0.015625 * mant,
     )
+    # S.1111.111 is e4m3fn's only NaN (it has no infinity); shift-and-add has no
+    # NaN to give it, so it is written in, and a corrupt cache row stays loud.
+    val = tl.where((exp == 0xF) & (man == 0x7), float("nan"), val)
     return tl.where(sign != 0, -val, val)
 
 
