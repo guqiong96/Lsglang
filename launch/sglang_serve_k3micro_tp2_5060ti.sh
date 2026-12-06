@@ -42,7 +42,7 @@ sglang serve --sleep-on-idle \
   --model ~/Downloads/models/Kimi-K3-P48NVFP4-MoESQ \
   --served-model-name Kimi-K3-P48NVFP4-MoESQ \
   --host 0.0.0.0 \
-  --port 8072 \
+  --port 8070 \
   --admin-api-key lkmoe-admin \
   --trust-remote-code \
   --tensor-parallel-size 2 \
