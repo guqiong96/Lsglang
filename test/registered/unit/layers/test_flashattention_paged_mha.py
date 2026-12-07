@@ -15,7 +15,7 @@ from sglang.srt.layers.attention.flashattention_backend import (  # noqa: E402
     FlashAttentionBackend,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 
 def _backend():

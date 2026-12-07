@@ -12,7 +12,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 PROMPT = [11, 12, 13, 14]
 EXPANDED = list(range(100, 140))  # one image token expanded to many
