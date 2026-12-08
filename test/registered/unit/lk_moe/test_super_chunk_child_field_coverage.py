@@ -31,6 +31,7 @@ from sglang.srt.layers.attention.super_chunk_backend import (
     _super_chunk_unsupported_reason,
     build_super_chunk_children,
 )
+from sglang.srt.mem_cache.kv.alloc.iteration_ids import TokenSpan
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -40,7 +41,14 @@ ATTENTION_PACKAGE = (
     pathlib.Path(__file__).resolve().parents[4]
     / "python" / "sglang" / "srt" / "layers" / "attention"
 )
+# The allocators resolve a batch's rows too, and they read the fields they narrow
+# with getattr, so a per-token field can hide from a scan of the attention path.
+ID_SPACES = (
+    pathlib.Path(__file__).resolve().parents[4]
+    / "python" / "sglang" / "srt" / "mem_cache" / "kv" / "alloc"
+)
 READ = re.compile(r"\b(?:forward_batch|fb)\.([a-z_][a-z0-9_]*)")
+READ_ATTR = re.compile(r"getattr\(\s*(?:forward_batch|fb)\s*,\s*[\"']([a-z_][a-z0-9_]*)[\"']")
 
 TOTAL = 24
 SEQ_LENS = [8, 12, 4]
@@ -73,6 +81,10 @@ PROBES = {
     "mamba_track_seqlens_cpu": lambda: [0] * len(SEQ_LENS),
     # an int the builder compares and copies, not a column it slices
     "extend_num_tokens": lambda: TOTAL,
+    # A plan, not rows: the builder asks it for the columns of the child's own span.
+    "iteration_ids": lambda: types.SimpleNamespace(
+        cols_slice=lambda cols, tokens: TokenSpan(*tokens.indices(TOTAL)[:2])
+    ),
 }
 
 # Not probed: the builder reads these as something a tensor is not. They still have to be
@@ -155,9 +167,11 @@ def _forward_batch_class():
 def _attention_reads():
     """Field names the attention path reads off a forward batch, each a field of ForwardBatch."""
     reads = {}
-    for path in sorted(ATTENTION_PACKAGE.rglob("*.py")):
-        for name in READ.findall(path.read_text(errors="replace")):
-            reads.setdefault(name, path.name)
+    for package in (ATTENTION_PACKAGE, ID_SPACES):
+        for path in sorted(package.rglob("*.py")):
+            text = path.read_text(errors="replace")
+            for name in READ.findall(text) + READ_ATTR.findall(text):
+                reads.setdefault(name, path.name)
     fields = {f.name for f in dataclasses.fields(_forward_batch_class())}
     return {name: where for name, where in reads.items() if name in fields}
 

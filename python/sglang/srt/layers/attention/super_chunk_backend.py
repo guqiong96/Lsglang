@@ -57,6 +57,7 @@ _CHILD_REFUSALS = (
     ("cp_input_ids", "context parallel", None),
     ("dcp_kv_mask", "decode context parallel", None),
     ("encoder_lens", "encoder-decoder cross attention", None),
+    ("encoder_lens_cpu", "encoder-decoder cross attention", None),
     ("encoder_out_cache_loc", "encoder-decoder cross attention", None),
     ("encoder_swa_replay", "encoder-decoder cross attention", None),
     ("encoder_swa_row_floor", "encoder-decoder cross attention", None),
@@ -352,6 +353,13 @@ def build_super_chunk_children(
         child.out_cache_loc = fb.out_cache_loc[tok]
         if fb.out_cache_loc_virtual is not None:
             child.out_cache_loc_virtual = fb.out_cache_loc_virtual[tok]
+        # The child inherits the parent's plan, so the fields it resolves
+        # through that plan narrow with the token axis as out_cache_loc does.
+        child.iteration_cols = (
+            None
+            if fb.iteration_ids is None
+            else fb.iteration_ids.cols_slice(fb.iteration_cols, tok)
+        )
         # mrope keeps tokens on dim 1, so the axis is declared, as in _SLICEABLE_KWARGS: the QSA
         # backend ropes from it whenever it is set, and a child would rope the parent's rows.
         if fb.mrope_positions is not None:
@@ -376,6 +384,10 @@ def build_super_chunk_children(
         req = slice(r1, r_end)
         child.batch_size = r_end - r1
         child.req_pool_indices = fb.req_pool_indices[req]
+        if fb.req_pool_indices_cpu is not None:
+            # Its CPU mirror, read by the dsa kpool plan under the child's own
+            # request ordinals.
+            child.req_pool_indices_cpu = fb.req_pool_indices_cpu[req]
 
         # per-request chunk-local extend/prefix: overlap length & prefix-so-far
         child_ext = []
