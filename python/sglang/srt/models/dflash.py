@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
     selector_walk_triton,
@@ -37,6 +38,8 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
+    bf16_gemm_dispatch,
+    get_bf16_gemm_backend,
     register_gfx950_unquantized_gemm_shapes,
 )
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -61,6 +64,7 @@ from sglang.srt.speculative.dflash_candidate_topk import (
 )
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
+    is_dense_head_weight,
     get_dflash_attention_sliding_window_size,
     get_dflash_layer_types,
     is_nemotron_35_draft_config,
