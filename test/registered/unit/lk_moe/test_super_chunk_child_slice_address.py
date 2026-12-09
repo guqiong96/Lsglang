@@ -1,11 +1,15 @@
 """A child's token field is a VIEW of the parent, so its address is checked, not only its value."""
 
+import math
 import unittest
 from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.layers.attention.super_chunk_backend import build_super_chunk_children
+from sglang.srt.layers.attention.super_chunk_backend import (
+    build_super_chunk_children,
+    compute_super_chunk_token_bounds,
+)
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import TokenSpan  # noqa: F401  (fixture parity)
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
@@ -166,6 +170,44 @@ class TestSuperChunkChildSliceAddress(CustomTestCase):
                     0,
                     f"child {lo} unexpectedly 16B-aligned relative to its parent",
                 )
+
+    def test_a_one_token_request_makes_an_odd_cut_and_the_floor_is_the_element(self):
+        """Distinct addresses are not aligned addresses: the floor this slice guarantees is 4/8 B."""
+        ride = SimpleNamespace(extend_num_tokens=_STEP, extend_seq_lens_cpu=[1, _STEP - 1])
+        bounds = compute_super_chunk_token_bounds(ride, _STEP)
+        starts = [lo for lo, _ in bounds]
+        self.assertIn(
+            1,
+            starts,
+            f"a 1-token request no longer puts a cut at row 1 (got {starts}); an odd cut is "
+            f"what makes the byte floor below worth measuring",
+        )
+
+        for name in ("input_ids", "positions", "out_cache_loc"):
+            parent_field = getattr(self.parent, name)
+            base = parent_field.data_ptr()
+            offsets = [getattr(c, name).data_ptr() - base for c in self.children]
+            self.assertEqual(
+                len(set(offsets)),
+                len(offsets),
+                f"{name}: two bands share an address, so a defect could hide behind either",
+            )
+            floor = 0
+            for off in offsets:
+                floor = math.gcd(floor, off)
+            self.assertEqual(
+                floor,
+                parent_field.element_size(),
+                f"{name}: the byte floor over the cuts the planner makes is {floor}, not the "
+                f"element {parent_field.element_size()}; if this rose to 16 the aligned slot "
+                f"exists and this file's warning is obsolete -- delete the warning here",
+            )
+            self.assertLess(
+                floor,
+                16,
+                f"{name}: a store kernel that requires 16-byte data would reject these views "
+                f"at cut {next(o for o in offsets if o % 16)}, and every value test stays green",
+            )
 
     def test_gathering_the_same_rows_introduces_no_offset(self):
         """The shape of an aligned slot: same rows and values, but no offset carried in."""
