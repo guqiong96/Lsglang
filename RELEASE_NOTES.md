@@ -1,3 +1,21 @@
+# lsglang 1.8.5 (from 1.8.4)
+
+Needs lk_moe 2.9.4 -- the two ship as a pair.
+
+```
+pip install lsglang==1.8.5
+```
+
+An answer that depended on what else had been cached no longer does. On a checkpoint where some
+layers attend over a short window, a long prompt whose front was already cached, or two prompts
+prefilled in one step, could come back as repeated nonsense with nothing logged: the window half
+of the cache had recorded those tokens under rows belonging to whatever was written first. Prompts
+that run in a single piece, and checkpoints without a sliding-window layer, are unchanged.
+
+`launch/` adds five recipes: Qwen4-35B-A3B in NVFP4 on 2x 3090, on 2x 5060 Ti, and on the 5060 Ti
+with its PLE table on NVMe, plus DFlash2 recipes for Qwen3.8 and Qwen4-35B on 2x 5060 Ti. The
+DFlash2 pair listens on 8072 so it can run beside the others.
+
 # lsglang 1.8.4 (from 1.8.3)
 
 Needs lk_moe 2.9.4 -- the two ship as a pair.
