@@ -2160,9 +2160,9 @@ class FusedMoE(torch.nn.Module):
             "load_up_proj_weight_first",
             False,
         )
-        # A pool-staged expert is filled in the pool's own layout, so the w1/w3 swap the
-        # device kernels want does not apply - and no pool at all means the swap does.
-        if is_lk_pool_layer(getattr(self, "layer_name", "")):
+        # The swap serves the device kernels. Experts a layer keeps off the device are
+        # read by the host engine, which wants the canonical [gate, up] order.
+        if not self.is_gpu_resident_layer:
             switch_w13 = False
         if (
             (switch_w13 and shard_id == "w1") or (not switch_w13 and shard_id == "w3")
