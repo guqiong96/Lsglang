@@ -1949,10 +1949,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 from sglang.srt.layers.attention.super_chunk_backend import (
                     _slice_token_axis,
                     _token_axis,
+                    _write_token_axis,
                 )
 
-                outs = []
-                token_dim = None
+                outs = None
                 # A checkpoint is a row of the table the bands tile in order, so it
                 # is copied here: a table kept past the loop is the cost back.
                 track_src = forward_metadata.track_ssm_h_src
@@ -1987,10 +1987,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
                             rows_here=h.shape[1],
                         )
                         rows_walked += h.shape[1]
-                    if token_dim is None:
-                        token_dim = _token_axis(core_attn_out, hi - lo)
-                    outs.append(core_attn_out)
-                core_attn_out = outs[0] if len(outs) == 1 else torch.cat(outs, token_dim)
+                    if outs is None:
+                        # The step's rows once, addressed per band: accumulating the
+                        # bands to concatenate them holds the step's output twice.
+                        shape = list(core_attn_out.shape)
+                        shape[_token_axis(core_attn_out, hi - lo)] = actual_seq_len
+                        outs = torch.empty(
+                            shape,
+                            dtype=core_attn_out.dtype,
+                            device=core_attn_out.device,
+                        )
+                    _write_token_axis(outs, core_attn_out, lo)
+                    # Released before the next band allocates, so one band's rows
+                    # are all that is live beside the step's buffer.
+                    core_attn_out = None
+                core_attn_out = outs
                 # Every row of it is copied and every final state is in the pool,
                 # so the tracked state below is handed no table and asserts that.
                 h = None

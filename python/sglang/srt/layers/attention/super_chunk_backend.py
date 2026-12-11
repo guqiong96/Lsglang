@@ -492,11 +492,15 @@ def _check_child_rope_rows(parent, child, lo: int, hi: int) -> None:
         )
 
 
+def _token_axis_of(tensor: torch.Tensor) -> int:
+    """The convention alone, with nothing to check it against: a leading length-1
+    axis is the batch, so tokens sit on dim 1, else dim 0."""
+    return 1 if (tensor.dim() > 1 and tensor.shape[0] == 1) else 0
+
+
 def _token_axis(tensor: torch.Tensor, token_total: int) -> int:
-    """The token axis, by this file's one convention: a leading length-1 axis is
-    the batch, so a pre-packed tensor keeps its tokens on dim 1, else dim 0.
-    """
-    axis = 1 if (tensor.dim() > 1 and tensor.shape[0] == 1) else 0
+    """The token axis, checked against the forward's row count."""
+    axis = _token_axis_of(tensor)
     assert tensor.shape[axis] == token_total, (
         f"{tuple(tensor.shape)} puts {tensor.shape[axis]} rows on the token axis "
         f"(dim {axis}) but this forward carries {token_total} tokens"
@@ -520,6 +524,16 @@ def _slice_token_axis(tensor: torch.Tensor, token_total: int, lo: int, hi: int, 
         f"{hi - lo} tokens on dim {axis}"
     )
     return chunk
+
+
+def _write_token_axis(dst: torch.Tensor, src: torch.Tensor, lo: int) -> None:
+    """Put src's rows into dst at offset lo -- the write-side counterpart of
+    _slice_token_axis, so who-lands-where has one home and not two."""
+    axis = _token_axis_of(dst)
+    assert lo + src.shape[axis] <= dst.shape[axis], (
+        f"{tuple(src.shape)} at offset {lo} overruns {tuple(dst.shape)} on dim {axis}"
+    )
+    dst.narrow(axis, lo, src.shape[axis]).copy_(src)
 
 
 class SuperChunkAttnBackend(AttentionBackend):

@@ -32,6 +32,10 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
     _SCAN_CHUNK,
     _SCAN_WALK_LOGGED,
 )
+from sglang.srt.layers.attention.super_chunk_backend import (
+    _token_axis_of,
+    _write_token_axis,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -184,6 +188,43 @@ class TestScanWalkBands(CustomTestCase):
         self.assertIsNone(
             _walk(_Backend([rows]), _fb([rows]), rows, 0),
             "with no inner width there is nothing to place a cut on",
+        )
+
+
+class TestBandRowsLandWhereTheStepsRowsAre(CustomTestCase):
+    """The bands write one buffer, so the addressing must be exact.
+
+    The alternative -- collect each band's output and concatenate -- holds the
+    step's output twice over, which at 32768 rows is 512 MiB on this geometry.
+    """
+
+    def _tile(self, src, bands):
+        axis = _token_axis_of(src)
+        dst = torch.full_like(src, float("nan"))
+        for lo, hi in bands:
+            _write_token_axis(dst, src.narrow(axis, lo, hi - lo), lo)
+        return dst
+
+    def test_bands_tiled_into_one_buffer_are_the_step_row_for_row(self):
+        whole = torch.randn(512, 8)
+        for src in (whole, whole.unsqueeze(0)):
+            for bands in ([(0, 256), (256, 448), (448, 512)], [(0, 64), (64, 512)]):
+                with self.subTest(shape=tuple(src.shape), bands=bands):
+                    self.assertTrue(
+                        torch.equal(self._tile(src, bands), src),
+                        "a row that lands anywhere but its own offset changes a number",
+                    )
+
+    def test_a_row_written_at_another_offset_is_a_different_result(self):
+        whole = torch.randn(512, 8)
+        axis = _token_axis_of(whole)
+        right = whole.clone()
+        wrong = whole.clone()
+        _write_token_axis(wrong, whole.narrow(axis, 256, 256), 0)
+        self.assertTrue(torch.equal(right, whole), "the untouched copy is the control")
+        self.assertFalse(
+            torch.equal(wrong, whole),
+            "the tiling above must be able to fail by putting rows in the wrong band",
         )
 
 
