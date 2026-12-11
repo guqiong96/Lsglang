@@ -66,11 +66,11 @@ _CHILD_REFUSALS = (
     ("llada_image_conditioning_text_lens_cpu", "llada image conditioning", None),
     ("multi_item_delimiter_indices", "multi-item delimiter rows", None),
     ("ragged_verify_layout", "ragged verify layout", None),
-    # Per request, counting that request's own extend tokens: a child covering the middle of a
-    # request has no value for it, and the dsv4 backend zips it against the child's extend lens.
+    # A child zips this per-request list against its own lens, which only a
+    # mid-request window can disagree about; a first-row window may not refuse.
     ("extend_logprob_start_lens_cpu", "prefill logprobs with a mid-request sub-chunk",
      lambda fb: bool(getattr(fb, "return_logprob", False))
-     and bool(getattr(fb, "extend_logprob_start_lens_cpu", None))),
+     and any(int(s) for s in (getattr(fb, "extend_logprob_start_lens_cpu", None) or ()))),
 )
 
 

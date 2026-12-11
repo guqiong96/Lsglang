@@ -438,6 +438,17 @@ class TestSuperChunkChildFieldCoverage(CustomTestCase):
             fb.return_logprob = False
             self.assertIsNone(_super_chunk_unsupported_reason(fb, 8))
 
+    def test_a_logprob_window_from_the_first_row_keeps_the_cuts(self):
+        """Every child counts its own rows the same way its parent does when no
+        request's window starts mid-request, so asking for prompt logprobs at all
+        must not cost the step its cuts."""
+        with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
+            fb = _parent(return_logprob=True, extend_logprob_start_lens_cpu=[0, 0, 0])
+            self.assertIsNone(
+                _super_chunk_unsupported_reason(fb, 8),
+                "a whole-request window is what --logprob-start-len 0 asks for",
+            )
+
     def test_every_child_ropes_the_parent_rows_it_covers(self):
         """Through the loop rather than a hand-built child: the rows each child hands a backend.
 
