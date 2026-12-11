@@ -1,3 +1,4 @@
+import logging
 import time
 from typing import Optional, Tuple, Union
 
@@ -379,6 +380,10 @@ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
             "GDN target verify views a dense [batch, draft tokens] window. Use "
             "SGLANG_RAGGED_VERIFY_MODE=static or cap-accept."
         )
+
+
+_SCAN_CHUNK = 64  # the fla chunk kernel's chunk size: a scan split lands on it or not at all
+_SCAN_WALK_LOGGED = {"active": False, "refused": set()}
 
 
 def use_track_state_snapshot(kernel: LinearAttnKernelBase) -> bool:
@@ -1534,6 +1539,95 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return core_attn_out
 
+    def _scan_walk_refused(self, why: str):
+        # A refusal is the difference between a long prompt fitting and OOMing in
+        # it, so it says so with its numbers instead of silently.
+        if why not in _SCAN_WALK_LOGGED["refused"] and len(_SCAN_WALK_LOGGED["refused"]) < 8:
+            _SCAN_WALK_LOGGED["refused"].add(why)
+            logging.getLogger(__name__).warning(
+                "[gdn-scan] one pass over the step: %s", why
+            )
+        return None
+
+    def _scan_walk_bands(self, forward_batch, rows: int):
+        """The bands this step's scan can be walked in, or None for one pass.
+
+        The scan's chunk table scales with the rows one forward carries, so on a
+        long prompt it is the allocation that ends the request in an OOM. Where
+        to cut has one home (compute_super_chunk_token_bounds, at the inner width
+        the prefill schedule already uses); what is decided here is only whether
+        a cut is legal for THIS kernel. The wrapper's own plan is not read: it is
+        off for a forward that carries spec_info, while the scan has no use for
+        spec_info and needs the bands there the most.
+        """
+        from sglang.srt.runtime_context import get_schedule
+        from sglang.srt.layers.attention.super_chunk_backend import (
+            compute_super_chunk_token_bounds,
+        )
+
+        inner = get_schedule().chunked_prefill_size or 0
+        if inner <= 0:
+            return self._scan_walk_refused("no chunked-prefill size to place cuts on")
+        ext = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if ext is None or sum(int(el) for el in ext) != rows:
+            # The grid is sequence-local, so without the request lengths every cut
+            # the builder makes could land inside a sequence's rows.
+            return self._scan_walk_refused("no per-request lengths to place cuts on")
+        plan = compute_super_chunk_token_bounds(forward_batch, inner)
+        if len(plan) < 2:
+            # One band: this step is the width the scan already fits, or it is a
+            # child of a step the wrapper has already cut.
+            return None
+        if plan[0][0] != 0 or plan[-1][1] != rows:
+            return self._scan_walk_refused(
+                f"cuts cover [{plan[0][0]},{plan[-1][1]}) of rows={rows} in "
+                f"{len(plan)} bands (inner={inner})"
+            )
+        starts = [0]
+        for el in ext:
+            starts.append(starts[-1] + int(el))
+        for band in plan[1:]:
+            lo = band[0]
+            for i in range(len(starts) - 1):
+                # The recurrence carries state across a 64-row chunk edge, so a
+                # cut between two edges changes the numbers, not just the order.
+                if starts[i] < lo < starts[i + 1] and (lo - starts[i]) % _SCAN_CHUNK:
+                    return self._scan_walk_refused(
+                        f"a cut at {lo} is off the {_SCAN_CHUNK}-row chunk grid"
+                    )
+        qsl = self.forward_metadata.query_start_loc
+        bands = []
+        for band in plan:
+            lo, hi = band[0], band[1]
+            rows_at = [
+                i
+                for i in range(len(starts) - 1)
+                if min(hi, starts[i + 1]) > max(lo, starts[i])
+            ]
+            lens = [min(hi, starts[i + 1]) - max(lo, starts[i]) for i in rows_at]
+            cu = torch.zeros(len(lens) + 1, dtype=qsl.dtype, device=qsl.device)
+            if lens:
+                cu[1:] = torch.tensor(
+                    lens, dtype=qsl.dtype, device=qsl.device
+                ).cumsum(0)
+            bands.append(
+                (
+                    lo,
+                    hi,
+                    torch.tensor(rows_at, dtype=torch.long, device=qsl.device),
+                    cu,
+                )
+            )
+        if not _SCAN_WALK_LOGGED["active"]:
+            _SCAN_WALK_LOGGED["active"] = True
+            logging.getLogger(__name__).warning(
+                "[gdn-scan] walking the step in %d bands, rows=%d, widest=%d",
+                len(bands),
+                rows,
+                max(hi - lo for lo, hi, _, _ in bands),
+            )
+        return bands
+
     def forward_extend(
         self,
         layer: RadixLinearAttention,
@@ -1786,7 +1880,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     dtype=torch.float32,
                     device=ssm_states.device,
                 )
-            core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
+            scan_kwargs = dict(
                 q=query,
                 k=key,
                 v=value,
@@ -1821,6 +1915,68 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     else None
                 ),
             )
+            # The in-kernel snapshot and a mapped output are numbered by the whole
+            # step, as is this device's tracked final state: bands carry neither.
+            walk = None
+            if (
+                h_track_buf is None
+                and scan_kwargs["output"] is None
+                and not is_npu()
+            ):
+                walk = self._scan_walk_bands(forward_batch, actual_seq_len)
+            if walk is None:
+                core_attn_out, last_recurrent_state, h = (
+                    self.kernel_dispatcher.extend(**scan_kwargs)
+                )
+            else:
+                from sglang.srt.layers.attention.super_chunk_backend import (
+                    _slice_token_axis,
+                    _token_axis,
+                )
+
+                outs = []
+                token_dim = None
+                # A checkpoint is a row of the table the bands tile in order, so it
+                # is copied here: a table kept past the loop is the cost back.
+                track_src = forward_metadata.track_ssm_h_src
+                track_dst = forward_metadata.track_ssm_h_dst
+                tracking = (
+                    forward_metadata.has_mamba_track_mask
+                    and track_src is not None
+                    and track_src.numel() > 0
+                )
+                rows_walked = 0
+                for lo, hi, rows_at, cu in walk:
+                    # Token order plus the pool: the next band reads what the last
+                    # one wrote, so no hand-off goes through a buffer here.
+                    band = dict(scan_kwargs)
+                    for name in ("q", "k", "v", "g", "beta", "a", "b"):
+                        if band[name] is not None:
+                            band[name] = _slice_token_axis(
+                                band[name], actual_seq_len, lo, hi
+                            )
+                    band["cache_indices"] = state_cache_indices[rows_at]
+                    band["query_start_loc"] = cu
+                    core_attn_out, last_recurrent_state, h = (
+                        self.kernel_dispatcher.extend(**band)
+                    )
+                    if tracking:
+                        self._copy_track_states_from_h(
+                            h,
+                            ssm_states,
+                            track_src,
+                            track_dst,
+                            row_offset=rows_walked,
+                            rows_here=h.shape[1],
+                        )
+                        rows_walked += h.shape[1]
+                    if token_dim is None:
+                        token_dim = _token_axis(core_attn_out, hi - lo)
+                    outs.append(core_attn_out)
+                core_attn_out = outs[0] if len(outs) == 1 else torch.cat(outs, token_dim)
+                # Every row of it is copied and every final state is in the pool,
+                # so the tracked state below is handed no table and asserts that.
+                h = None
 
             if is_npu() and last_recurrent_state is not None:
                 last_recurrent_state = last_recurrent_state.to(
@@ -1844,6 +2000,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ssm_states,
                     forward_metadata,
                     h_track_buf=h_track_buf,
+                    h_checkpoints_done=walk is not None,
                 )
 
         return core_attn_out

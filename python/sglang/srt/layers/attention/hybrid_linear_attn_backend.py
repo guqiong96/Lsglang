@@ -1208,6 +1208,32 @@ class MambaAttnBackendBase(AttentionBackend):
             check_freed_slots=self.enable_unified_memory,
         )
 
+    def _copy_track_states_from_h(
+        self, h, ssm_states, src, dst, row_offset=0, rows_here=None
+    ):
+        """The h-based half of a prefix-cache checkpoint: copy the state at the
+        tracked chunk boundary out of the scan's per-chunk table.
+
+        ``rows_here`` marks a table that covers part of the step: it holds the
+        chunk rows the step walked from ``row_offset`` onwards, so a wanted row
+        that lives in it is that many rows into the table. Rows outside it are
+        simply not this table's business, which is why the mask travels with the
+        gather instead of a host-side lookup.
+        """
+        table = h.squeeze(0)
+        assert table.dim() == 4, (
+            f"a chunk-state table is (1, chunks, heads, dims) once the batch axis "
+            f"is packed away, got {tuple(table.shape)}"
+        )
+        if rows_here is None:
+            ssm_states[dst] = table[src].to(ssm_states.dtype, copy=False)
+            return
+        local = src - row_offset
+        in_this_table = (local >= 0) & (local < table.shape[0])
+        ssm_states[dst[in_this_table]] = table[local.clamp(0, table.shape[0] - 1)][
+            in_this_table
+        ].to(ssm_states.dtype, copy=False)
+
     def _track_mamba_state_extend(
         self,
         forward_batch: ForwardBatch,
@@ -1217,6 +1243,7 @@ class MambaAttnBackendBase(AttentionBackend):
         track_states: Optional[torch.Tensor] = None,
         *,
         h_track_buf: Optional[torch.Tensor] = None,
+        h_checkpoints_done: bool = False,
     ):
         """Copy extend SSM state at the last chunk boundary to track slots (source
         depends on chunk alignment; see `_init_track_ssm_indices`).
@@ -1231,16 +1258,22 @@ class MambaAttnBackendBase(AttentionBackend):
             # Triton always returns h; FlashInfer returns it only when checkpoints
             # were requested. Aligned-only tracking reads the final state below.
             if forward_metadata.track_ssm_h_src.numel() > 0:
-                if h_track_buf is not None:
+                if h_checkpoints_done:
+                    # Copied band by band, so a step-wide table must not arrive too:
+                    # the two would disagree about which rows are whose.
+                    assert h is None, "a walked step hands no step-wide chunk table"
+                elif h_track_buf is not None:
                     ssm_states[forward_metadata.track_ssm_h_dst] = h_track_buf[
                         forward_metadata.track_ssm_h_batch_src
                     ].to(ssm_states.dtype, copy=False)
                 else:
                     assert h is not None
-                    h = h.squeeze(0)
-                    ssm_states[forward_metadata.track_ssm_h_dst] = h[
-                        forward_metadata.track_ssm_h_src
-                    ].to(ssm_states.dtype, copy=False)
+                    self._copy_track_states_from_h(
+                        h,
+                        ssm_states,
+                        forward_metadata.track_ssm_h_src,
+                        forward_metadata.track_ssm_h_dst,
+                    )
             if (
                 forward_metadata.track_ssm_recompute_dst is not None
                 and forward_metadata.track_ssm_recompute_dst.numel() > 0
