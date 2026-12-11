@@ -862,7 +862,13 @@ class InputLogprobProcessor:
             # The sorted host indices avoid per-chunk device synchronization.
             lp_lo = bisect.bisect_left(input_logprob_indices_cpu, start_idx)
             lp_hi = bisect.bisect_left(input_logprob_indices_cpu, end_idx)
-            chunk_indices = input_logprob_indices[lp_lo:lp_hi] - start_idx
+            # A chunk asked for whole is addressed by slicing it; the sorted host
+            # indices say which without a device sync.
+            whole_chunk = (
+                lp_hi - lp_lo == end_idx - start_idx
+                and input_logprob_indices_cpu[lp_lo] == start_idx
+                and input_logprob_indices_cpu[lp_hi - 1] == end_idx - 1
+            )
 
             # Get the logits for this chunk. Each chunk must own its output:
             # writing through the shared graph logits buffer would alias
@@ -914,7 +920,13 @@ class InputLogprobProcessor:
                 else nullcontext()
             )
             with borrow_scope:
-                chunk_logprobs = chunk_logits[chunk_indices]
+                # A slice of the chunk is the same bits at no cost; the gather is
+                # for the chunks that are not asked for whole.
+                chunk_logprobs = (
+                    chunk_logits
+                    if whole_chunk
+                    else chunk_logits[input_logprob_indices[lp_lo:lp_hi] - start_idx]
+                )
                 del chunk_logits
 
                 # End at the last row inside the chunk; token_to_seq_idx[end_idx]
