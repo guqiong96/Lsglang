@@ -383,7 +383,7 @@ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
 
 
 _SCAN_CHUNK = 64  # the fla chunk kernel's chunk size: a scan split lands on it or not at all
-_SCAN_WALK_LOGGED = {"active": False, "refused": set()}
+_SCAN_WALK_LOGGED = {"widest": 0, "refused": set()}
 
 
 def use_track_state_snapshot(kernel: LinearAttnKernelBase) -> bool:
@@ -1576,7 +1576,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
         plan = compute_super_chunk_token_bounds(forward_batch, inner)
         if len(plan) < 2:
             # One band: this step is the width the scan already fits, or it is a
-            # child of a step the wrapper has already cut.
+            # child of a step the wrapper has already cut. Recorded once because
+            # "bounded" and "not bounded yet" must not look the same in the log.
+            if rows > _SCAN_WALK_LOGGED["widest"]:
+                _SCAN_WALK_LOGGED["widest"] = rows
+                logging.getLogger(__name__).warning(
+                    "[gdn-scan] one pass over the step: rows=%d already fits inner=%d "
+                    "(%d band)",
+                    rows,
+                    inner,
+                    len(plan),
+                )
             return None
         if plan[0][0] != 0 or plan[-1][1] != rows:
             return self._scan_walk_refused(
@@ -1618,8 +1628,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     cu,
                 )
             )
-        if not _SCAN_WALK_LOGGED["active"]:
-            _SCAN_WALK_LOGGED["active"] = True
+        # A step wider than any seen before is the one worth recording: it is the
+        # step whose bands the boot-time footprint was not measured with.
+        if rows > _SCAN_WALK_LOGGED["widest"]:
+            _SCAN_WALK_LOGGED["widest"] = rows
             logging.getLogger(__name__).warning(
                 "[gdn-scan] walking the step in %d bands, rows=%d, widest=%d",
                 len(bands),
@@ -1917,12 +1929,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
             # The in-kernel snapshot and a mapped output are numbered by the whole
             # step, as is this device's tracked final state: bands carry neither.
-            walk = None
-            if (
-                h_track_buf is None
-                and scan_kwargs["output"] is None
-                and not is_npu()
-            ):
+            if h_track_buf is not None:
+                # Saying so is the point: this is the arm where the step's chunk
+                # table stays one piece, so its width is a budget question.
+                walk = self._scan_walk_refused(
+                    "the kernel snapshots the checkpoints, numbered by the step"
+                )
+            elif scan_kwargs["output"] is not None:
+                walk = self._scan_walk_refused("the output is a mapped whole-step buffer")
+            elif is_npu():
+                walk = None
+            else:
                 walk = self._scan_walk_bands(forward_batch, actual_seq_len)
             if walk is None:
                 core_attn_out, last_recurrent_state, h = (

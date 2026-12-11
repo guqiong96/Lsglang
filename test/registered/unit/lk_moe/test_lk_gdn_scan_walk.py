@@ -72,10 +72,10 @@ def _walk(backend, fb, rows, inner):
 
 class TestScanWalkBands(CustomTestCase):
     def setUp(self):
-        # The refusal lines are deduped per process; a clean set keeps every
-        # case's own line observable.
+        # Both lines are deduped per process; a clean record keeps every case's own
+        # line observable.
         _SCAN_WALK_LOGGED["refused"].clear()
-        _SCAN_WALK_LOGGED["active"] = False
+        _SCAN_WALK_LOGGED["widest"] = 0
 
     def test_a_cut_on_the_chunk_grid_walks_and_covers_every_row(self):
         rows = 8 * CHUNK
@@ -163,10 +163,21 @@ class TestScanWalkBands(CustomTestCase):
             "without the request grid a straddling cut cannot be ruled out",
         )
 
-    def test_a_step_the_schedule_already_fits_is_todays_path_and_stays_quiet(self):
+    def test_a_step_the_schedule_already_fits_is_todays_path_and_says_so_once(self):
+        # One pass here is correct, but it must not be indistinguishable in the log
+        # from a step nobody bounded: the line names the width it judged.
         rows = 8 * CHUNK
-        with self.assertNoLogs("sglang.srt.layers.attention.linear.gdn_backend"):
+        name = "sglang.srt.layers.attention.linear.gdn_backend"
+        with self.assertLogs(name, level="WARNING") as got:
             self.assertIsNone(_walk(_Backend([rows]), _fb([rows]), rows, 16 * CHUNK))
+        self.assertEqual(len(got.output), 1, got.output)
+        self.assertIn(f"rows={rows}", got.output[0])
+        self.assertIn(f"inner={16 * CHUNK}", got.output[0])
+        with self.assertNoLogs(name):
+            self.assertIsNone(
+                _walk(_Backend([rows]), _fb([rows]), rows, 16 * CHUNK),
+                "the same width again is not news",
+            )
 
     def test_no_chunked_prefill_size_scans_in_one_pass(self):
         rows = 8 * CHUNK
