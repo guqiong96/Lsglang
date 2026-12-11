@@ -1157,7 +1157,7 @@ def moe_combine_topk(
     return out_hidden_states
 
 
-_MOE_SPLIT_LOGGED = {"refused": set(), "active": False}
+_MOE_SPLIT_LOGGED = {"refused": set(), "widest": 0}
 
 
 def _moe_split_refused(why: str):
@@ -1187,8 +1187,10 @@ def _moe_row_rounds(num_tokens: int, unproven: str):
         return _moe_split_refused("no chunked-prefill size to place rounds on")
     if num_tokens <= inner:
         return None
-    if not _MOE_SPLIT_LOGGED["active"]:
-        _MOE_SPLIT_LOGGED["active"] = True
+    # A step wider than any seen before is the one worth recording: it is the step
+    # whose caches the boot-time footprint was not measured with.
+    if num_tokens > _MOE_SPLIT_LOGGED["widest"]:
+        _MOE_SPLIT_LOGGED["widest"] = num_tokens
         logger.warning(
             "[moe-rounds] walking the step in %d rounds of <=%d rows (rows=%d)",
             (num_tokens + inner - 1) // inner,
