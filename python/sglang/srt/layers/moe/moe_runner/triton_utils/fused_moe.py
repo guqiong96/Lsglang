@@ -589,6 +589,7 @@ def _fused_moe_kernel_sequence(
     defer_sum: bool = False,
     no_combine_keep_router_weight: bool = False,
     w2_block_shape: Optional[List[int]] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run the MoE kernel/activation/kernel/combine sequence in a single shot.
 
@@ -611,6 +612,11 @@ def _fused_moe_kernel_sequence(
     num_tokens = hidden_states.shape[0]
     E, N, _ = w1.shape
     topk = topk_ids.shape[1]
+    if out is not None:
+        assert out.shape[0] == num_tokens and out.dtype == hidden_states.dtype, (
+            f"the destination is {tuple(out.shape)} of "
+            f"{hidden_states.dtype} for {num_tokens} rows"
+        )
     compute_type = tl.bfloat16 if hidden_states.dtype == torch.bfloat16 else tl.float16
 
     # LoRA hooks consume and update route-major intermediate buffers. The TMA
@@ -639,10 +645,14 @@ def _fused_moe_kernel_sequence(
 
     if no_combine:
         assert not inplace
-        out_hidden_states = torch.empty(
-            (num_tokens, topk, w2.shape[1]),
-            device=hidden_states.device,
-            dtype=hidden_states.dtype,
+        out_hidden_states = (
+            out
+            if out is not None
+            else torch.empty(
+                (num_tokens, topk, w2.shape[1]),
+                device=hidden_states.device,
+                dtype=hidden_states.dtype,
+            )
         )
     elif inplace:
         out_hidden_states = hidden_states
@@ -654,10 +664,12 @@ def _fused_moe_kernel_sequence(
         # allocation is required, so the downstream all-reduce takes the low-latency
         # symmetric path. Only this output enters the pool; the intermediate caches
         # below stay on the default allocator to bound pool occupancy.
-        with use_symmetric_memory(
-            get_parallel().tp_group, disabled=not is_allocation_symmetric()
-        ):
-            out_hidden_states = torch.empty_like(hidden_states)
+        out_hidden_states = out
+        if out_hidden_states is None:
+            with use_symmetric_memory(
+                get_parallel().tp_group, disabled=not is_allocation_symmetric()
+            ):
+                out_hidden_states = torch.empty_like(hidden_states)
 
     use_fused_moe_sum_all_reduce = (
         get_exec().moe.enable_fused_moe_sum_all_reduce
@@ -939,10 +951,14 @@ def _fused_moe_kernel_sequence(
 
     del intermediate_cache1
 
-    intermediate_cache3 = torch.empty(
-        (num_tokens, topk, w2.shape[1]),
-        device=hidden_states.device,
-        dtype=hidden_states.dtype,
+    intermediate_cache3 = (
+        out
+        if out is not None and defer_sum
+        else torch.empty(
+            (num_tokens, topk, w2.shape[1]),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
     )
 
     # LoRA hooks force the second kernel to write to intermediate_cache3 so
@@ -1141,6 +1157,60 @@ def moe_combine_topk(
     return out_hidden_states
 
 
+_MOE_SPLIT_LOGGED = {"refused": set(), "active": False}
+
+
+def _moe_split_refused(why: str):
+    # A refusal is the difference between a long prompt fitting and OOMing inside
+    # it, so it says so once per reason instead of silently.
+    if why not in _MOE_SPLIT_LOGGED["refused"] and len(_MOE_SPLIT_LOGGED["refused"]) < 8:
+        _MOE_SPLIT_LOGGED["refused"].add(why)
+        logger.warning("[moe-rounds] one pass over the step: %s", why)
+    return None
+
+
+def _moe_row_rounds(num_tokens: int, unproven: str):
+    """The rows one round of this call's caches may carry, or None for one pass.
+
+    The caches are sized by the rows a forward carries, so on a long prefill they
+    are the allocation that ends the request in an OOM. The width is the prefill
+    schedule's inner, the same number the scan bands cut on, because that is the
+    width the boot-time footprint was measured with; a quant path whose activation
+    scale is taken across a tile is refused, as its rows are not independent.
+    """
+    from sglang.srt.runtime_context import get_schedule
+
+    if unproven:
+        return _moe_split_refused(unproven)
+    inner = get_schedule().chunked_prefill_size or 0
+    if inner <= 0:
+        return _moe_split_refused("no chunked-prefill size to place rounds on")
+    if num_tokens <= inner:
+        return None
+    if not _MOE_SPLIT_LOGGED["active"]:
+        _MOE_SPLIT_LOGGED["active"] = True
+        logger.warning(
+            "[moe-rounds] walking the step in %d rounds of <=%d rows (rows=%d)",
+            (num_tokens + inner - 1) // inner,
+            inner,
+            num_tokens,
+        )
+    return inner
+
+
+def _moe_round_out(hidden_states, topk, wide, w2_width):
+    """The destination of a walked step, allocated once for the whole step."""
+    shape = (
+        (hidden_states.shape[0], topk, w2_width)
+        if wide
+        else tuple(hidden_states.shape)
+    )
+    with use_symmetric_memory(
+        get_parallel().tp_group, disabled=not is_allocation_symmetric()
+    ):
+        return torch.empty(shape, device=hidden_states.device, dtype=hidden_states.dtype)
+
+
 def fused_experts_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -1195,73 +1265,116 @@ def fused_experts_impl(
     assert w2.is_contiguous(), "Expert weights2 must be contiguous"
     assert hidden_states.dtype in [torch.float32, torch.float16, torch.bfloat16]
 
-    (
-        config,
-        down_config,
-        down_moe_use_tma,
-        up_moe_use_tma,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-    ) = _prepare_fused_moe_run(
-        hidden_states,
-        w1,
-        w2,
-        topk_ids,
-        use_fp8_w8a8=use_fp8_w8a8,
-        use_int8_w8a8=use_int8_w8a8,
-        use_int8_w8a16=use_int8_w8a16,
-        use_int4_w4a16=use_int4_w4a16,
-        per_channel_quant=per_channel_quant,
-        block_shape=block_shape,
-        w2_block_shape=w2_block_shape,
-    )
+    def _one_round(hidden_states, topk_ids, topk_weights, a1_q, out):
+        (
+            config,
+            down_config,
+            down_moe_use_tma,
+            up_moe_use_tma,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+        ) = _prepare_fused_moe_run(
+            hidden_states,
+            w1,
+            w2,
+            topk_ids,
+            use_fp8_w8a8=use_fp8_w8a8,
+            use_int8_w8a8=use_int8_w8a8,
+            use_int8_w8a16=use_int8_w8a16,
+            use_int4_w4a16=use_int4_w4a16,
+            per_channel_quant=per_channel_quant,
+            block_shape=block_shape,
+            w2_block_shape=w2_block_shape,
+        )
 
-    return _fused_moe_kernel_sequence(
-        hidden_states,
-        w1,
-        w2,
-        topk_weights,
-        topk_ids,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        config,
-        down_config,
-        down_moe_use_tma,
-        up_moe_use_tma,
-        b1=b1,
-        b2=b2,
-        use_fp8_w8a8=use_fp8_w8a8,
-        use_int8_w8a8=use_int8_w8a8,
-        use_int8_w8a16=use_int8_w8a16,
-        use_int4_w4a16=use_int4_w4a16,
-        per_channel_quant=per_channel_quant,
-        w1_scale=w1_scale,
-        w2_scale=w2_scale,
-        w1_zp=w1_zp,
-        w2_zp=w2_zp,
-        a1_scale=a1_scale,
-        a2_scale=a2_scale,
-        block_shape=block_shape,
-        activation=activation,
-        is_gated=is_gated,
-        no_combine=no_combine,
-        inplace=inplace,
-        apply_router_weight_on_input=apply_router_weight_on_input,
-        routed_scaling_factor=routed_scaling_factor,
-        gemm1_alpha=gemm1_alpha,
-        gemm1_limit=gemm1_limit,
-        filter_expert=filter_expert,
-        hooks=None,
-        swiglu_limit=swiglu_limit,
-        gate_up_interleaved=gate_up_interleaved,
-        a1_q=a1_q,
-        fuse_swiglu_interleaved=fuse_swiglu_interleaved,
-        defer_sum=defer_sum,
-        no_combine_keep_router_weight=no_combine_keep_router_weight,
-        w2_block_shape=w2_block_shape,
+        return _fused_moe_kernel_sequence(
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            config,
+            down_config,
+            down_moe_use_tma,
+            up_moe_use_tma,
+            b1=b1,
+            b2=b2,
+            use_fp8_w8a8=use_fp8_w8a8,
+            use_int8_w8a8=use_int8_w8a8,
+            use_int8_w8a16=use_int8_w8a16,
+            use_int4_w4a16=use_int4_w4a16,
+            per_channel_quant=per_channel_quant,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            w1_zp=w1_zp,
+            w2_zp=w2_zp,
+            a1_scale=a1_scale,
+            a2_scale=a2_scale,
+            block_shape=block_shape,
+            activation=activation,
+            is_gated=is_gated,
+            no_combine=no_combine,
+            inplace=inplace,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            routed_scaling_factor=routed_scaling_factor,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_limit=gemm1_limit,
+            filter_expert=filter_expert,
+            hooks=None,
+            swiglu_limit=swiglu_limit,
+            gate_up_interleaved=gate_up_interleaved,
+            a1_q=a1_q,
+            fuse_swiglu_interleaved=fuse_swiglu_interleaved,
+            defer_sum=defer_sum,
+            no_combine_keep_router_weight=no_combine_keep_router_weight,
+            w2_block_shape=w2_block_shape,
+            out=out,
+        )
+
+    # A step wider than the round width pays for its caches in one piece, which is
+    # the allocation a long prompt dies on; a round is the same call on row slices.
+    rows = _moe_row_rounds(
+        hidden_states.shape[0],
+        unproven=(
+            ""
+            if (
+                not any((use_fp8_w8a8, use_int8_w8a8, use_int8_w8a16, use_int4_w4a16))
+                or (use_fp8_w8a8 and block_shape is not None)
+            )
+            else "the activation scale spans a tile, not a row"
+        ),
     )
+    if rows is None:
+        return _one_round(hidden_states, topk_ids, topk_weights, a1_q, None)
+
+    total = hidden_states.shape[0]
+
+    def _rows_of(lo, hi):
+        return (
+            hidden_states[lo:hi],
+            topk_ids[lo:hi],
+            topk_weights[lo:hi],
+            None if a1_q is None else a1_q[lo:hi],
+        )
+
+    if inplace:
+        # inplace means the caller's buffer is the destination, so a slice of it is
+        # the round's destination and there is nothing of our own to allocate.
+        for lo in range(0, total, rows):
+            _one_round(*_rows_of(lo, min(lo + rows, total)), None)
+        return hidden_states
+
+    out = _moe_round_out(
+        hidden_states, topk_ids.shape[1], defer_sum or no_combine, w2.shape[1]
+    )
+    for lo in range(0, total, rows):
+        hi = min(lo + rows, total)
+        _one_round(*_rows_of(lo, hi), out[lo:hi])
+    return out
 
 
 def fused_moe(
