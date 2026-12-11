@@ -59,6 +59,7 @@ from sglang.srt.layers.logprob_processor import (
     LogprobStage,
     get_token_ids_logprobs_raw,
     get_top_logprobs_raw,
+    lm_head_output_dtype,
 )
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -649,7 +650,10 @@ class LogitsProcessor(nn.Module):
             )
             chunking_group = group.cpu_group
         self.input_logprob_processor = self.input_logprob_processor_cls(
-            self.vocab_size, chunking_group=chunking_group
+            self.vocab_size,
+            use_fp32_lm_head=self.use_fp32_lm_head,
+            use_fp32_lm_head_output=self.use_fp32_lm_head_output,
+            chunking_group=chunking_group,
         )
 
     def enable_sharded_verify(self, *, temperature_keys: bool = False) -> None:
@@ -922,10 +926,10 @@ class LogitsProcessor(nn.Module):
             or not hasattr(lm_head, "weight")
         ):
             return None
-        output_dtype = (
-            torch.float32
-            if self.use_fp32_lm_head or self.use_fp32_lm_head_output
-            else lm_head.weight.dtype
+        output_dtype = lm_head_output_dtype(
+            lm_head,
+            use_fp32_lm_head=self.use_fp32_lm_head,
+            use_fp32_lm_head_output=self.use_fp32_lm_head_output,
         )
         flat = backing.view(output_dtype).reshape(-1)
         shape = (hidden_states.shape[0], lm_head.weight.shape[0])

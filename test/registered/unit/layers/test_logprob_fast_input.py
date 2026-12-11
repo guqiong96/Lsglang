@@ -94,7 +94,7 @@ def _run(proc, batch, fast, chunk_size):
         sample_indices=sample_indices,
         input_logprob_indices=input_logprob_indices,
         token_to_seq_idx=t2s,
-        lm_head=None,
+        lm_head=type("Head", (), {"weight": torch.empty(0, dtype=pruned_states.dtype)})(),
         get_logits_fn=get_logits_fn,
         logits_metadata=metadata,
     )
@@ -129,7 +129,7 @@ def _shape_of(nested):
 class TestFastInputLogprobs(CustomTestCase):
     def _sweep(self, dtype, rtol, atol):
         torch.manual_seed(0)
-        proc = InputLogprobProcessor(vocab_size=VOCAB)
+        proc = InputLogprobProcessor(vocab_size=VOCAB, use_fp32_lm_head=False, use_fp32_lm_head_output=False)
         combos = list(coverage_cases(SEQ_SPEC_MENU, max_seqs=3))
         self.assertEqual(len(combos), EXPECTED_CASES)
         tried = 0
@@ -182,7 +182,7 @@ class TestFastInputLogprobs(CustomTestCase):
         # rounds at the bf16 logits themselves (normalizer is fp32), so it
         # sits much closer to the truth than bf16 resolution.
         torch.manual_seed(0)
-        proc = InputLogprobProcessor(vocab_size=VOCAB)
+        proc = InputLogprobProcessor(vocab_size=VOCAB, use_fp32_lm_head=False, use_fp32_lm_head_output=False)
         for combo in coverage_cases(SEQ_SPEC_MENU, max_seqs=3):
             batch = _build_batch(list(combo), torch.bfloat16)
             pruned_states, _, input_logprob_indices, _, metadata = batch
@@ -237,7 +237,7 @@ class TestFastInputLogprobs(CustomTestCase):
         # true precision of the result), while the log_softmax path keeps
         # the logits dtype. Runs on CPU CI so the policy is pinned even
         # where the CUDA kernels never execute.
-        proc = InputLogprobProcessor(vocab_size=VOCAB)
+        proc = InputLogprobProcessor(vocab_size=VOCAB, use_fp32_lm_head=False, use_fp32_lm_head_output=False)
         batch = _build_batch([(4, 1), (3, 0)], torch.bfloat16)
         got, _ = _run(proc, batch, True, None)
         self.assertEqual(got.token_logprobs.dtype, torch.float32)

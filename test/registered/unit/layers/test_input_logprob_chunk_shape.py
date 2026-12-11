@@ -63,7 +63,7 @@ class TestInputLogprobChunkShape(CustomTestCase):
 
     def _run(self, asked, head, states, token_ids):
         """The stage, on one request that wants logprobs for rows ``asked``."""
-        processor = InputLogprobProcessor(vocab_size=VOCAB)
+        processor = InputLogprobProcessor(vocab_size=VOCAB, use_fp32_lm_head=False, use_fp32_lm_head_output=False)
         processor.logprobs_chunk_size = CHUNK  # what the env override fills
         self.assertEqual(processor._chunk_size(), CHUNK, "chunk = min(env, inner)")
         self.assertTrue(
@@ -164,7 +164,7 @@ class TestInputLogprobChunkShape(CustomTestCase):
             )
             return wide[:, :VOCAB]
 
-        processor = InputLogprobProcessor(vocab_size=VOCAB)
+        processor = InputLogprobProcessor(vocab_size=VOCAB, use_fp32_lm_head=False, use_fp32_lm_head_output=False)
         processor.logprobs_chunk_size = CHUNK
         asked = list(range(ROWS))
         meta = LogitsMetadata(

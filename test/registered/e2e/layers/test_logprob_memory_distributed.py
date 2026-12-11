@@ -81,7 +81,7 @@ def _run_rank(rank, rendezvous):
             sample_indices=torch.tensor(sample_rows, device=device),
             input_logprob_indices=torch.arange(rows, device=device),
             token_to_seq_idx=[0] * (rows // 2) + [1] * (rows // 2),
-            lm_head=None,
+            lm_head=type("Head", (), {"weight": torch.empty(0, dtype=torch.float32)})(),
             get_logits_fn=get_logits,
             logits_metadata=metadata,
         )

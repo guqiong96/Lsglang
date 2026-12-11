@@ -93,7 +93,7 @@ def _run(proc, batch, chunked, chunk_size):
         sample_indices=sample_indices,
         input_logprob_indices=input_logprob_indices,
         token_to_seq_idx=t2s,
-        lm_head=None,
+        lm_head=type("Head", (), {"weight": torch.empty(0, dtype=torch.float32)})(),
         get_logits_fn=get_logits_fn,
         logits_metadata=metadata,
     )
@@ -102,7 +102,7 @@ def _run(proc, batch, chunked, chunk_size):
 class TestLogprobChunkStitching(CustomTestCase):
     def _sweep(self, with_token_ids):
         torch.manual_seed(0)
-        proc = InputLogprobProcessor(vocab_size=VOCAB)
+        proc = InputLogprobProcessor(vocab_size=VOCAB, use_fp32_lm_head=False, use_fp32_lm_head_output=False)
         combos = list(coverage_cases(SEQ_SPEC_MENU, max_seqs=4))
         self.assertEqual(len(combos), EXPECTED_CASES)
         tried = 0

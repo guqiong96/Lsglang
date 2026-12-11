@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers import logprob_processor
 from sglang.srt.layers.logprob_processor import InputLogprobProcessor
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -344,7 +345,7 @@ class TestGraphPoolBorrow(CustomTestCase):
             del transient
         torch.cuda.synchronize()
 
-        processor = InputLogprobProcessor(vocab_size=4096)
+        processor = InputLogprobProcessor(vocab_size=4096, use_fp32_lm_head=False, use_fp32_lm_head_output=False)
         processor.enable_fast_input_logprobs = False
         processor.enable_logprobs_chunk = True
         with (
@@ -386,7 +387,7 @@ class TestGraphPoolBorrow(CustomTestCase):
                         sample_indices=torch.tensor(sample_indices, device="cuda"),
                         input_logprob_indices=torch.arange(rows, device="cuda"),
                         token_to_seq_idx=[0] * split + [1] * (rows - split),
-                        lm_head=None,
+                        lm_head=type("Head", (), {"weight": torch.empty(0, dtype=torch.float32)})(),
                         get_logits_fn=get_logits,
                         logits_metadata=metadata,
                     )
@@ -441,6 +442,33 @@ class TestGraphPoolBorrow(CustomTestCase):
             pool._teardown_borrow_pool()
         del graph, keep
 
+    def test_borrow_cost_counts_the_logits_dtype_not_an_assumed_fp32(self):
+        """A bf16 lm_head fits twice the rows of the same free run."""
+        rows, vocab = 1000, 4096
+        processor = InputLogprobProcessor(
+            vocab_size=vocab, use_fp32_lm_head=False, use_fp32_lm_head_output=False
+        )
+        head = lambda dtype: type("Head", (), {"weight": torch.empty(0, dtype=dtype)})()
+        # A run sized to exactly the bf16 fit; fp32 costs the same rows twice over.
+        capacity = (
+            3 * rows * vocab * torch.bfloat16.itemsize
+            + logprob_processor._GRAPH_POOL_BORROW_SLACK_BYTES
+        )
+        with (
+            patch.object(
+                logprob_processor, "graph_pool_borrow_largest_run", return_value=capacity
+            ),
+            patch.object(logprob_processor, "is_symmetric_memory_enabled", return_value=False),
+        ):
+            self.assertTrue(
+                processor._can_borrow_logprob_memory(rows, True, head(torch.bfloat16)),
+                "bf16 logits fill the run",
+            )
+            self.assertFalse(
+                processor._can_borrow_logprob_memory(rows, True, head(torch.float32)),
+                "counted as fp32 the same rows must cost the run twice over",
+            )
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_borrow_preserves_planned_chunks(self):
         """Graph capacity controls borrowing without changing LM-head shapes."""
@@ -461,12 +489,14 @@ class TestGraphPoolBorrow(CustomTestCase):
             extend_input_logprob_token_ids_gpu=token_ids,
             token_ids_logprobs=None,
         )
-        processor = InputLogprobProcessor(vocab_size=vocab)
+        processor = InputLogprobProcessor(vocab_size=vocab, use_fp32_lm_head=False, use_fp32_lm_head_output=False)
         processor.enable_fast_input_logprobs = False
         processor.enable_logprobs_chunk = True
         processor.logprobs_chunk_size = rows
 
-        def run_with_pool_run_of(nbytes, disabled, lm_head=None):
+        def run_with_pool_run_of(
+            nbytes, disabled, lm_head=type("Head", (), {"weight": torch.empty(0, dtype=torch.float32)})()
+        ):
             handle = torch.cuda.graph_pool_handle()
             graph = torch.cuda.CUDAGraph()
             seed = torch.zeros(8, device="cuda")
@@ -573,7 +603,8 @@ class TestGraphPoolBorrow(CustomTestCase):
 
         # LoRA has already prepared adapter metadata for each configured pass.
         processor.logprobs_chunk_size = rows // 2
-        lm_head = Mock(spec=["set_lm_head_pass", "reset_lm_head_pass"])
+        lm_head = Mock(spec=["set_lm_head_pass", "reset_lm_head_pass", "weight"])
+        lm_head.weight = torch.empty(0, dtype=torch.float32)
         _, _, _, _, chunk_rows = run_with_pool_run_of(96 << 20, False, lm_head)
         self.assertEqual(chunk_rows, [rows // 2, rows // 2])
 

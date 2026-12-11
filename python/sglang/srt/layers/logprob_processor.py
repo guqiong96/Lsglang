@@ -553,6 +553,22 @@ def _deterministic_inference_enabled() -> bool:
 _GRAPH_POOL_BORROW_SLACK_BYTES = 64 << 20
 
 
+def lm_head_output_dtype(
+    lm_head, *, use_fp32_lm_head: bool, use_fp32_lm_head_output: bool
+) -> torch.dtype:
+    """What a row of logits costs in bytes, in one place.
+
+    The shared fp32 buffer and the borrowing cost below both need it; a second
+    derivation is how a bf16 lm_head gets costed as fp32 and is refused a borrow
+    it can make.
+    """
+    return (
+        torch.float32
+        if (use_fp32_lm_head or use_fp32_lm_head_output)
+        else lm_head.weight.dtype
+    )
+
+
 class InputLogprobProcessor:
     """Input (prefill) logprob processing: single-pass or chunked.
 
@@ -564,9 +580,14 @@ class InputLogprobProcessor:
     def __init__(
         self,
         vocab_size: int,
+        *,
+        use_fp32_lm_head: bool,
+        use_fp32_lm_head_output: bool,
         chunking_group: Optional[torch.distributed.ProcessGroup] = None,
     ):
         self.vocab_size = vocab_size
+        self.use_fp32_lm_head = use_fp32_lm_head
+        self.use_fp32_lm_head_output = use_fp32_lm_head_output
         self.chunking_group = chunking_group
         # enable chunked logprobs processing
         self.enable_logprobs_chunk = envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
@@ -613,6 +634,7 @@ class InputLogprobProcessor:
             borrow_logprob_memory = self._can_borrow_logprob_memory(
                 chunk_size=chunk_size,
                 borrow_logits=not skip_chunking_for_dp_attn,
+                lm_head=lm_head,
             )
 
         return self._forward_by_chunk(
@@ -661,6 +683,7 @@ class InputLogprobProcessor:
         self,
         chunk_size: int,
         borrow_logits: bool,
+        lm_head: VocabParallelEmbedding,
     ) -> bool:
         """Borrow only when the planned chunk fits on every TP rank.
 
@@ -673,7 +696,15 @@ class InputLogprobProcessor:
         matrices_per_chunk = (
             3 if borrow_logits else (1 if self.enable_fast_input_logprobs else 2)
         )
-        bytes_per_row = matrices_per_chunk * self.vocab_size * 4
+        bytes_per_row = (
+            matrices_per_chunk
+            * self.vocab_size
+            * lm_head_output_dtype(
+                lm_head,
+                use_fp32_lm_head=self.use_fp32_lm_head,
+                use_fp32_lm_head_output=self.use_fp32_lm_head_output,
+            ).itemsize
+        )
 
         # NCCL's symmetric allocator owns its collective buffers, so they
         # cannot be counted as borrowed storage.
