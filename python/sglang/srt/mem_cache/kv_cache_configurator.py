@@ -106,6 +106,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache import vram_ledger
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.platforms.interface import KVPoolKind, reject_out_of_tree_path
@@ -252,7 +253,10 @@ def mm_runtime_reservation_gb(
 
 
 def _lk_moe_device_reservation_gb() -> float:
-    
+    """A KV-budget reservation for the expert region: normally none, because it is already
+    gone from the free-memory reading. The reported size is still booked, as a term of
+    ``resident``, so a region that grew is visible in the account instead of only in the
+    KV number it pushed down."""
     from sglang.srt.utils.common import is_lk_moe_feature_enabled
 
     if not is_lk_moe_feature_enabled():
@@ -273,6 +277,7 @@ def _lk_moe_device_reservation_gb() -> float:
             "additional KV reservation.",
             reported_gb,
         )
+        vram_ledger.record(lk_arena_gb=reported_gb)
     return 0.0
 
 
@@ -673,10 +678,18 @@ class KVCacheConfigurator:
                 "(fixed per-request SWA ring capacity)."
             )
 
+        free_after_pools = get_available_gpu_memory(self.device, self.gpu_id)
         logger.info(
             f"Memory pool end. "
-            f"avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
+            f"avail mem={free_after_pools:.2f} GB"
         )
+        if not self.is_draft_worker:
+            vram_ledger.record(
+                free_after_pools_gb=free_after_pools,
+                max_total_num_tokens=sizes.max_total_num_tokens,
+                pool_bytes=config.unified_total_bytes,
+            )
+            vram_ledger.log_boot()
 
         # One entry per request slot, before graph capture so draft graphs can
         # read its table; a draft runner is handed the target's.
@@ -3453,7 +3466,9 @@ class KVCacheConfigurator:
             cpu_group=get_parallel().world_group.cpu_group,
         )
 
-        slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        slack_gb = vram_ledger.runtime_slack_gb(
+            pre_model_load_memory, get_schedule().mem_fraction_static
+        )
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
@@ -3484,10 +3499,42 @@ class KVCacheConfigurator:
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
-        rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb - _lk_moe_device_reservation_gb()
+        # The region is already gone from available_gpu_memory (allocated in the layer
+        # ctors); lk_reserved_gb is only for a reservation on top of that.
+        lk_reserved_gb = _lk_moe_device_reservation_gb()
+        rest_memory = (
+            available_gpu_memory - slack_gb - mm_reservation_gb - lk_reserved_gb
+        )
+        reason = None
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
+            before_mamba = rest_memory
             rest_memory = self._handle_max_mamba_cache(rest_memory)
-        rest_memory -= self._dflash_draft_kv_ring_bytes() / (1 << 30)
+            if rest_memory < before_mamba:
+                reason = (
+                    f"mamba cache cap took {before_mamba - rest_memory:.2f} GiB of the "
+                    f"KV budget"
+                )
+        dflash_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
+        rest_memory -= dflash_ring_gb
+        if not self.is_draft_worker:
+            # A draft worker re-reads the target's card and shares its pools; booking its
+            # readings too would charge the same bytes to two accounts.
+            vram_ledger.record(
+                pre_model_load_gb=pre_model_load_memory,
+                mem_fraction_static=get_schedule().mem_fraction_static,
+                free_at_budget_gb=available_gpu_memory,
+                slack_gb=slack_gb,
+                mm_reserved_gb=mm_reservation_gb,
+                lk_reserved_gb=lk_reserved_gb,
+                dflash_ring_gb=dflash_ring_gb,
+                budget_gb=rest_memory,
+                reason=reason
+                or (
+                    "post-capture KV sizing: the pool is allocated after graph capture"
+                    if self.post_capture_kv_active
+                    else None
+                ),
+            )
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:

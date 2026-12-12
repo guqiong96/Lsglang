@@ -9,6 +9,7 @@ import torch
 from sglang.srt.arg_groups.overrides import post_capture_kv_sizing_planned
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
+from sglang.srt.mem_cache import vram_ledger
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner_utils.pool import graph_pool_borrow_enabled
 from sglang.srt.platforms import current_platform
@@ -76,8 +77,8 @@ def compute_post_capture_kv_resize(
         distributed=not solo_join and get_parallel().launch_world_size > 1,
         cpu_group=get_parallel().world_group.cpu_group,
     )
-    headroom_gb = model_runner.pre_model_load_memory * (
-        1 - model_runner.mem_fraction_static
+    headroom_gb = vram_ledger.runtime_slack_gb(
+        model_runner.pre_model_load_memory, model_runner.mem_fraction_static
     )
     decode_cuda_graph_config = get_exec().graph.cuda_graph_config.decode
     decode_max_bs = int(decode_cuda_graph_config.max_bs or 0)
@@ -215,6 +216,20 @@ def compute_post_capture_kv_resize(
             draft_pool.size,
             draft_pool.post_capture_backed_bytes / (1 << 30),
         )
+    # The declared pool bytes are the ones the pool just backed, so `bytes_per_token` comes
+    # from the allocation rather than from a byte formula written elsewhere.
+    vram_ledger.record(
+        free_after_pools_gb=get_available_gpu_memory(
+            model_runner.device, model_runner.gpu_id
+        ),
+        max_total_num_tokens=config.max_total_num_tokens,
+        pool_bytes=int(
+            pool.post_capture_backed_bytes
+            + sum(p.post_capture_backed_bytes for p in draft_pools)
+        ),
+        reason="post-capture KV sizing: the account's earlier line predates graph capture",
+    )
+    vram_ledger.log_boot()
     return PostCaptureKVResize(
         max_total_num_tokens=config.max_total_num_tokens,
         full_max_total_num_tokens=config.full_max_total_num_tokens,

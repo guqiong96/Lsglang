@@ -1,0 +1,289 @@
+"""The boot's VRAM account: one home for the static-budget expression, one line per term.
+
+The static-budget arithmetic lives here, because the same expression written out in a second
+file drifts the first time someone adds a term to the first.
+
+Every term is MEASURED by its own family and only the residual is solved for, which is what
+makes these two sums worth asserting:
+
+    resident == weights + preloaded + lk_arena + undeclared
+    budget   == spent  + unaccounted
+
+Each side comes from a different measurement: the left ones are the card's free-memory deltas,
+the right ones come from the allocator's counters and from the library that allocated it.
+
+A term derived by subtraction hides whatever the account forgot to name; a named residual
+cannot. The line also lets a boot answer sizing questions offline: ``lk_arena`` and
+``kv_cell_bytes`` turn a cache-slot change into a KV-token change without booting twice.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+GIB = 1 << 30
+
+# Bytes no term names, above which the account has to say what it is; rounding sits below.
+_UNACCOUNTED_WARN_GIB = 0.5
+
+# The card lost this much while loading and nothing in the decomposition explains it.
+_UNDECLARED_WARN_GIB = 0.5
+
+
+def runtime_slack_gb(pre_model_load_gb: float, mem_fraction_static: float) -> float:
+    """What the runtime keeps for itself: the non-static part of the boot reading.
+
+    The one home for this arithmetic. The fraction is an argument, not something read here,
+    so each caller says which published copy it trusts (the schedule's, or the runner's)
+    while nobody gets to write ``1 - frac`` a second time.
+    """
+    return pre_model_load_gb * (1.0 - mem_fraction_static)
+
+
+def static_budget_gb(pre_model_load_gb: float, mem_fraction_static: float) -> float:
+    """What ``--mem-fraction-static`` pays for: resident + reservations + the KV budget."""
+    return pre_model_load_gb * mem_fraction_static
+
+
+def kv_budget_gb(
+    *, free_now_gb: float, pre_model_load_gb: float, mm_gb: float = 0.0,
+    dflash_ring_gb: float = 0.0,
+) -> float:
+    """The KV budget, in the one way this fork computes it.
+
+    ``lk_arena`` is deliberately NOT a parameter: the expert region is cudaMalloc'ed in the
+    layer constructors before the reading that becomes ``free_now_gb``, so it is already
+    absent from it. Subtracting it again is the double charge this signature refuses to
+    express -- and the reason ``undeclared`` is where the region shows up instead.
+    """
+    return (
+        free_now_gb
+        - runtime_slack_gb(pre_model_load_gb)
+        - mm_gb
+        - dflash_ring_gb
+    )
+
+
+@dataclass
+class BootTerms:
+    """One engine start's account, each field filled by whoever measures it."""
+
+    pre_model_load_gb: float = 0.0
+    free_at_budget_gb: float = 0.0
+    # Recorded with the budget it priced: the fraction this boot actually ran with.
+    mem_fraction_static: Optional[float] = None
+    weights_gb: Optional[float] = None
+    # Weights a preload daemon was already holding when the baseline was sampled: the card
+    # lost them, but no loading window in this process covers them.
+    preloaded_gb: float = 0.0
+    lk_arena_gb: float = 0.0
+    mm_reserved_gb: float = 0.0
+    dflash_ring_gb: float = 0.0
+    budget_gb: float = 0.0
+    # A reservation the region allocator asks to take off the budget ON TOP of the bytes it
+    # already lost from free memory. Zero unless someone reserves before allocating.
+    lk_reserved_gb: float = 0.0
+    # Only when a caller had to keep MORE for the runtime than frac implies; the printed
+    # line says by how much, because that is the one way the budget stops being frac's.
+    slack_gb: Optional[float] = None
+    free_after_pools_gb: Optional[float] = None
+    pool_bytes: Optional[int] = None
+    # The sizer's divisor: a KV token's marginal cost, which the average hides whenever a
+    # fixed overhead came off the budget first.
+    kv_cell_bytes: Optional[int] = None
+    max_total_num_tokens: Optional[int] = None
+    reason: Optional[str] = None
+
+    # ---- measured, never solved for ----
+
+    def resident_gb(self) -> float:
+        """What the card lost between the baseline reading and the budget reading."""
+        return self.pre_model_load_gb - self.free_at_budget_gb
+
+    def named_resident_gb(self) -> Optional[float]:
+        """What the terms that name ``resident`` add to, or None until they exist."""
+        if self.weights_gb is None:
+            return None
+        return self.weights_gb + self.preloaded_gb + self.lk_arena_gb
+
+    def undeclared_gb(self) -> Optional[float]:
+        """``resident`` minus the terms that name it. The account's one allowed unknown."""
+        named = self.named_resident_gb()
+        return None if named is None else self.resident_gb() - named
+
+    def spent_gb(self) -> Optional[float]:
+        """What the card lost while the pools were allocated."""
+        if self.free_after_pools_gb is None:
+            return None
+        return self.free_at_budget_gb - self.free_after_pools_gb
+
+    def unaccounted_gb(self) -> Optional[float]:
+        spent = self.spent_gb()
+        if spent is None:
+            return None
+        return self.budget_gb - spent
+
+    def bytes_per_token(self) -> Optional[float]:
+        """The AVERAGE byte cost of a KV token: what the pool holds over what holds it. Use
+        ``marginal_bytes_per_token`` to price one more token."""
+        tokens = self.max_total_num_tokens
+        if not tokens:
+            return None
+        if self.pool_bytes:
+            return self.pool_bytes / tokens
+        spent = self.spent_gb()
+        return spent * GIB / tokens if spent is not None else None
+
+    def marginal_bytes_per_token(self) -> Optional[float]:
+        """What one more KV token costs -- the sizer's own divisor. It equals the average
+        only when nothing fixed came off the budget first, so a slot-to-token exchange priced
+        off the average is wrong by exactly that overhead."""
+        if self.kv_cell_bytes:
+            return float(self.kv_cell_bytes)
+        return self.bytes_per_token()
+
+    def static_gb(self) -> Optional[float]:
+        """frac x the boot reading, or None before the budget site recorded the fraction."""
+        if self.mem_fraction_static is None:
+            return None
+        return static_budget_gb(self.pre_model_load_gb, self.mem_fraction_static)
+
+    def slack_implied_gb(self) -> Optional[float]:
+        if self.mem_fraction_static is None:
+            return None
+        return runtime_slack_gb(self.pre_model_load_gb, self.mem_fraction_static)
+
+    def slack_effective_gb(self) -> Optional[float]:
+        if self.slack_gb is not None:
+            return self.slack_gb
+        return self.slack_implied_gb()
+
+    def slack_floor_gb(self) -> Optional[float]:
+        """How much more than ``frac`` implies the runtime is keeping for itself."""
+        implied = self.slack_implied_gb()
+        effective = self.slack_effective_gb()
+        if implied is None or effective is None:
+            return None
+        return effective - implied
+
+    def identity_gaps(self) -> dict:
+        """The three sums this account claims, as GiB of disagreement.
+
+        A test parses the printed line and re-checks these; each side of each one comes
+        from a different measurement, which is the only reason they carry information.
+        """
+        gaps = {
+            "resident_minus_terms": None,
+            "budget_minus_spent": self.unaccounted_gb(),
+            "static_minus_spending": None,
+        }
+        undeclared = self.undeclared_gb()
+        if undeclared is not None:
+            # What the card lost less what the terms that name it add to: zero unless a
+            # family disagrees about what was allocated while loading.
+            gaps["resident_minus_terms"] = undeclared
+        spent = self.spent_gb()
+        static = self.static_gb()
+        floor = self.slack_floor_gb()
+        if spent is not None and static is not None and floor is not None:
+            gaps["static_minus_spending"] = static - (
+                self.resident_gb()
+                + self.mm_reserved_gb
+                + self.lk_reserved_gb
+                + self.dflash_ring_gb
+                + self.budget_gb
+                + floor
+            )
+        return gaps
+
+    # ---- line(s) ----
+
+    def lines(self) -> list[str]:
+        floor = self.slack_floor_gb()
+        out = [
+            f"[vram] boot: pre={self.pre_model_load_gb:.2f} "
+            f"free_now={self.free_at_budget_gb:.2f} "
+            f"static={_num(self.static_gb())} "
+            f"slack={_num(self.slack_effective_gb())}"
+            + (f" slack_floor=+{floor:.2f}" if floor and floor > 0.005 else "")
+            + f" | resident={self.resident_gb():.2f} "
+            f"weights={_num(self.weights_gb)} "
+            + (f"preloaded={self.preloaded_gb:.2f} " if self.preloaded_gb else "")
+            + f"lk_arena={self.lk_arena_gb:.2f} "
+            f"undeclared={_num(self.undeclared_gb())} "
+            f"| mm={self.mm_reserved_gb:.2f} lk_reserved={self.lk_reserved_gb:.2f} "
+            f"dflash={self.dflash_ring_gb:.2f} "
+            f"budget={self.budget_gb:.2f} (GiB)"
+        ]
+        undeclared = self.undeclared_gb()
+        if undeclared is not None and abs(undeclared) > _UNDECLARED_WARN_GIB:
+            out.append(
+                f"[vram] boot: {undeclared:+.2f} GiB went to memory no term names. "
+                f"resident={self.resident_gb():.2f} but the terms that name it add to "
+                f"{_num(self.named_resident_gb())}; this is held memory, not a KV budget"
+            )
+        spent = self.spent_gb()
+        if spent is None:
+            out.append("[vram] boot: pools not accounted yet (no post-pool reading)")
+            return out
+        un = self.unaccounted_gb() or 0.0
+        gap = f" reason={self.reason}" if (un > _UNACCOUNTED_WARN_GIB or un < 0) else ""
+        gap = gap.replace("reason=None", "reason=none given")
+        out.append(
+            f"[vram] boot: spent={spent:.2f} of budget={self.budget_gb:.2f} "
+            f"unaccounted={un:+.2f}{gap} tokens={self.max_total_num_tokens} "
+            f"bytes_per_token={_num(self.bytes_per_token(), 0)} "
+            f"kv_cell_bytes={_num(self.kv_cell_bytes, 0)}"
+        )
+        if un < 0:
+            out.append(
+                f"[vram] boot: BUG the pools spent {-un:.2f} GiB more than the budget "
+                f"declared, so this account no longer predicts an OOM"
+            )
+        if self.lk_arena_gb > self.resident_gb() + 0.02:
+            out.append(
+                f"[vram] boot: BUG lk_arena={self.lk_arena_gb:.2f} exceeds "
+                f"resident={self.resident_gb():.2f}; a region allocated while loading "
+                f"cannot be larger than what the card lost while loading"
+            )
+        return out
+
+
+def _num(value: Optional[float], digits: int = 2) -> str:
+    return "n/a" if value is None else f"{value:.{digits}f}"
+
+
+_TERMS: Optional[BootTerms] = None
+
+
+def terms() -> BootTerms:
+    global _TERMS
+    if _TERMS is None:
+        _TERMS = BootTerms()
+    return _TERMS
+
+
+def reset() -> None:
+    """One account per engine start; a second engine or a test clears it first."""
+    global _TERMS
+    _TERMS = None
+
+
+def record(**values) -> BootTerms:
+    t = terms()
+    for key, value in values.items():
+        if not hasattr(t, key):
+            raise AttributeError(f"BootTerms has no field {key!r}")
+        setattr(t, key, value)
+    return t
+
+
+def log_boot() -> BootTerms:
+    t = terms()
+    for line in t.lines():
+        logger.info(line)
+    return t

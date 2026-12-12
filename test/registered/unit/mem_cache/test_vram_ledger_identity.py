@@ -1,0 +1,240 @@
+"""The boot's printed VRAM line is the account: parse it back and check that it adds up.
+
+Parsing the line rather than the objects is the point -- a decomposition that agrees in memory
+but prints a different number is what a human has to re-check by hand.
+
+Every check has a must-fail control: a term is nudged and the sum has to notice. A test that
+can only pass says nothing.
+"""
+
+import re
+import unittest
+from unittest.mock import patch
+
+from sglang.srt.mem_cache import vram_ledger
+from sglang.srt.mem_cache.vram_ledger import BootTerms
+
+# One pattern per term, matching the engine's own line. If a field name changes in the
+# printer, these stop matching and the test fails: that is the contract holding.
+LINE = re.compile(
+    r"\[vram\] boot: pre=(?P<pre>-?[\d.]+) free_now=(?P<free_now>-?[\d.]+) "
+    r"static=(?P<static>-?[\d.]+) slack=(?P<slack>-?[\d.]+)"
+    r"(?: slack_floor=\+(?P<floor>-?[\d.]+))? "
+    r"\| resident=(?P<resident>-?[\d.]+) weights=(?P<weights>n/a|-?[\d.]+) "
+    r"(?:preloaded=(?P<preloaded>-?[\d.]+) )?"
+    r"lk_arena=(?P<lk_arena>-?[\d.]+) undeclared=(?P<undeclared>n/a|-?[\d.]+) "
+    r"\| mm=(?P<mm>-?[\d.]+) lk_reserved=(?P<lk_reserved>-?[\d.]+) "
+    r"dflash=(?P<dflash>-?[\d.]+) budget=(?P<budget>-?[\d.]+) \(GiB\)"
+)
+SPEND = re.compile(
+    r"\[vram\] boot: spent=(?P<spent>-?[\d.]+) of budget=(?P<budget>-?[\d.]+) "
+    r"unaccounted=(?P<unaccounted>[+-]?[\d.]+)"
+    r"(?: reason=(?P<reason>.*?))? tokens=(?P<tokens>\d+) "
+    r"bytes_per_token=(?P<bpt>n/a|-?[\d.]+) "
+    r"kv_cell_bytes=(?P<cell>n/a|-?[\d.]+)"
+)
+
+TOL_GIB = 0.02
+
+
+def terms(**over):
+    """A boot that adds up: frac 0.8 of a 22.00 GiB reading, and every GiB accounted for."""
+    base = dict(
+        pre_model_load_gb=22.0,
+        mem_fraction_static=0.8,
+        free_at_budget_gb=9.6,
+        weights_gb=9.4,
+        lk_arena_gb=3.0,
+        mm_reserved_gb=0.0,
+        dflash_ring_gb=0.0,
+        slack_gb=4.4,
+        budget_gb=5.2,
+        free_after_pools_gb=4.9,
+        max_total_num_tokens=430000,
+    )
+    base.update(over)
+    return BootTerms(**base)
+
+
+def parsed(t: BootTerms):
+    lines = t.lines()
+    head = LINE.fullmatch(lines[0])
+    assert head, f"the terms line no longer matches the account's contract: {lines[0]}"
+    spend_lines = [ln for ln in lines if SPEND.match(ln)]
+    assert spend_lines, f"no spend line was printed: {lines}"
+    spend = SPEND.fullmatch(spend_lines[0])
+    assert spend, f"the spend line no longer matches: {spend_lines[0]}"
+    return head, spend
+
+
+class TestVramLedgerIdentity(unittest.TestCase):
+    def setUp(self):
+        vram_ledger.reset()
+
+    def tearDown(self):
+        vram_ledger.reset()
+
+    def test_the_decomposition_sums_to_the_card_delta_and_the_budget(self):
+        t = terms()
+        head, spend = parsed(t)
+        # What the card lost while loading is what the terms that name it add to.
+        self.assertAlmostEqual(
+            float(head["resident"]),
+            float(head["weights"])
+            + float(head["lk_arena"])
+            + float(head["undeclared"]),
+            delta=TOL_GIB,
+        )
+        # frac's half of the boot reading is the runtime's, the rest is spendable.
+        self.assertAlmostEqual(
+            float(head["pre"]),
+            float(head["static"]) + float(head["slack"]) - float(head["floor"] or 0.0),
+            delta=TOL_GIB,
+        )
+        # And the budget is what the pools actually took plus a named remainder.
+        self.assertAlmostEqual(
+            float(spend["budget"]),
+            float(spend["spent"]) + float(spend["unaccounted"]),
+            delta=TOL_GIB,
+        )
+        self.assertAlmostEqual(t.identity_gaps()["static_minus_spending"], 0.0, delta=0.01)
+
+    def test_a_pool_that_spends_more_than_declared_is_reported_as_a_bug(self):
+        # Control: the pools take 0.3 GiB more than the account promised. Left alone this is
+        # the boot that starts and OOMs later, so the line has to call it a bug.
+        base = terms()
+        t = terms(free_after_pools_gb=base.free_at_budget_gb - base.budget_gb - 0.3)
+        self.assertRegex(
+            "\n".join(t.lines()), r"BUG the pools spent 0\.3\d GiB more than the budget"
+        )
+        self.assertAlmostEqual(t.identity_gaps()["budget_minus_spent"], -0.3, delta=0.01)
+
+    def test_the_same_spend_within_the_budget_is_not_a_bug(self):
+        # The other side of that control: a pool that fits must not print a complaint.
+        base = terms()
+        t = terms(free_after_pools_gb=base.free_at_budget_gb - 0.5)
+        self.assertNotIn("BUG", "\n".join(t.lines()))
+        self.assertAlmostEqual(t.identity_gaps()["budget_minus_spent"], 4.7, delta=0.01)
+
+    def test_a_term_the_engine_never_named_is_reported_not_hidden(self):
+        # 1.4 GiB of the card's delta is neither weights nor the expert region: something
+        # allocated without telling either family. It has to appear as its own term.
+        t = terms(weights_gb=8.0)
+        self.assertAlmostEqual(t.undeclared_gb(), 1.4, delta=TOL_GIB)
+        self.assertRegex(
+            "\n".join(t.lines()), r"\+1\.4\d GiB went to memory no term names"
+        )
+
+    def test_a_small_unknown_does_not_cost_a_complaint(self):
+        t = terms(weights_gb=9.3)
+        self.assertAlmostEqual(t.undeclared_gb(), 0.1, delta=TOL_GIB)
+        self.assertNotIn("no term names", "\n".join(t.lines()))
+
+    def test_a_region_larger_than_the_card_lost_is_a_bug(self):
+        # The region is allocated while loading, so it cannot exceed the loading delta. If it
+        # does, one of the two numbers is lying about a whole domain.
+        t = terms(weights_gb=0.0, lk_arena_gb=13.0)
+        self.assertRegex(
+            "\n".join(t.lines()), r"BUG lk_arena=13\.00 exceeds resident=12\.40"
+        )
+
+    def test_the_reserve_and_the_ring_are_charged_where_they_are_printed(self):
+        # A term that appears on the line must also be a term in the sum, or the printed
+        # account and the arithmetic disagree without saying so.
+        t = terms(
+            mm_reserved_gb=0.5,
+            lk_reserved_gb=0.25,
+            dflash_ring_gb=0.75,
+            budget_gb=3.7,
+            free_after_pools_gb=5.9,
+        )
+        head, _ = parsed(t)
+        self.assertAlmostEqual(
+            float(head["static"])
+            - (
+                float(head["resident"])
+                + float(head["mm"])
+                + float(head["lk_reserved"])
+                + float(head["dflash"])
+                + float(head["budget"])
+                + float(head["floor"] or 0.0)
+            ),
+            0.0,
+            delta=TOL_GIB,
+        )
+        self.assertAlmostEqual(t.identity_gaps()["static_minus_spending"], 0.0, delta=0.01)
+
+    def test_slack_kept_above_frac_is_printed_as_a_floor_not_a_mystery(self):
+        t = terms(slack_gb=5.0, budget_gb=4.6)
+        head, _ = parsed(t)
+        self.assertAlmostEqual(float(head["floor"]), 0.6, delta=TOL_GIB)
+        self.assertAlmostEqual(t.identity_gaps()["static_minus_spending"], 0.0, delta=0.01)
+
+    def test_bytes_per_token_prefers_the_allocated_pool_bytes(self):
+        declared = terms(pool_bytes=4 * vram_ledger.GIB)
+        self.assertAlmostEqual(
+            declared.bytes_per_token(), 4 * 2**30 / 430000, delta=1e-6
+        )
+        # Control: with no declared bytes the same boot falls back to the card's delta, so a
+        # figure that did not move would mean the declared one was ignored.
+        self.assertNotAlmostEqual(
+            declared.bytes_per_token(), terms().bytes_per_token(), delta=1.0
+        )
+
+    def test_the_exchange_rate_is_the_sizers_divisor_not_the_average(self):
+        # A slot buys KV tokens at the marginal rate. With a fixed overhead off the budget,
+        # the average is larger, and exchanging at it under-sells every slot change.
+        cell = 9000
+        t = terms(kv_cell_bytes=cell)
+        average = t.bytes_per_token()
+        self.assertIsNotNone(average)
+        self.assertGreater(average, cell)
+        self.assertEqual(t.marginal_bytes_per_token(), float(cell))
+        # Control: with no divisor booked, the same boot falls back to the average, so the
+        # marginal really is being taken from the declaration and not from the average.
+        self.assertEqual(terms().marginal_bytes_per_token(), average)
+
+    def test_the_two_halves_of_the_reading_come_from_one_expression(self):
+        self.assertAlmostEqual(
+            vram_ledger.runtime_slack_gb(10.0, 0.8), 2.0, delta=1e-9
+        )
+        self.assertAlmostEqual(
+            vram_ledger.static_budget_gb(10.0, 0.8), 8.0, delta=1e-9
+        )
+        # The two halves of one reading, from two calls on one fraction.
+        self.assertAlmostEqual(
+            vram_ledger.runtime_slack_gb(10.0, 0.8)
+            + vram_ledger.static_budget_gb(10.0, 0.8),
+            10.0,
+            delta=1e-9,
+        )
+
+    def test_the_static_budget_expression_has_one_home_in_the_tree(self):
+        # A second copy of the slack expression is free to drift the day someone adds a term
+        # to the first. Comments are skipped: prose about a formula is not a derivation.
+        import re as _re
+        from pathlib import Path
+
+        def normalized(code: str) -> str:
+            # `(1 - get_schedule().mem_fraction_static)` and
+            # `(1 - self.mem_fraction_static)` have to look the same to the scan.
+            text = _re.sub(r"\s+", "", code)
+            text = _re.sub(r"\b[a-z_]+\(\)\.?", "", text)
+            return text.replace("self.", "")
+
+        root = Path(vram_ledger.__file__).resolve().parents[1]
+        offenders = []
+        for path in root.rglob("*.py"):
+            if path.name == "vram_ledger.py":
+                continue
+            for number, text in enumerate(path.read_text().splitlines(), start=1):
+                if text.strip().startswith("#"):
+                    continue
+                code = normalized(text.split("#")[0])
+                if "*(1-mem_fraction_static)" in code or "*(1.0-mem_fraction_static)" in code:
+                    offenders.append(f"{path.relative_to(root)}:{number}: {text.strip()}")
+        self.assertEqual([], offenders, f"a second home for the slack term: {offenders}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,108 @@
+"""The pricer must predict a boot it never read, and say so when it cannot.
+
+A tool that only restates the log it parsed is a grep with a decimal point, so these cases
+calibrate on one boot and ask about another.
+
+The last case is the must-fail control: take away the line that declares the sizer's divisor
+and the same prediction goes off by tens of percent.
+"""
+
+import importlib.util
+import unittest
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parents[4] / "tools" / "kv_budget.py"
+_spec = importlib.util.spec_from_file_location("kv_budget", TOOL)
+kv_budget = importlib.util.module_from_spec(_spec)
+assert TOOL.exists(), f"the pricer is not where this test looks: {TOOL}"
+_spec.loader.exec_module(kv_budget)
+
+PRE = 15.09
+FRAC = 0.82
+CELL = 11340  # B per KV token, the sizer's divisor
+KVB1, TOK1 = 5.56, 281664
+OVERHEAD = KVB1 - TOK1 * CELL / kv_budget.GIB
+
+
+def boot(slots: int, *, with_cell=True) -> str:
+    arena = slots * 40 * 884736 / kv_budget.GIB
+    kv = FRAC * PRE - (FRAC * PRE - 1.85 - KVB1) - arena
+    tokens = int((kv - OVERHEAD) * kv_budget.GIB / CELL)
+    lines = [
+        "[00:00:00] server_args={'model_path': '/m', 'mem_fraction_static': 0.82}",
+        "[00:00:01 TP0] Memory baseline taken. mem usage=0.00 GB",
+        f"[00:00:02 TP0] Load weight begin. avail mem={PRE:.2f} GB",
+        f"[00:00:40 TP0] Load weight end. elapsed=38.00 s, type=M, "
+        f"avail mem={PRE - 4.57 - 1.85:.2f} GB, mem usage={4.57 + 1.85:.2f} GB.",
+        f"[00:00:41 TP0] lk_moe static device arena: {arena:.2f} GB already resident "
+        "(allocated in MOE ctors, excluded from free memory); no additional KV reservation.",
+        f"[00:00:41 TP0] [tier] global region plan: {arena:.2f} GiB total = max(cache "
+        f"{arena:.2f} GiB [{slots * 40} rows: LK_POOL_SLOTS={slots} x 40 layers], "
+        "prefill 1.28 GiB [512 map + 1036 act rows])",
+        "[00:00:41 TP0] [tier] wave=256 act_rows=16384 map_rows=512 row_bytes=884736 "
+        "(map in pool global region)",
+        f"[00:00:44 TP0] Memory pool end. avail mem={PRE - 4.57 - 1.85 - kv:.2f} GB",
+        f"[00:00:45 TP0] max_total_num_tokens={tokens}, chunked_prefill_size=4096, "
+        "max_running_requests=2",
+    ]
+    if with_cell:
+        lines += [
+            f"[00:00:45 TP0] [vram] boot: pre={PRE:.2f} free_now=8.67 static=12.37 "
+            f"slack=2.72 | resident=6.42 weights=4.57 lk_arena={arena:.2f} "
+            "undeclared=0.00 | mm=0.00 lk_reserved=0.00 dflash=0.00 budget=5.95 (GiB)",
+            f"[00:00:45 TP0] [vram] boot: spent={kv:.2f} of budget=5.95 "
+            f"unaccounted=+0.39 tokens={tokens} bytes_per_token="
+            f"{kv * kv_budget.GIB / tokens:.0f} kv_cell_bytes={CELL}",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def priced(text: str, slots: int):
+    boot_obj = kv_budget.boots(text)[0]
+    return boot_obj.price(slots=slots)[1]
+
+
+class TestKvBudgetPricer(unittest.TestCase):
+    def test_it_predicts_the_booted_point_from_its_own_lines(self):
+        text = boot(56)
+        self.assertAlmostEqual(priced(text, 56), 281664, delta=0.005 * 281664)
+
+    def test_it_predicts_a_different_slot_count_it_never_saw(self):
+        # Calibrate on 56 slots, price 96: the answer must land near what that boot really
+        # reserved, which is the whole reason the tool exists.
+        got = priced(boot(56), 96)
+        self.assertGreater(got, 150000)
+        self.assertLess(got, 175000)
+
+    def test_the_two_boots_cross_check_cleanly(self):
+        first, second = kv_budget.boots(boot(56) + boot(96))
+        report = "\n".join(kv_budget.cross_check(first, second))
+        self.assertIn("OK", report)
+        self.assertNotIn("MISMATCH", report)
+
+    def test_without_the_declared_divisor_the_prediction_is_bad_and_says_so(self):
+        # Control for the case above: with no kv_cell_bytes line the same question is priced
+        # at the average rate and goes off by tens of percent, and the tool has to admit it.
+        text = boot(56, with_cell=False)
+        bad = priced(text, 96)
+        good = priced(boot(56), 96)
+        self.assertGreater(bad, 1.15 * good)
+        report = "\n".join(kv_budget.boots(text)[0].report())
+        self.assertIn("caveat: no kv_cell_bytes line", report)
+
+    def test_a_log_without_an_account_refuses_to_price_itself(self):
+        text = "[00:00:00] server_args={'model_path': '/m'}\nnothing else printed\n"
+        report = "\n".join(kv_budget.boots(text)[0].report())
+        self.assertIn("refuses to price itself", report)
+
+    def test_the_region_line_is_the_only_source_of_slot_bytes(self):
+        # A log with a region plan but no row_bytes cannot be priced by slots: the tool must
+        # raise rather than invent a bytes-per-expert formula of its own.
+        text = boot(56).replace("row_bytes=884736", "row_bytes=REDACTED")
+        obj = kv_budget.boots(text)[0]
+        with self.assertRaises(ValueError):
+            obj.price(slots=96)
+
+
+if __name__ == "__main__":
+    unittest.main()

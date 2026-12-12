@@ -921,6 +921,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
         available_bytes = max(available_bytes - self._fixed_overhead_bytes, 0)
+        # This divisor is a KV token's marginal cost, which the average hides once a fixed
+        # overhead came off the budget. Booked where the division happens.
+        from sglang.srt.mem_cache import vram_ledger
+
+        vram_ledger.record(kv_cell_bytes=self._cell_size)
         if self._qsa_kv_offload is not None:
             return MemoryPoolConfig(
                 max_total_num_tokens=self._qsa_kv_offload.max_total_tokens(

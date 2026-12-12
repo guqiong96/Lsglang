@@ -131,6 +131,7 @@ from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_b
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
+from sglang.srt.mem_cache import vram_ledger
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -407,6 +408,17 @@ def _lk_step_identity(runner, forward_batch) -> None:
         if not _LK_DBG_OFF:
             _LK_DBG_OFF.append(e)
             logger.warning("[step] identity printing turned off after %r", e)
+
+
+def _live_cuda_bytes(device: str, gpu_id: int) -> Optional[int]:
+    """Bytes the allocator says are live, or None when this device has no allocator to ask.
+
+    A different family from ``mem_get_info``, which is why the boot account can compare the
+    two: a raw ``cudaMalloc`` moves one and not the other.
+    """
+    if device != "cuda":
+        return None
+    return torch.cuda.memory_allocated(gpu_id)
 
 
 class ModelRunner:
@@ -1226,6 +1238,9 @@ class ModelRunner:
         if preloaded_weights_bytes == 0:
             return
         self.pre_model_load_memory += preloaded_weights_bytes / (1 << 30)
+        # The card lost those bytes too, and no weight-loading window in this process
+        # covers them, so name them or the account calls them unknown memory.
+        vram_ledger.record(preloaded_gb=preloaded_weights_bytes / (1 << 30))
 
     def init_runner_ids(self):
         """The one object that converts KV ids for this runner: attention
@@ -1690,6 +1705,7 @@ class ModelRunner:
     def load_model(self):
         tic_total = time.perf_counter()
         before_avail_memory = get_available_gpu_memory(self.device, self.gpu_id)
+        allocated_before_weights = _live_cuda_bytes(self.device, self.gpu_id)
         logger.info(
             f"Load weight begin. avail mem={get_available_gpu_memory(self.device, self.gpu_id):.2f} GB"
         )
@@ -1794,6 +1810,19 @@ class ModelRunner:
 
         after_avail_memory = get_available_gpu_memory(self.device, self.gpu_id)
         self.weight_load_mem_usage = before_avail_memory - after_avail_memory
+        # A different family from the card's free-memory readings: a raw cudaMalloc moves
+        # one and not the other, and unnamed bytes must be said out loud instead.
+        allocated_after_weights = _live_cuda_bytes(self.device, self.gpu_id)
+        if (
+            allocated_before_weights is not None
+            and allocated_after_weights is not None
+        ):
+            vram_ledger.record(
+                weights_gb=(
+                    allocated_after_weights - allocated_before_weights
+                )
+                / vram_ledger.GIB,
+            )
         self.weight_load_time = time.perf_counter() - tic_total
         # Get quantization config from ModelConfig
         # This handles both config.json (standard) and hf_quant_config.json (ModelOpt)

@@ -63,6 +63,8 @@ def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
     if mem_fraction_static is None:
         budget = total_mem_budget
     else:
+        # Same (1 - frac) share the boot account keeps for the runtime, but priced off the
+        # card's total: this runs during graph capture, where no memory query is allowed.
         static_free_mem = int(total_mem * max(0.0, 1.0 - mem_fraction_static))
         budget = min(
             int(static_free_mem * mqa_logits_free_mem_fraction()), total_mem_budget
