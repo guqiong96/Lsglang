@@ -40,6 +40,9 @@ _MAX_ATTEMPTS = 16
 _ATTEMPTS = [0]
 _AUDITED = [False]
 
+# How deep a value is opened for the tensors it carries: pool, its buffer list, the tensor.
+_STREAM_DEPTH = 3
+
 
 def reset_step_streams() -> None:
     """Forget every declaration; the tests that need a clean engine ask for it."""
@@ -69,7 +72,7 @@ def bytes_per_row(stream) -> int:
     storage = stream.untyped_storage()
     if storage.nbytes() != stream.numel() * stream.element_size():
         return 0
-    rows = int(stream.shape[0])
+    rows = int(stream.shape[token_axis(stream.shape)])
     return storage.nbytes() // rows if rows > 0 else 0
 
 
@@ -77,7 +80,7 @@ def declare_step_streams(*values) -> None:
     """Say which streams THIS step may hold at its full width: the one place that says it."""
     refs, costs = [], []
     for value in values:
-        for stream in _tensors(value):
+        for stream in stream_tensors(value):
             if stream.device.type != "cuda" or stream.dim() < 2:
                 continue
             per_row = bytes_per_row(stream)
@@ -102,11 +105,35 @@ def declare_step_stream_bytes(name: str, per_row_bytes: int) -> None:
     _COSTS[name] = int(per_row_bytes)
 
 
-def _tensors(value):
+def token_axis(shape) -> int:
+    """The convention alone: a leading length-1 axis is the batch, so the tokens sit on dim 1.
+
+    A census that asked ``shape[0]`` instead would read a pre-packed table's batch axis as its
+    rows and never see the tokens the table carries.
+    """
+    return 1 if len(shape) > 1 and int(shape[0]) == 1 else 0
+
+
+def stream_tensors(value, _depth: int = 0) -> list:
+    """The tensors a value carries: one, a container of them, or an object holding them as members.
+
+    The census has to see one set of tensors either way, or a pool it cannot open is filed as a
+    block no term names -- and a cover list that misses a pool accuses the step of the pool's own
+    bytes.
+    """
+    if value is None or _depth > _STREAM_DEPTH:
+        return []
     if hasattr(value, "untyped_storage"):
         return [value]
     if isinstance(value, (list, tuple)):
-        return [item for nested in value for item in _tensors(nested)]
+        return [
+            item for nested in value for item in stream_tensors(nested, _depth + 1)
+        ]
+    members = getattr(value, "__dict__", None)
+    if type(members) is dict:
+        return [
+            item for held in members.values() for item in stream_tensors(held, _depth + 1)
+        ]
     return []
 
 
@@ -168,7 +195,7 @@ def census_over_inner(inner: int, promise_bytes: Optional[int], cover=()) -> tup
 
     import torch
 
-    live = [t for item in cover for t in _tensors(item)]
+    live = [t for item in cover for t in stream_tensors(item)]
     live += step_stream_tensors()
     cover_ptrs = {t.data_ptr() for t in live}
     cover_storages = {t.untyped_storage().data_ptr() for t in live}
@@ -195,7 +222,7 @@ def census_over_inner(inner: int, promise_bytes: Optional[int], cover=()) -> tup
             shape = tuple(int(d) for d in obj.shape)
             kind = "shared" if storage.data_ptr() in cover_storages else "own"
             key = (shape, str(obj.dtype), kind)
-            if int(shape[0]) > int(inner):
+            if int(shape[token_axis(shape)]) > int(inner):
                 groups[key] = groups.get(key, 0) + 1
                 if kind == "own" and to_label > 0:
                     to_label -= 1
@@ -348,4 +375,6 @@ __all__ = [
     "step_stream_peak_bytes",
     "step_stream_terms",
     "step_stream_tensors",
+    "stream_tensors",
+    "token_axis",
 ]

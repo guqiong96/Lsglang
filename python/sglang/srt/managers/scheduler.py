@@ -5685,8 +5685,14 @@ class Scheduler(
         room_gb = get_available_gpu_memory(
             self.device, get_device().gpu_id, empty_cache=False
         )
+        # The pools are named to the census: bytes they hold are accounted for, not carried.
         return audit_after_forward(
-            int(room_gb * (1 << 30)), int(get_schedule().chunked_prefill_size or 0)
+            int(room_gb * (1 << 30)),
+            int(get_schedule().chunked_prefill_size or 0),
+            cover=(
+                self.tp_worker.model_runner.token_to_kv_pool,
+                self.req_to_token_pool,
+            ),
         )
 
     def run_batch(

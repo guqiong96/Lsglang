@@ -253,6 +253,46 @@ class StepStreamsTest(unittest.TestCase):
         # Already audited: a later step cannot re-open the verdict the boot was made with.
         step_streams.audit_after_forward(peak - 1, 0)
 
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_packed_table_is_measured_on_its_token_axis(self):
+        packed = type("Holder", (), {})()
+        packed.wide = _cuda((1, 8192, 256))
+        packed.narrow = _cuda((1, 512, 256))
+        groups, _, _ = step_streams.census_over_inner(1024, None)
+        self.assertIn(((1, 8192, 256), "torch.bfloat16", "own"), groups)
+        self.assertNotIn(((1, 512, 256), "torch.bfloat16", "own"), groups)
+        del packed
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_pool_object_is_covered_not_accused(self):
+        class Pool:
+            def __init__(self):
+                self.kv_buffer = [_cuda((16384, 2560))]
+
+        pool = Pool()
+        own = type("Holder", (), {})()
+        own.leaked = _cuda((16384, 2560))
+        big_key = ((16384, 2560), "torch.bfloat16", "own")
+        _, _, bigs = step_streams.census_over_inner(1024, 1 << 20, cover=(pool,))
+        self.assertEqual(bigs.get(big_key, 0), 1)
+        band = pool.kv_buffer[0][1024:3072]
+        groups, _, _ = step_streams.census_over_inner(1024, 1 << 20, cover=(pool,))
+        self.assertIn(((2048, 2560), "torch.bfloat16", "shared"), groups)
+        _, _, both = step_streams.census_over_inner(1024, 1 << 20, cover=(pool, own))
+        self.assertNotIn(big_key, both)
+        del band, pool, own
+
+    def test_a_value_is_opened_only_as_deep_as_a_pool(self):
+        class Pool:
+            def __init__(self, buffers):
+                self.kv_buffer = buffers
+
+        leaf = torch.zeros((4, 8), dtype=torch.bfloat16)
+        self.assertEqual(step_streams.stream_tensors(Pool([leaf])), [leaf])
+        too_deep = Pool([Pool([Pool([Pool([leaf])])])])
+        self.assertEqual(step_streams.stream_tensors(too_deep), [])
+        self.assertEqual(step_streams.stream_tensors(None), [])
+
 
 if __name__ == "__main__":
     unittest.main()
