@@ -305,6 +305,41 @@ class StepStreamsTest(unittest.TestCase):
         self.assertIn("0.06 GiB", lines[big])
         del holder
 
+    def test_a_byte_cap_is_a_term_at_any_forward_width(self):
+        step_streams.declare_step_stream_cap("qsa_prefill_logits", 128 << 20)
+        self.assertEqual(
+            step_streams.step_stream_terms(), (("qsa_prefill_logits", 128 << 20),)
+        )
+        self.assertEqual(step_streams.step_stream_peak_bytes(), 128 << 20)
+
+    def test_a_cap_declared_by_every_layer_stays_one_term(self):
+        for _ in range(49):
+            step_streams.declare_step_stream_cap("qsa_prefill_logits", 128 << 20)
+        self.assertEqual(len(step_streams.step_stream_terms()), 1)
+
+    def test_a_cap_of_nothing_is_refused(self):
+        with self.assertRaises(ValueError):
+            step_streams.declare_step_stream_cap("free_lunch", 0)
+
+    def test_the_qsa_term_quotes_the_budget_it_enforces(self):
+        from sglang.srt.layers.attention.qsa import qsa_indexer
+
+        source = open(os.path.abspath(qsa_indexer.__file__)).read()
+        self.assertEqual(source.count("1024 * 1024"), 1)
+        self.assertIn(
+            'declare_step_stream_cap("qsa_prefill_logits", '
+            "_QSA_PREFILL_LOGITS_BUDGET_BYTES)",
+            source,
+        )
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_an_fp32_block_is_censused_like_any_other(self):
+        holder = type("Holder", (), {})()
+        holder.logits = torch.zeros((4096, 4096), dtype=torch.float32, device="cuda")
+        groups, _, _ = step_streams.census_over_inner(1024, None)
+        self.assertIn(((4096, 4096), "torch.float32", "own"), groups)
+        del holder
+
 
 if __name__ == "__main__":
     unittest.main()

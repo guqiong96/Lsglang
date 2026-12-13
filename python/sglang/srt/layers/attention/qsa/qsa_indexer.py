@@ -36,6 +36,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.step_streams import declare_step_stream_cap
 from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 
@@ -76,6 +77,9 @@ class QSAIndexer(MultiPlatformOp):
         self.token_topk = int(config.indexer_budget)
         self.compress_ratio = int(config.indexer_compress_ratio)
         self.block_topk = self.token_topk // self.compress_ratio
+        # The chunker above caps the prefill logits by that budget wherever they are built, so
+        # the promise quotes the same constant instead of measuring one step's shape.
+        declare_step_stream_cap("qsa_prefill_logits", _QSA_PREFILL_LOGITS_BUDGET_BYTES)
         if rotary_emb is None:
             raise ValueError("QSAIndexer must reuse its Qwen4-Exp attention RoPE")
         self.rotary_emb = rotary_emb

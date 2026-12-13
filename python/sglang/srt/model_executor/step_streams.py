@@ -31,6 +31,9 @@ _HELD_COSTS: list = []
 # never be named from declare_step_streams. One entry per NAME: one step runs it once per layer.
 _COSTS: dict = {}
 
+# name -> bytes, for a stream whose size a component caps by bytes; see declare_step_stream_cap.
+_CAPS: dict = {}
+
 # site -> the widest row count that site has seen the step's rows arrive at.
 _SEEN_ROWS: dict = {}
 
@@ -49,6 +52,7 @@ def reset_step_streams() -> None:
     _HELD_REFS.clear()
     _HELD_COSTS.clear()
     _COSTS.clear()
+    _CAPS.clear()
     _SEEN_ROWS.clear()
     _ATTEMPTS[0] = 0
     _AUDITED[0] = False
@@ -105,6 +109,20 @@ def declare_step_stream_bytes(name: str, per_row_bytes: int) -> None:
     _COSTS[name] = int(per_row_bytes)
 
 
+def declare_step_stream_cap(name: str, cap_bytes: int) -> None:
+    """Add a stream a component caps BY BYTES, quoting the cap the code enforces.
+
+    A stream whose rows and columns both move is not priced by a width times a row cost; where
+    the component already folds its budget into a chunk size, the budget is the term. One entry
+    per NAME, as for a per-row stream: the cap belongs to the step, not to a layer.
+    """
+    if int(cap_bytes) <= 0:
+        raise ValueError(
+            f"BUG: step stream {name!r} declared a cap of {cap_bytes} bytes."
+        )
+    _CAPS[name] = int(cap_bytes)
+
+
 def token_axis(shape) -> int:
     """The convention alone: a leading length-1 axis is the batch, so the tokens sit on dim 1.
 
@@ -147,7 +165,8 @@ def step_stream_terms() -> tuple[tuple[str, int], ...]:
     rows = step_rows()
     held = [(f"held:{label}", per_row * rows) for per_row, label in _HELD_COSTS]
     named = [(name, per_row * rows) for name, per_row in sorted(_COSTS.items())]
-    return tuple(held) + tuple(named)
+    capped = [(name, size) for name, size in sorted(_CAPS.items())]
+    return tuple(held) + tuple(named) + tuple(capped)
 
 
 def step_stream_peak_bytes() -> int:
@@ -376,6 +395,7 @@ __all__ = [
     "bytes_per_row",
     "census_over_inner",
     "declare_step_stream_bytes",
+    "declare_step_stream_cap",
     "declare_step_streams",
     "report",
     "report_site_width",
