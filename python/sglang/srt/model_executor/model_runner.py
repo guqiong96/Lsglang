@@ -1817,12 +1817,7 @@ class ModelRunner:
             allocated_before_weights is not None
             and allocated_after_weights is not None
         ):
-            vram_ledger.record(
-                weights_gb=(
-                    allocated_after_weights - allocated_before_weights
-                )
-                / vram_ledger.GIB,
-            )
+            vram_ledger.add_weights_gb(allocated_after_weights - allocated_before_weights)
         self.weight_load_time = time.perf_counter() - tic_total
         # Get quantization config from ModelConfig
         # This handles both config.json (standard) and hf_quant_config.json (ModelOpt)

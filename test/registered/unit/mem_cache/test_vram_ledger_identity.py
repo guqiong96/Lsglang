@@ -20,7 +20,8 @@ LINE = re.compile(
     r"\[vram\] boot: pre=(?P<pre>-?[\d.]+) free_now=(?P<free_now>-?[\d.]+) "
     r"static=(?P<static>-?[\d.]+) slack=(?P<slack>-?[\d.]+)"
     r"(?: slack_floor=\+(?P<floor>-?[\d.]+))? "
-    r"\| resident=(?P<resident>-?[\d.]+) weights=(?P<weights>n/a|-?[\d.]+) "
+    r"\| resident=(?P<resident>-?[\d.]+) weights=(?P<weights>n/a|-?[\d.]+)"
+    r" loads=(?P<loads>\d+) "
     r"(?:preloaded=(?P<preloaded>-?[\d.]+) )?"
     r"lk_arena=(?P<lk_arena>-?[\d.]+) undeclared=(?P<undeclared>n/a|-?[\d.]+) "
     r"\| mm=(?P<mm>-?[\d.]+) lk_reserved=(?P<lk_reserved>-?[\d.]+) "
@@ -214,6 +215,20 @@ class TestVramLedgerIdentity(unittest.TestCase):
             10.0,
             delta=1e-9,
         )
+
+    def test_each_loading_window_adds_and_an_overwrite_is_refused(self):
+        # A spec-decode boot loads a target and a draft: booking only the last window books
+        # the target's weights as undeclared bytes, which is the shape this booted on.
+        vram_ledger.reset()
+        vram_ledger.add_weights_gb(int(4.7 * vram_ledger.GIB))
+        vram_ledger.add_weights_gb(int(2.2 * vram_ledger.GIB))
+        self.assertAlmostEqual(vram_ledger.terms().weights_gb, 6.9, delta=0.01)
+        with self.assertRaises(AttributeError):
+            vram_ledger.record(weights_gb=2.2)
+        vram_ledger.reset()
+        head, _ = parsed(terms(weights_gb=6.9, weight_loads=2))
+        self.assertEqual(head["loads"], "2")
+        self.assertAlmostEqual(float(head["weights"]), 6.9, delta=0.01)
 
     def test_a_carve_out_the_window_allocates_is_added_not_compared(self):
         # The Mamba carve comes out of the KV budget and the same window allocates it, so

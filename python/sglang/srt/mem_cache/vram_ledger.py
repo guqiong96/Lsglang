@@ -77,6 +77,9 @@ class BootTerms:
     # Recorded with the budget it priced: the fraction this boot actually ran with.
     mem_fraction_static: Optional[float] = None
     weights_gb: Optional[float] = None
+    # How many loading windows fed weights_gb. More than one means the figure is a sum, which
+    # is what a spec-decode boot has: the target and the draft load in separate windows.
+    weight_loads: int = 0
     # Weights a preload daemon was already holding when the baseline was sampled: the card
     # lost them, but no loading window in this process covers them.
     preloaded_gb: float = 0.0
@@ -228,7 +231,8 @@ class BootTerms:
             f"slack={_num(self.slack_effective_gb())}"
             + (f" slack_floor=+{floor:.2f}" if floor and floor > 0.005 else "")
             + f" | resident={self.resident_gb():.2f} "
-            f"weights={_num(self.weights_gb)} "
+            f"weights={_num(self.weights_gb)} loads={self.weight_loads} "
+
             + (f"preloaded={self.preloaded_gb:.2f} " if self.preloaded_gb else "")
             + f"lk_arena={self.lk_arena_gb:.2f} "
             f"undeclared={_num(self.undeclared_gb())} "
@@ -294,9 +298,23 @@ def reset() -> None:
 def record(**values) -> BootTerms:
     t = terms()
     for key, value in values.items():
+        if key == "weights_gb":
+            raise AttributeError(
+                "weights_gb is a sum over loading windows: use add_weights_gb(). A boot "
+                "that loads a target and a draft would otherwise keep only the last one"
+            )
         if not hasattr(t, key):
             raise AttributeError(f"BootTerms has no field {key!r}")
         setattr(t, key, value)
+    return t
+
+
+def add_weights_gb(weight_bytes: int) -> BootTerms:
+    """Book one loading window's bytes. Every window adds; none of them replaces."""
+    t = terms()
+    gb = weight_bytes / GIB
+    t.weights_gb = gb if t.weights_gb is None else t.weights_gb + gb
+    t.weight_loads += 1
     return t
 
 

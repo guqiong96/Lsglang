@@ -52,7 +52,7 @@ TERMS = (
             r"\[vram\] boot: pre=(?P<pre>[\d.]+) free_now=(?P<free_now>[\d.]+) "
             r"static=(?P<static>[\d.]+) slack=(?P<slack>[\d.]+)"
             r"(?: slack_floor=\+(?P<floor>[\d.]+))? \| resident=(?P<resident>[\d.]+) "
-            r"weights=(?P<weights>n/a|-?[\d.]+)(?: preloaded=(?P<preloaded>[\d.]+))? "
+            r"weights=(?P<weights>n/a|-?[\d.]+)(?: loads=(?P<loads>\d+))?(?: preloaded=(?P<preloaded>[\d.]+))? "
             r"lk_arena=(?P<lk_arena>[\d.]+) undeclared=(?P<undeclared>n/a|-?[\d.]+) "
             r"\| mm=(?P<mm>[\d.]+) lk_reserved=(?P<lk_reserved>[\d.]+)"
             r"(?: mamba=(?P<mamba>[\d.]+))? dflash=(?P<dflash>[\d.]+) "
