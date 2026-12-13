@@ -322,9 +322,13 @@ class StepStreamsTest(unittest.TestCase):
             step_streams.declare_step_stream_cap("free_lunch", 0)
 
     def test_the_qsa_term_quotes_the_budget_it_enforces(self):
-        from sglang.srt.layers.attention.qsa import qsa_indexer
+        import importlib.util
 
-        source = open(os.path.abspath(qsa_indexer.__file__)).read()
+        source = open(
+            importlib.util.find_spec(
+                "sglang.srt.layers.attention.qsa.qsa_indexer"
+            ).origin
+        ).read()
         self.assertEqual(source.count("1024 * 1024"), 1)
         self.assertIn(
             'declare_step_stream_cap("qsa_prefill_logits", '
