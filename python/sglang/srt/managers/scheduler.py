@@ -370,6 +370,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracke
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
+from sglang.srt.model_executor.step_streams import audit_boot
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
@@ -537,6 +538,9 @@ class Scheduler(
     rust_server: Optional[RustServer] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    # Class-level default: an audit guard must read as False even on a path whose init
+    # stopped before the worker was built.
+    _step_stream_audited: bool = False
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -5676,6 +5680,15 @@ class Scheduler(
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
+    def _audit_step_streams(self) -> None:
+        """Price what one step promises against the room this boot leaves outside the pools."""
+        room_gb = get_available_gpu_memory(
+            self.device, get_device().gpu_id, empty_cache=False
+        )
+        audit_boot(
+            int(room_gb * (1 << 30)), int(get_schedule().chunked_prefill_size or 0)
+        )
+
     def run_batch(
         self,
         batch: ScheduleBatch,
@@ -5683,6 +5696,12 @@ class Scheduler(
     ) -> Union[GenerationBatchResult, EmbeddingBatchResult]:
         """Run a batch."""
         launch = self._on_step_launch(batch)
+
+        if not self._step_stream_audited:
+            # Once, and only once a forward has run: the streams a step carries price themselves
+            # from geometry inside the forward, so an earlier audit would promise nothing.
+            self._step_stream_audited = True
+            self._audit_step_streams()
 
         if self.forward_sleep_time is not None:
             logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")

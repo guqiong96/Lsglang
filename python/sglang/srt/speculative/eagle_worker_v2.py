@@ -44,6 +44,10 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.step_streams import (
+    declare_step_streams,
+    report_site_width,
+)
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.runner import (
@@ -1534,6 +1538,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         iteration_ids: Optional[IterationIds] = None,
         write_cols: Optional[Cols] = None,
     ) -> EagleDraftInput:
+        # The target hands the draft one hidden for every row this forward carries, so the
+        # bytes are a whole-step stream: named here, priced from the tensor while it is alive.
+        declare_step_streams(target_hidden_states)
+        report_site_width("mtp_draft_extend_hidden", target_hidden_states.shape[0])
         # Draft-extend spec_info for the extend forward; carries only
         # hidden_states + shape info.
         batch.spec_info = EagleDraftExtendInput(

@@ -162,6 +162,7 @@ class AuxHiddenStatePacker:
         owns when it fits, and say so loudly when it does not."""
         if self._buffer is None:
             self._buffer = like.new_empty(shape)
+            self._declare_stream()
         elif (
             tuple(self._buffer.shape) != tuple(shape)
             or self._buffer.dtype != like.dtype
@@ -170,6 +171,21 @@ class AuxHiddenStatePacker:
                 f"aux hidden output buffer is {tuple(self._buffer.shape)} "
                 f"{self._buffer.dtype}, captures need {tuple(shape)} {like.dtype}"
             )
+
+    def _declare_stream(self) -> None:
+        """Say what the pack costs per token row: it is allocated inside this call, so it
+        never appears in the argument list a step's streams are named from."""
+        from sglang.srt.model_executor.step_streams import (
+            declare_step_stream_bytes,
+            report_site_width,
+        )
+
+        rows = int(self._buffer.shape[0])
+        per_row = (
+            self._feature_size * self._num_captures * self._buffer.element_size()
+        )
+        declare_step_stream_bytes("aux_hidden_pack", per_row)
+        report_site_width("aux_hidden_pack", rows)
 
     def append(
         self, hidden: torch.Tensor, *, rows: Optional[Tuple[int, int]] = None
@@ -226,4 +242,18 @@ def pack_aux_hidden_states(aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
         return aux_hidden_states
     if len(aux_hidden_states) == 1:
         return aux_hidden_states[0]
+    from sglang.srt.model_executor.step_streams import (
+        declare_step_stream_bytes,
+        report_site_width,
+    )
+
+    # The list path pays for both the K private captures and the packed result, alive together
+    # at the cat; the packer path above pays once, which is why it exists.
+    rows = int(aux_hidden_states[0].shape[0])
+    per_row = sum(
+        int(t.shape[-1]) * t.element_size() for t in aux_hidden_states
+    )
+    declare_step_stream_bytes("aux_hidden_captured", per_row)
+    declare_step_stream_bytes("aux_hidden_cat", per_row)
+    report_site_width("aux_hidden_cat", rows, rounds=len(aux_hidden_states))
     return torch.cat(aux_hidden_states, dim=-1)

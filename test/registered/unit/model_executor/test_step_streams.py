@@ -1,0 +1,242 @@
+"""The step's whole-width streams: priced from geometry, censused by bytes, asserted at boot.
+
+Every check carries a must-fail control, because a census that can only find what it is told
+measures nothing: the block that must NOT be filed is as informative as the one that must be.
+"""
+
+import ast
+import os
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from sglang.srt.model_executor import step_streams
+
+WIDTH = 32768
+MODULE = os.path.abspath(step_streams.__file__)
+HAS_CUDA = torch.cuda.is_available()
+
+
+def _cuda(shape):
+    return torch.zeros(shape, dtype=torch.bfloat16, device="cuda")
+
+
+class StepStreamsTest(unittest.TestCase):
+    def setUp(self):
+        step_streams.reset_step_streams()
+        self.addCleanup(step_streams.reset_step_streams)
+        patcher = patch.object(step_streams, "step_rows", return_value=WIDTH)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_declared_bytes_are_priced_at_the_forward_width(self):
+        step_streams.declare_step_stream_bytes("aux_hidden_pack", 20480)
+        terms = step_streams.step_stream_terms()
+        self.assertEqual(terms, (("aux_hidden_pack", 20480 * WIDTH),))
+        self.assertEqual(step_streams.step_stream_peak_bytes(), 20480 * WIDTH)
+
+    def test_a_stream_that_costs_nothing_is_refused(self):
+        with self.assertRaises(ValueError):
+            step_streams.declare_step_stream_bytes("free_lunch", 0)
+
+    def test_the_total_is_the_list_summed_and_nothing_else(self):
+        step_streams.declare_step_stream_bytes("a", 1024)
+        step_streams.declare_step_stream_bytes("b", 4096)
+        self.assertEqual(
+            step_streams.step_stream_peak_bytes(),
+            sum(v for _, v in step_streams.step_stream_terms()),
+        )
+        self.assertEqual(step_streams.step_stream_peak_bytes(), (1024 + 4096) * WIDTH)
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_held_cost_is_read_while_the_tensor_is_alive(self):
+        stream = _cuda((4096, 512))
+        step_streams.declare_step_streams(stream)
+        self.assertEqual(
+            step_streams.step_stream_terms()[0][1], 512 * 2 * WIDTH
+        )
+        del stream
+        # The promise a budget is made from cannot be decided by the collector's timing.
+        self.assertEqual(step_streams.step_stream_peak_bytes(), 512 * 2 * WIDTH)
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_view_into_a_wider_buffer_priced_itself_nothing(self):
+        wide = _cuda((8192, 512))
+        step_streams.declare_step_streams(wide[:2])
+        self.assertEqual(step_streams.step_stream_terms(), ())
+        self.assertEqual(step_streams.step_stream_peak_bytes(), 0)
+        del wide
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_new_step_replaces_the_last_step_streams(self):
+        first, second = _cuda((4096, 512)), _cuda((2048, 128))
+        step_streams.declare_step_streams(first)
+        step_streams.declare_step_streams(second)
+        terms = step_streams.step_stream_terms()
+        self.assertEqual(len(terms), 1)
+        self.assertIn("2048x128", terms[0][0])
+        self.assertEqual(terms[0][1], 128 * 2 * WIDTH)
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_census_files_a_block_wider_than_inner_and_names_its_holder(self):
+        class Holder:
+            pass
+
+        holder = Holder()
+        holder.wide_table = _cuda((8192, 256))
+        groups, holders, _ = step_streams.census_over_inner(1024, None)
+        key = ((8192, 256), "torch.bfloat16", "own")
+        self.assertIn(key, groups)
+        self.assertTrue(any("wide_table" in label for label in holders[key]))
+        del holder
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_block_at_inner_rows_is_not_a_wide_block(self):
+        holder = type("Holder", (), {})()
+        holder.at_inner = _cuda((1024, 256))
+        groups, _, _ = step_streams.census_over_inner(1024, None)
+        self.assertNotIn(((1024, 256), "torch.bfloat16", "own"), groups)
+        del holder
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_byte_verdict_is_made_only_against_a_promise(self):
+        holder = type("Holder", (), {})()
+        holder.big = _cuda((8192, 256))
+        nbytes = holder.big.untyped_storage().nbytes()
+        key = ((8192, 256), "torch.bfloat16", "own")
+        self.assertEqual(step_streams.census_over_inner(1024, None)[2], {})
+        _, _, bigs = step_streams.census_over_inner(1024, nbytes - 1)
+        self.assertIn(key, bigs)
+        _, _, fits = step_streams.census_over_inner(1024, nbytes + 1)
+        self.assertNotIn(key, fits)
+        del holder
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_band_of_a_declared_stream_is_shared_not_a_fresh_allocation(self):
+        stream = _cuda((8192, 512))
+        band = stream[1024:4096]
+        step_streams.declare_step_streams(stream)
+        groups, _, bigs = step_streams.census_over_inner(1024, 1, cover=(stream,))
+        kinds = {key[2] for key in groups if key[0] == band.shape}
+        self.assertEqual(kinds, {"shared"})
+        self.assertNotIn((tuple(band.shape), "torch.bfloat16", "own"), bigs)
+        del band, stream
+
+    def test_a_site_reports_the_first_time_and_when_it_widens(self):
+        with self.assertLogs(level="INFO") as seen:
+            step_streams.report_site_width("handoff", WIDTH)
+            step_streams.report_site_width("handoff", WIDTH // 2)
+            step_streams.report_site_width("handoff", 4 * WIDTH)
+        self.assertEqual(len(seen.output), 2)
+        self.assertIn("-> tiled", seen.output[0])
+        self.assertIn("WIDER THAN ONE FORWARD", seen.output[1])
+        self.assertIn(f"rows={4 * WIDTH}", seen.output[1])
+
+    def test_a_site_that_stays_at_the_width_says_it_is_tiled(self):
+        with self.assertLogs(level="INFO") as seen:
+            step_streams.report_site_width("handoff", WIDTH)
+        self.assertIn("-> tiled", seen.output[0])
+
+    def test_the_boot_raises_when_a_step_promises_more_than_the_room(self):
+        step_streams.declare_step_stream_bytes("aux_hidden_pack", 20480)
+        peak = step_streams.step_stream_peak_bytes()
+        with self.assertRaises(ValueError):
+            step_streams.audit_boot(peak - 1, 0)
+        step_streams.audit_boot(peak, 0)
+
+    def test_the_rows_come_from_the_forwards_own_leaf(self):
+        tree = ast.parse(open(MODULE).read(), MODULE)
+        home = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "step_rows"
+        )
+        called = {
+            node.func.id
+            for node in ast.walk(home)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        }
+        self.assertIn("get_forward_token_width", called)
+        self.assertNotIn("max", called)
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_the_aux_packer_declares_what_its_pack_costs_per_row(self):
+        from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+
+        packer = AuxHiddenStatePacker(4)
+        packer.append(_cuda((512, 2560)))
+        terms = dict(step_streams.step_stream_terms())
+        self.assertEqual(terms["aux_hidden_pack"], 4 * 2560 * 2 * WIDTH)
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_one_capture_priced_itself_a_quarter(self):
+        from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+
+        packer = AuxHiddenStatePacker(1)
+        packer.append(_cuda((512, 2560)))
+        terms = dict(step_streams.step_stream_terms())
+        self.assertEqual(terms["aux_hidden_pack"], 2560 * 2 * WIDTH)
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_the_list_form_pays_for_the_captures_and_for_the_cat(self):
+        from sglang.srt.layers.aux_hidden_states import (
+            AuxHiddenStateList,
+            pack_aux_hidden_states,
+        )
+
+        captures = AuxHiddenStateList()
+        captures.capture(_cuda((512, 2560)))
+        captures.capture(_cuda((512, 2560)))
+        packed = pack_aux_hidden_states(captures)
+        terms = dict(step_streams.step_stream_terms())
+        self.assertEqual(terms["aux_hidden_captured"], 2 * 2560 * 2 * WIDTH)
+        self.assertEqual(terms["aux_hidden_cat"], 2 * 2560 * 2 * WIDTH)
+        self.assertEqual(tuple(packed.shape), (512, 2 * 2560))
+
+    def test_the_scheduler_audit_guard_is_a_one_shot_on_a_method_that_exists(self):
+        from sglang.srt.managers.scheduler import Scheduler
+
+        self.assertTrue(callable(Scheduler._audit_step_streams))
+        self.assertFalse(Scheduler._step_stream_audited)
+        from sglang.srt.managers import scheduler as scheduler_module
+
+        tree = ast.parse(open(os.path.abspath(scheduler_module.__file__)).read())
+        cls = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "Scheduler"
+        )
+        run_batch = next(
+            node
+            for node in cls.body
+            if isinstance(node, ast.FunctionDef) and node.name == "run_batch"
+        )
+        names = [
+            node.attr
+            for node in ast.walk(run_batch)
+            if isinstance(node, ast.Attribute)
+        ]
+        self.assertIn("_step_stream_audited", names)
+        self.assertEqual(names.count("_step_stream_audited"), 2)
+        called = {
+            node.func.attr
+            for node in ast.walk(run_batch)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        }
+        self.assertIn("_audit_step_streams", called)
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_capture_list_names_itself_instead_of_reporting_unheld(self):
+        from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+
+        captures = AuxHiddenStateList()
+        captures.capture(_cuda((2048, 2560)))
+        self.assertIn(
+            "AuxHiddenStateList[]", step_streams._block_holders(captures[0], [])
+        )
+        del captures
+
+
+if __name__ == "__main__":
+    unittest.main()
