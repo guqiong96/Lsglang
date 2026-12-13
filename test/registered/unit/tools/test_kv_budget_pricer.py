@@ -21,7 +21,7 @@ _spec.loader.exec_module(kv_budget)
 PRE = 15.09
 FRAC = 0.82
 CELL = 11340  # B per KV token, the sizer's divisor
-KVB1, TOK1 = 5.56, 281664
+KVB1, TOK1 = 5.56, 281664  # measured on the 5060Ti pair at 56 slots
 OVERHEAD = KVB1 - TOK1 * CELL / kv_budget.GIB
 
 
@@ -58,15 +58,18 @@ def boot(slots: int, *, with_cell=True, cap=None, reason=None, unnamed=None) -> 
             "resident=6.42 but the terms that name it add to 4.57"
         )
     if with_cell:
+        # A binding cap makes the pools allocate less, so the synthetic spend shrinks with
+        # the capped token count -- otherwise the fixture teaches that a ceiling is scratch.
         gap = f" {reason} " if reason else " "
+        spent = min(kv, tokens * CELL / kv_budget.GIB + OVERHEAD)
         lines += [
             f"[00:00:45 TP0] [vram] boot: pre={PRE:.2f} free_now=8.67 static=12.37 "
             f"slack=2.72 | resident=6.42 weights=4.57 loads=1 lk_arena={arena:.2f} "
             "undeclared=0.00 | mm=0.00 lk_reserved=0.00 mamba=0.00 dflash=0.00 "
-            "budget=5.95 (GiB)",
-            f"[00:00:45 TP0] [vram] boot: spent={kv:.2f} of spendable=5.95 "
-            f"unaccounted={5.95 - kv:+.2f}{gap}"
-            f"tokens={tokens} bytes_per_token={kv * kv_budget.GIB / tokens:.0f} "
+            f"budget={kv:.2f} (GiB)",
+            f"[00:00:45 TP0] [vram] boot: spent={spent:.2f} of spendable={kv:.2f} "
+            f"unaccounted={kv - spent:+.2f}{gap}"
+            f"tokens={tokens} bytes_per_token={spent * kv_budget.GIB / tokens:.0f} "
             f"kv_cell_bytes={CELL}",
         ]
     return "\n".join(lines) + "\n"
@@ -120,10 +123,20 @@ class TestKvBudgetPricer(unittest.TestCase):
     def test_an_unreadable_account_line_says_so_instead_of_falling_back_silently(self):
         # The failure this guards is a wrong number that looks fine: the printer changed
         # shape, the parser matched nothing, and the report priced from other lines.
-        text = boot(56).replace("of spendable=5.95", "of poolbudget=5.95")
+        text = boot(56).replace(" of spendable=", " of poolbudget=")
         obj = kv_budget.boots(text)[0]
         self.assertNotIn("vram_spend", obj.found)
         self.assertIn("cannot read", "\n".join(obj.report()))
+
+    def test_a_token_cap_is_not_mistaken_for_the_sizers_scratch(self):
+        # Calibrating overhead against the DECLARED budget turns a binding cap's unused
+        # remainder into scratch, and then taxes every priced slot with bytes that are free.
+        free = kv_budget.boots(boot(56))[0]
+        capped = kv_budget.boots(boot(56, cap=200000))[0]
+        self.assertLess(capped.number("tokens"), free.number("tokens"))
+        self.assertAlmostEqual(capped.overhead_gb(), free.overhead_gb(), delta=0.02)
+        priced = capped.price(slots=96)[1]
+        self.assertLess(priced, capped.number("tokens"))
 
     def test_a_user_token_cap_binds_before_the_byte_budget_does(self):
         # --max-total-tokens is a second ceiling. Pricing a slot change without it promises

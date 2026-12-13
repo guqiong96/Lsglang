@@ -230,13 +230,17 @@ class Boot:
             self.caveats.append(caveat)
 
     def overhead_gb(self) -> float:
-        """The bytes inside the KV budget that buy no tokens (fixed state pools, shard
-        scratch). Calibrated from the boot itself: what it spent less what its tokens cost."""
-        cell = self.found.get("vram_spend")
-        if cell is None or cell["cell"] == "n/a":
+        """The bytes the pool window spent on no tokens (fixed state pools, shard scratch).
+
+        Calibrated from what the pools SPENT, never from the declared budget: a
+        --max-total-tokens cap shrinks the token count while the budget stays whole, and that
+        remainder would otherwise masquerade as scratch and tax every priced slot with it.
+        """
+        spend = self.found.get("vram_spend")
+        if spend is None or spend["cell"] == "n/a":
             return 0.0
-        return self.kv_budget_gb() - int(str(self.found["tokens"]).replace(",", "")) * (
-            float(cell["cell"]) / GIB
+        return float(spend["spent"]) - int(str(self.found["tokens"]).replace(",", "")) * (
+            float(spend["cell"]) / GIB
         )
 
     # Kept for callers that mean the exchange rate, not the pool's average.
