@@ -49,10 +49,12 @@ def boot(slots: int, *, with_cell=True) -> str:
         lines += [
             f"[00:00:45 TP0] [vram] boot: pre={PRE:.2f} free_now=8.67 static=12.37 "
             f"slack=2.72 | resident=6.42 weights=4.57 lk_arena={arena:.2f} "
-            "undeclared=0.00 | mm=0.00 lk_reserved=0.00 dflash=0.00 budget=5.95 (GiB)",
-            f"[00:00:45 TP0] [vram] boot: spent={kv:.2f} of budget=5.95 "
-            f"unaccounted=+0.39 tokens={tokens} bytes_per_token="
-            f"{kv * kv_budget.GIB / tokens:.0f} kv_cell_bytes={CELL}",
+            "undeclared=0.00 | mm=0.00 lk_reserved=0.00 mamba=0.00 dflash=0.00 "
+            "budget=5.95 (GiB)",
+            f"[00:00:45 TP0] [vram] boot: spent={kv:.2f} of spendable=5.95 "
+            f"unaccounted={5.95 - kv:+.2f} "
+            f"tokens={tokens} bytes_per_token={kv * kv_budget.GIB / tokens:.0f} "
+            f"kv_cell_bytes={CELL}",
         ]
     return "\n".join(lines) + "\n"
 
@@ -89,6 +91,26 @@ class TestKvBudgetPricer(unittest.TestCase):
         self.assertGreater(bad, 1.15 * good)
         report = "\n".join(kv_budget.boots(text)[0].report())
         self.assertIn("caveat: no kv_cell_bytes line", report)
+
+    def test_a_declaration_from_before_the_mamba_field_still_prices(self):
+        # Logs are history, so the parser reads the older shape too: an optional field's
+        # space belongs inside its group, or a line without it silently prices from proxies.
+        modern = boot(56)
+        older = modern.replace(" lk_reserved=0.00 mamba=0.00 dflash=0.00", " lk_reserved=0.00 dflash=0.00")
+        self.assertNotEqual(older, modern)
+        obj = kv_budget.boots(older)[0]
+        self.assertIn("vram_boot", obj.found)
+        self.assertAlmostEqual(
+            obj.price(slots=96)[1], kv_budget.boots(modern)[0].price(slots=96)[1], delta=1.0
+        )
+
+    def test_an_unreadable_account_line_says_so_instead_of_falling_back_silently(self):
+        # The failure this guards is a wrong number that looks fine: the printer changed
+        # shape, the parser matched nothing, and the report priced from other lines.
+        text = boot(56).replace("of spendable=5.95", "of poolbudget=5.95")
+        obj = kv_budget.boots(text)[0]
+        self.assertNotIn("vram_spend", obj.found)
+        self.assertIn("cannot read", "\n".join(obj.report()))
 
     def test_a_log_without_an_account_refuses_to_price_itself(self):
         text = "[00:00:00] server_args={'model_path': '/m'}\nnothing else printed\n"

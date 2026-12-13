@@ -24,10 +24,11 @@ LINE = re.compile(
     r"(?:preloaded=(?P<preloaded>-?[\d.]+) )?"
     r"lk_arena=(?P<lk_arena>-?[\d.]+) undeclared=(?P<undeclared>n/a|-?[\d.]+) "
     r"\| mm=(?P<mm>-?[\d.]+) lk_reserved=(?P<lk_reserved>-?[\d.]+) "
-    r"dflash=(?P<dflash>-?[\d.]+) budget=(?P<budget>-?[\d.]+) \(GiB\)"
+    r"mamba=(?P<mamba>-?[\d.]+) dflash=(?P<dflash>-?[\d.]+) "
+    r"budget=(?P<budget>-?[\d.]+) \(GiB\)"
 )
 SPEND = re.compile(
-    r"\[vram\] boot: spent=(?P<spent>-?[\d.]+) of budget=(?P<budget>-?[\d.]+) "
+    r"\[vram\] boot: spent=(?P<spent>-?[\d.]+) of spendable=(?P<spendable>-?[\d.]+) "
     r"unaccounted=(?P<unaccounted>[+-]?[\d.]+)"
     r"(?: reason=(?P<reason>.*?))? tokens=(?P<tokens>\d+) "
     r"bytes_per_token=(?P<bpt>n/a|-?[\d.]+) "
@@ -91,10 +92,15 @@ class TestVramLedgerIdentity(unittest.TestCase):
             float(head["static"]) + float(head["slack"]) - float(head["floor"] or 0.0),
             delta=TOL_GIB,
         )
-        # And the budget is what the pools actually took plus a named remainder.
+        # And the spendable amount is what the pools actually took plus a named remainder.
         self.assertAlmostEqual(
-            float(spend["budget"]),
+            float(spend["spendable"]),
             float(spend["spent"]) + float(spend["unaccounted"]),
+            delta=TOL_GIB,
+        )
+        self.assertAlmostEqual(
+            float(spend["spendable"]),
+            float(head["budget"]) + float(head["mamba"]) + float(head["dflash"]),
             delta=TOL_GIB,
         )
         self.assertAlmostEqual(t.identity_gaps()["static_minus_spending"], 0.0, delta=0.01)
@@ -107,14 +113,14 @@ class TestVramLedgerIdentity(unittest.TestCase):
         self.assertRegex(
             "\n".join(t.lines()), r"BUG the pools spent 0\.3\d GiB more than the budget"
         )
-        self.assertAlmostEqual(t.identity_gaps()["budget_minus_spent"], -0.3, delta=0.01)
+        self.assertAlmostEqual(t.identity_gaps()["spendable_minus_spent"], -0.3, delta=0.01)
 
     def test_the_same_spend_within_the_budget_is_not_a_bug(self):
         # The other side of that control: a pool that fits must not print a complaint.
         base = terms()
         t = terms(free_after_pools_gb=base.free_at_budget_gb - 0.5)
         self.assertNotIn("BUG", "\n".join(t.lines()))
-        self.assertAlmostEqual(t.identity_gaps()["budget_minus_spent"], 4.7, delta=0.01)
+        self.assertAlmostEqual(t.identity_gaps()["spendable_minus_spent"], 4.7, delta=0.01)
 
     def test_a_term_the_engine_never_named_is_reported_not_hidden(self):
         # 1.4 GiB of the card's delta is neither weights nor the expert region: something
@@ -208,6 +214,20 @@ class TestVramLedgerIdentity(unittest.TestCase):
             10.0,
             delta=1e-9,
         )
+
+    def test_a_carve_out_the_window_allocates_is_added_not_compared(self):
+        # The Mamba carve comes out of the KV budget and the same window allocates it, so
+        # comparing the spend against the reduced budget invents an over-spend this boot did.
+        base = terms()
+        t = terms(
+            mamba_charge_gb=0.37,
+            budget_gb=base.budget_gb - 0.37,
+            free_after_pools_gb=base.free_at_budget_gb - base.budget_gb,
+        )
+        text = "\n".join(t.lines())
+        self.assertNotIn("BUG", text)
+        self.assertAlmostEqual(t.identity_gaps()["spendable_minus_spent"], 0.0, delta=0.01)
+        self.assertAlmostEqual(t.identity_gaps()["static_minus_spending"], 0.0, delta=0.01)
 
     def test_the_static_budget_expression_has_one_home_in_the_tree(self):
         # A second copy of the slack expression is free to drift the day someone adds a term

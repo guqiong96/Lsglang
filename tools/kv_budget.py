@@ -44,23 +44,28 @@ TERMS = (
     ("row_bytes", re.compile(r"row_bytes=(\d+)")),
     # A boot that died: the refusal states the ratio it needs, which prices it anyway.
     ("minimum_viable", re.compile(r"minimum viable = 1 - available/pre = ([\d.]+)")),
-    # The account line this fork prints since the ledger landed.
+    # The account line this fork prints since the ledger landed. Named groups, because a
+    # field added in the middle must not quietly renumber what every accessor reads.
     (
         "vram_boot",
         re.compile(
-            r"\[vram\] boot: pre=([\d.]+) free_now=([\d.]+) static=([\d.]+) "
-            r"slack=([\d.]+)(?: slack_floor=\+[\d.]+)? \| resident=([\d.]+) "
-            r"weights=(n/a|-?[\d.]+)(?: preloaded=[\d.]+)? lk_arena=([\d.]+) "
-            r"undeclared=(n/a|-?[\d.]+) \| mm=([\d.]+) lk_reserved=([\d.]+) "
-            r"dflash=([\d.]+) budget=([\d.]+) \(GiB\)"
+            r"\[vram\] boot: pre=(?P<pre>[\d.]+) free_now=(?P<free_now>[\d.]+) "
+            r"static=(?P<static>[\d.]+) slack=(?P<slack>[\d.]+)"
+            r"(?: slack_floor=\+(?P<floor>[\d.]+))? \| resident=(?P<resident>[\d.]+) "
+            r"weights=(?P<weights>n/a|-?[\d.]+)(?: preloaded=(?P<preloaded>[\d.]+))? "
+            r"lk_arena=(?P<lk_arena>[\d.]+) undeclared=(?P<undeclared>n/a|-?[\d.]+) "
+            r"\| mm=(?P<mm>[\d.]+) lk_reserved=(?P<lk_reserved>[\d.]+)"
+            r"(?: mamba=(?P<mamba>[\d.]+))? dflash=(?P<dflash>[\d.]+) "
+            r"budget=(?P<budget>[\d.]+) \(GiB\)"
         ),
     ),
     (
         "vram_spend",
         re.compile(
-            r"\[vram\] boot: spent=([\d.]+) of budget=([\d.]+) unaccounted=[+-]?([\d.]+)"
-            r"(?: reason=.*?)? tokens=([\d,]+) bytes_per_token=(n/a|-?[\d.]+) "
-            r"kv_cell_bytes=(n/a|-?[\d.]+)"
+            r"\[vram\] boot: spent=(?P<spent>[\d.]+) of spendable=(?P<spendable>[\d.]+) "
+            r"unaccounted=(?P<unaccounted>[+-]?[\d.]+)(?: reason=.*?)? "
+            r"tokens=(?P<tokens>[\d,]+) bytes_per_token=(?P<bpt>n/a|-?[\d.]+) "
+            r"kv_cell_bytes=(?P<cell>n/a|-?[\d.]+)"
         ),
     ),
 )
@@ -78,9 +83,18 @@ class Boot:
             if not hit:
                 continue
             groups = hit.groups()
-            self.found[name] = groups[0] if len(groups) == 1 else groups
+            self.found[name] = hit.groupdict() or (
+                groups[0] if len(groups) == 1 else groups
+            )
         stamp = re.search(r"\[([\d-]{10} [\d:]{8})", text)
         self.stamp = stamp.group(1) if stamp else "time unknown"
+        for marker, term in (("[vram] boot: pre=", "vram_boot"),
+                             ("[vram] boot: spent=", "vram_spend")):
+            if marker in text and term not in self.found:
+                self._note(
+                    f"an account line this version cannot read was printed: {term} falls "
+                    "back to other lines, so its numbers are proxies"
+                )
 
     def number(self, name: str, default=None):
         raw = self.found.get(name, default)
@@ -102,13 +116,13 @@ class Boot:
         """What loading cost the card: the load window, or the account's own term."""
         boot = self.found.get("vram_boot")
         if boot is not None:
-            return float(boot[4])
+            return float(boot["resident"])
         return self.number("load_usage", 0.0)
 
     def arena_gb(self) -> float:
         boot = self.found.get("vram_boot")
         if boot is not None:
-            return float(boot[6])
+            return float(boot["lk_arena"])
         return self.number("arena", 0.0)
 
     def fixed_gb(self) -> float:
@@ -120,20 +134,37 @@ class Boot:
         frac = self.number("frac")
         if frac is None:
             return 0.0
-        return frac * self.number("pre") - self.arena_gb() - self.kv_gb()
+        return frac * self.number("pre") - self.arena_gb() - self.kv_budget_gb()
 
     def accounted_fixed_gb(self) -> float:
         """The same constant rebuilt from terms, available only when the account printed."""
-        return self.resident_gb() - self.arena_gb()
+        boot = self.found.get("vram_boot")
+        if boot is None:
+            return self.resident_gb() - self.arena_gb()
+        return (
+            self.resident_gb()
+            - self.arena_gb()
+            + float(boot["mm"])
+            + float(boot["lk_reserved"])
+            + float(boot.get("mamba") or 0.0)
+            + float(boot["dflash"])
+        )
 
-    def kv_gb(self) -> float:
-        """The bytes the KV pools ACTUALLY took, which is what the printed token count was
-        sized from. The declared budget is the account's business, not the exchange's: it can
-        exceed the spend by alignment or a later cap, and pricing against it sells memory
-        that no token sits in."""
+    def kv_budget_gb(self) -> float:
+        """The KV byte budget the pool was SIZED from, which is what its token count came out
+        of. The measured spend is a different quantity: the same window also hands bytes to
+        the Mamba state pool and the draft ring, and pricing against those sells memory no KV
+        token sits in. Only a log with no declaration line falls back to the measurement."""
+        boot = self.found.get("vram_boot")
+        if boot is not None:
+            return float(boot["budget"])
         spend = self.found.get("vram_spend")
         if spend is not None:
-            return float(spend[0])
+            self._note(
+                "the account's spend line is from before the declaration carried the "
+                "mamba carve-out: its budget field is read as the KV budget"
+            )
+            return float(spend["budget"])
         free_after_load = self.number("free_after_load")
         free_after_pools = self.number("free_after_pools")
         if free_after_load is not None and free_after_pools is not None:
@@ -168,18 +199,18 @@ class Boot:
 
     def average_bytes_per_token(self) -> float:
         spend = self.found.get("vram_spend")
-        if spend is not None and spend[4] != "n/a":
-            return float(spend[4])
+        if spend is not None and spend["bpt"] != "n/a":
+            return float(spend["bpt"])
         tokens = int(str(self.found["tokens"]).replace(",", ""))
-        return self.kv_gb() * GIB / tokens
+        return self.kv_budget_gb() * GIB / tokens
 
     def marginal_bytes_per_token(self) -> float:
         """What one more KV token costs. This is the rate a slot change trades at; the
         average spreads the sizer's fixed overhead over the tokens and would under-sell
         every slot."""
         spend = self.found.get("vram_spend")
-        if spend is not None and spend[5] != "n/a":
-            return float(spend[5])
+        if spend is not None and spend["cell"] != "n/a":
+            return float(spend["cell"])
         self._note(
             "no kv_cell_bytes line in this log: the sizer's divisor is unknown, so slot "
             "changes are priced at the AVERAGE rate, which under-sells them"
@@ -194,10 +225,10 @@ class Boot:
         """The bytes inside the KV budget that buy no tokens (fixed state pools, shard
         scratch). Calibrated from the boot itself: what it spent less what its tokens cost."""
         cell = self.found.get("vram_spend")
-        if cell is None or cell[5] == "n/a":
+        if cell is None or cell["cell"] == "n/a":
             return 0.0
-        return self.kv_gb() - int(str(self.found["tokens"]).replace(",", "")) * (
-            float(cell[5]) / GIB
+        return self.kv_budget_gb() - int(str(self.found["tokens"]).replace(",", "")) * (
+            float(cell["cell"]) / GIB
         )
 
     # Kept for callers that mean the exchange rate, not the pool's average.
@@ -239,7 +270,7 @@ class Boot:
             f"  pre={self.number('pre'):.2f}  resident={self.resident_gb():.2f} "
             f"(weights+region)  lk_arena={self.arena_gb():.2f}  "
             f"fixed={self.fixed_gb():.2f} GiB",
-            f"  kv={self.kv_gb():.2f} GiB = {self.number('tokens'):,.0f} tokens "
+            f"  kv budget={self.kv_budget_gb():.2f} GiB = {self.number('tokens'):,.0f} tokens "
             f"at {self.average_bytes_per_token():,.0f} B/token average, "
             f"{self.marginal_bytes_per_token():,.0f} B/token marginal",
         ]
@@ -263,7 +294,7 @@ class Boot:
         spend_line = self.found.get("vram_spend")
         if boot_line is not None:
             delta = self.fixed_gb() - self.accounted_fixed_gb()
-            unused = float(spend_line[2]) if spend_line is not None else 0.0
+            unused = float(spend_line["unaccounted"]) if spend_line else 0.0
             if abs(delta) <= 0.05:
                 verdict = " -- OK"
             elif abs(delta - unused) <= 0.05:

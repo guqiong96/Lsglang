@@ -96,6 +96,9 @@ class BootTerms:
     # fixed overhead came off the budget first.
     kv_cell_bytes: Optional[int] = None
     max_total_num_tokens: Optional[int] = None
+    # Carved out of the KV budget for the Mamba state pool: a pool the window allocates, so
+    # it is added when the spend is checked rather than compared with it.
+    mamba_charge_gb: float = 0.0
     reason: Optional[str] = None
 
     # ---- measured, never solved for ----
@@ -121,11 +124,25 @@ class BootTerms:
             return None
         return self.free_at_budget_gb - self.free_after_pools_gb
 
+    def pool_charge_gb(self) -> float:
+        """What the budget gave up to pools that are then allocated inside the pool window.
+
+        These are added when the spend is checked, never compared with it: the mamba carve and
+        the draft ring are bytes the account took out of the KV budget and the very same window
+        then hands to a pool, so treating them as spent-by-someone-else reports a boot that
+        over-spent when it did not.
+        """
+        return self.mamba_charge_gb + self.dflash_ring_gb
+
+    def spendable_gb(self) -> float:
+        """Everything the pool window is allowed to take: the KV budget plus those carve-outs."""
+        return self.budget_gb + self.pool_charge_gb()
+
     def unaccounted_gb(self) -> Optional[float]:
         spent = self.spent_gb()
         if spent is None:
             return None
-        return self.budget_gb - spent
+        return self.spendable_gb() - spent
 
     def bytes_per_token(self) -> Optional[float]:
         """The AVERAGE byte cost of a KV token: what the pool holds over what holds it. Use
@@ -178,7 +195,7 @@ class BootTerms:
         """
         gaps = {
             "resident_minus_terms": None,
-            "budget_minus_spent": self.unaccounted_gb(),
+            "spendable_minus_spent": self.unaccounted_gb(),
             "static_minus_spending": None,
         }
         undeclared = self.undeclared_gb()
@@ -194,7 +211,7 @@ class BootTerms:
                 self.resident_gb()
                 + self.mm_reserved_gb
                 + self.lk_reserved_gb
-                + self.dflash_ring_gb
+                + self.pool_charge_gb()
                 + self.budget_gb
                 + floor
             )
@@ -216,7 +233,7 @@ class BootTerms:
             + f"lk_arena={self.lk_arena_gb:.2f} "
             f"undeclared={_num(self.undeclared_gb())} "
             f"| mm={self.mm_reserved_gb:.2f} lk_reserved={self.lk_reserved_gb:.2f} "
-            f"dflash={self.dflash_ring_gb:.2f} "
+            f"mamba={self.mamba_charge_gb:.2f} dflash={self.dflash_ring_gb:.2f} "
             f"budget={self.budget_gb:.2f} (GiB)"
         ]
         undeclared = self.undeclared_gb()
@@ -234,8 +251,9 @@ class BootTerms:
         gap = f" reason={self.reason}" if (un > _UNACCOUNTED_WARN_GIB or un < 0) else ""
         gap = gap.replace("reason=None", "reason=none given")
         out.append(
-            f"[vram] boot: spent={spent:.2f} of budget={self.budget_gb:.2f} "
-            f"unaccounted={un:+.2f}{gap} tokens={self.max_total_num_tokens} "
+            f"[vram] boot: spent={spent:.2f} of spendable={self.spendable_gb():.2f} "
+            f"unaccounted={un:+.2f}{gap} "
+            f"tokens={self.max_total_num_tokens} "
             f"bytes_per_token={_num(self.bytes_per_token(), 0)} "
             f"kv_cell_bytes={_num(self.kv_cell_bytes, 0)}"
         )

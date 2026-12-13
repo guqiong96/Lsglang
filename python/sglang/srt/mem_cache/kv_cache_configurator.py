@@ -3506,14 +3506,11 @@ class KVCacheConfigurator:
             available_gpu_memory - slack_gb - mm_reservation_gb - lk_reserved_gb
         )
         reason = None
+        mamba_charge_gb = 0.0
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             before_mamba = rest_memory
             rest_memory = self._handle_max_mamba_cache(rest_memory)
-            if rest_memory < before_mamba:
-                reason = (
-                    f"mamba cache cap took {before_mamba - rest_memory:.2f} GiB of the "
-                    f"KV budget"
-                )
+            mamba_charge_gb = max(0.0, before_mamba - rest_memory)
         dflash_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
         rest_memory -= dflash_ring_gb
         if not self.is_draft_worker:
@@ -3526,6 +3523,7 @@ class KVCacheConfigurator:
                 slack_gb=slack_gb,
                 mm_reserved_gb=mm_reservation_gb,
                 lk_reserved_gb=lk_reserved_gb,
+                mamba_charge_gb=mamba_charge_gb,
                 dflash_ring_gb=dflash_ring_gb,
                 budget_gb=rest_memory,
                 reason=reason
