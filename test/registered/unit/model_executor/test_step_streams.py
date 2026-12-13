@@ -405,6 +405,28 @@ class StepStreamsTest(unittest.TestCase):
             self.assertTrue(step_streams.audit_after_forward(1 << 33, 1024))
         self.assertIn("declared=", "\n".join(seen.output))
 
+    def test_a_dead_proxy_is_not_read_as_a_stream(self):
+        import weakref
+
+        block = torch.zeros((WIDTH, 8))
+        holder = [weakref.proxy(block)]
+        del block
+        with self.assertRaises(ReferenceError):
+            isinstance(holder[0], torch.Tensor)
+        self.assertEqual(step_streams.stream_tensors(holder), [])
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_the_census_still_counts_blocks_past_a_dead_proxy(self):
+        import weakref
+
+        gone = torch.zeros((WIDTH, 8), device="cuda")
+        holder = [weakref.proxy(gone)]
+        del gone
+        live = _cuda((WIDTH, 8))
+        groups, _, _ = step_streams.census_over_inner(0, None)
+        self.assertIn(((WIDTH, 8), "torch.bfloat16", "own"), groups)
+        del live, holder
+
 
 if __name__ == "__main__":
     unittest.main()

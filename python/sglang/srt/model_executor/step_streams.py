@@ -134,6 +134,15 @@ def token_axis(shape) -> int:
     return 1 if len(shape) > 1 and int(shape[0]) == 1 else 0
 
 
+def _may_touch(value) -> bool:
+    """Whether a heap object may be asked anything at all.
+
+    A finished request leaves a dead weakref.proxy on the heap (req.py keeps one per request) and
+    a gc walk reaches it; even isinstance() reads its __class__ and that raises ReferenceError.
+    """
+    return not isinstance(value, weakref.ProxyTypes)
+
+
 def stream_tensors(value, _depth: int = 0) -> list:
     """The tensors a value carries: one, a container of them, or an object holding them as members.
 
@@ -141,7 +150,7 @@ def stream_tensors(value, _depth: int = 0) -> list:
     block no term names -- and a cover list that misses a pool accuses the step of the pool's own
     bytes.
     """
-    if value is None or _depth > _STREAM_DEPTH:
+    if value is None or _depth > _STREAM_DEPTH or not _may_touch(value):
         return []
     if isinstance(value, torch.Tensor):
         return [value]
@@ -235,7 +244,7 @@ def census_over_inner(inner: int, promise_bytes: Optional[int], cover=()) -> tup
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for obj in scanned:
-            if obj is scanned or not isinstance(obj, torch.Tensor):
+            if obj is scanned or not _may_touch(obj) or not isinstance(obj, torch.Tensor):
                 continue
             if not obj.is_cuda or obj.dim() < 2 or obj.element_size() < 2:
                 continue
