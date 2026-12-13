@@ -293,6 +293,18 @@ class StepStreamsTest(unittest.TestCase):
         self.assertEqual(step_streams.stream_tensors(too_deep), [])
         self.assertEqual(step_streams.stream_tensors(None), [])
 
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_the_report_ranks_wide_blocks_by_bytes_not_by_rows(self):
+        holder = type("Holder", (), {})()
+        holder.wide_few = _cuda((4096, 8192))
+        holder.more_rows = _cuda((16384, 8))
+        lines = step_streams.report(1024, None)
+        big = next(i for i, line in enumerate(lines) if "4096x8192" in line)
+        small = next(i for i, line in enumerate(lines) if "16384x8 " in line)
+        self.assertLess(big, small)
+        self.assertIn("0.06 GiB", lines[big])
+        del holder
+
 
 if __name__ == "__main__":
     unittest.main()

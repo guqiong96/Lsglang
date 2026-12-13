@@ -179,8 +179,9 @@ def census_over_inner(inner: int, promise_bytes: Optional[int], cover=()) -> tup
     """What is live that the plan did not ask for: by rows, and by bytes.
 
     Two verdicts, one scan, and neither borrows the other's count. ``groups`` files the blocks
-    carrying more than ``inner`` rows -- the tiling question. ``bigs`` files the blocks costing
-    more than ``promise_bytes`` -- the budget question a row test cannot see, because a table of
+    carrying more than ``inner`` rows as ``(count, footprint)`` -- the tiling question, ranked by
+    what they cost. ``bigs`` files the blocks costing more than ``promise_bytes`` -- the budget
+    question a row test cannot see, because a table of
     rows/64 entries is geometric in bytes and can OOM a step whose every row count is legal.
     Where no promise was recorded no byte verdict is made: an unquoted promise must not read as
     a step that fits.
@@ -223,7 +224,10 @@ def census_over_inner(inner: int, promise_bytes: Optional[int], cover=()) -> tup
             kind = "shared" if storage.data_ptr() in cover_storages else "own"
             key = (shape, str(obj.dtype), kind)
             if int(shape[token_axis(shape)]) > int(inner):
-                groups[key] = groups.get(key, 0) + 1
+                # The block's own footprint: a band names fewer bytes than the stream it is cut
+                # from, and the census says which of the two it filed.
+                count, footprint = groups.get(key, (0, int(obj.numel()) * obj.element_size()))
+                groups[key] = (count + 1, footprint)
                 if kind == "own" and to_label > 0:
                     to_label -= 1
                     label = _block_holders(obj, scanned)
@@ -275,17 +279,22 @@ def report(inner: int, promise_bytes: Optional[int], cover=()) -> list[str]:
     ]
     groups, holders, bigs = census_over_inner(inner, promise_bytes, cover)
     lines.append(
-        "[step-streams] blocks with more than %d rows: %d shape(s)"
+        "[step-streams] blocks with more than %d rows: %d shape(s), ranked by bytes"
         % (int(inner), len(groups))
     )
-    for key, count in sorted(
-        groups.items(), key=lambda kv: -max(int(d) for d in kv[0][0])
-    )[:8]:
+    ranked = sorted(groups.items(), key=lambda kv: -kv[1][0] * kv[1][1])
+    for key, (count, footprint) in ranked[:8]:
         shape, dtype, kind = key
         lines.append(
-            "[step-streams]   %s %s %s x%d%s"
-            % (kind, "x".join(str(d) for d in shape), dtype, count,
-               f"  <- {holders[key][0]}" if holders.get(key) else "")
+            "[step-streams]   %s %.2f GiB %s %s x%d%s"
+            % (
+                kind,
+                count * footprint / GIB,
+                "x".join(str(d) for d in shape),
+                dtype,
+                count,
+                f"  <- {holders[key][0]}" if holders.get(key) else "",
+            )
         )
     if promise_bytes is None:
         lines.append("[step-streams] no promise recorded: no byte verdict made")
