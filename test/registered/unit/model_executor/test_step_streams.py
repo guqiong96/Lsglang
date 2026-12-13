@@ -456,6 +456,36 @@ class StepStreamsTest(unittest.TestCase):
         self.assertEqual(step_streams._STAND_INS.get("NoAddress"), 1)
         del refusing
 
+    def test_a_family_priced_by_the_logits_entrance_declares_nothing_itself(self):
+        from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_should_chunk
+
+        need, budget = mqa_logits_should_chunk(
+            num_rows=65536, num_cols=128, get_budget_bytes=lambda: 1 << 20, rocm=False
+        )
+        self.assertTrue(need)
+        self.assertEqual(budget, 1 << 20)
+        self.assertIn(("mqa_logits", 1 << 20), step_streams.step_stream_terms())
+
+    def test_a_narrower_cap_does_not_lower_the_promise(self):
+        step_streams.declare_step_stream_cap("mqa_logits", 4 << 20)
+        step_streams.declare_step_stream_cap("mqa_logits", 1 << 20)
+        self.assertIn(("mqa_logits", 4 << 20), step_streams.step_stream_terms())
+        self.assertEqual(step_streams.step_stream_peak_bytes(), 4 << 20)
+
+    def test_a_zero_budget_promises_nothing_because_a_chunk_is_one_row(self):
+        from sglang.srt.layers.attention.mqa_logits_utils import (
+            mqa_logits_rows_per_chunk,
+            mqa_logits_should_chunk,
+        )
+
+        mqa_logits_should_chunk(
+            num_rows=65536, num_cols=128, get_budget_bytes=lambda: 0, rocm=False
+        )
+        self.assertEqual(step_streams.step_stream_terms(), ())
+        self.assertEqual(
+            mqa_logits_rows_per_chunk(num_rows=8, row_bytes=4096, budget_bytes=0), 1
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ from typing import Callable, Optional, Tuple
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.step_streams import declare_step_stream_cap
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.utils import get_device_module, is_hip, is_xpu
 from sglang.srt.utils.common import ceil_div
@@ -150,6 +151,10 @@ def mqa_logits_should_chunk(
     budget_bytes = get_budget_bytes()
     if rocm:
         budget_bytes = min(budget_bytes, MQA_LOGITS_MAX_BYTES_ROCM)
+    # Every family that folds its logits budget into a chunk size here is priced by that cap, so
+    # none has to remember to declare itself; a budget of 0 chunks to one row and promises none.
+    if budget_bytes > 0:
+        declare_step_stream_cap("mqa_logits", budget_bytes)
     logits_bytes = num_rows * num_cols * MQA_LOGITS_BYTES_PER_ELEM
     return logits_bytes > budget_bytes, budget_bytes
 

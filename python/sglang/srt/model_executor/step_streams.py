@@ -120,13 +120,15 @@ def declare_step_stream_cap(name: str, cap_bytes: int) -> None:
 
     A stream whose rows and columns both move is not priced by a width times a row cost; where
     the component already folds its budget into a chunk size, the budget is the term. One entry
-    per NAME, as for a per-row stream: the cap belongs to the step, not to a layer.
+    per NAME, as for a per-row stream: the cap belongs to the step, not to a layer. A later,
+    narrower cap cannot lower the entry -- a draft's indexer capping below the target's would
+    otherwise delete the term the promise is made of.
     """
     if int(cap_bytes) <= 0:
         raise ValueError(
             f"BUG: step stream {name!r} declared a cap of {cap_bytes} bytes."
         )
-    _CAPS[name] = int(cap_bytes)
+    _CAPS[name] = max(_CAPS.get(name, 0), int(cap_bytes))
 
 
 def token_axis(shape) -> int:
