@@ -344,6 +344,56 @@ class StepStreamsTest(unittest.TestCase):
         self.assertIn(((4096, 4096), "torch.float32", "own"), groups)
         del holder
 
+    def test_a_class_member_is_not_a_stream(self):
+        # What a real pool's members look like: an nn.Module carries buffers, ints, devices and
+        # classes beside them, and a class answers to a tensor's attribute names as a *method*.
+        class Pool:
+            def __init__(self):
+                self.tensor_type = torch.Tensor
+                self.size = 16
+                self.device = "cuda"
+
+        self.assertEqual(step_streams.stream_tensors(Pool()), [])
+        self.assertEqual(step_streams.census_over_inner(1024, 1 << 20, cover=(Pool(),))[0], {})
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_module_is_opened_through_its_buffers(self):
+        class Pool(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("kv", _cuda((2048, 256)))
+                self.size = 2048
+
+        pool = Pool()
+        self.assertEqual(step_streams.stream_tensors(pool), [pool.kv])
+        _, _, bigs = step_streams.census_over_inner(1024, 1 << 20, cover=(pool,))
+        self.assertNotIn(((2048, 256), "torch.bfloat16", "own"), bigs)
+        del pool
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_real_kv_pool_is_openable_as_cover(self):
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        pool = MHATokenToKVPool(
+            size=64,
+            page_size=1,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=8,
+            layer_num=2,
+            start_layer=0,
+            end_layer=2,
+            device="cuda",
+            enable_memory_saver=False,
+        )
+        found = step_streams.stream_tensors(pool)
+        self.assertTrue(found)
+        groups, _, bigs = step_streams.census_over_inner(2, 1 << 20, cover=(pool,))
+        covered = {tuple(t.shape) for t in found}
+        self.assertFalse(covered & {key[0] for key in groups if key[2] == "own"})
+        self.assertFalse(covered & {key[0] for key in bigs})
+        del pool
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,8 @@ import logging
 import weakref
 from typing import Optional
 
+import torch
+
 logger = logging.getLogger(__name__)
 
 GIB = 1 << 30
@@ -141,14 +143,15 @@ def stream_tensors(value, _depth: int = 0) -> list:
     """
     if value is None or _depth > _STREAM_DEPTH:
         return []
-    if hasattr(value, "untyped_storage"):
+    if isinstance(value, torch.Tensor):
         return [value]
-    if isinstance(value, (list, tuple)):
-        return [
-            item for nested in value for item in stream_tensors(nested, _depth + 1)
-        ]
+    if isinstance(value, (list, tuple, dict)):
+        # A module keeps its tensors inside _buffers/_parameters dicts, so a dict is a container
+        # here too, not a value to open as an object.
+        held = value.values() if isinstance(value, dict) else value
+        return [item for nested in held for item in stream_tensors(nested, _depth + 1)]
     members = getattr(value, "__dict__", None)
-    if type(members) is dict:
+    if isinstance(members, dict):
         return [
             item for held in members.values() for item in stream_tensors(held, _depth + 1)
         ]
