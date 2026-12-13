@@ -294,8 +294,8 @@ class Boot:
             return [
                 head,
                 "  refuses to price itself: no line for " + ", ".join(missing),
-                "  run the recipe with the boot account enabled (LK_VRAM_LEDGER is on by "
-                "default since the ledger landed)",
+                "  a log without an account line predates the boot account: nothing here can "
+                "turn it on, so re-run the recipe on a build that prints it",
             ]
         out = [
             head,
