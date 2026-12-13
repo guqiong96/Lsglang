@@ -44,6 +44,14 @@ TERMS = (
     ("row_bytes", re.compile(r"row_bytes=(\d+)")),
     # A boot that died: the refusal states the ratio it needs, which prices it anyway.
     ("minimum_viable", re.compile(r"minimum viable = 1 - available/pre = ([\d.]+)")),
+    # The user's own ceiling on tokens: it binds the answer to a slot change, because past it
+    # freed bytes buy nothing.
+    ("user_cap", re.compile(r"'max_total_tokens':\s*(\d+)")),
+    # The account's own complaint about unnamed bytes. The tool echoes it rather than
+    # restating the engine's threshold, which would be a second home for that number.
+    ("unnamed", re.compile(
+        r"\[vram\] boot: (?P<unnamed>[+-][\d.]+) GiB went to memory no term names"
+    )),
     # The account line this fork prints since the ledger landed. Named groups, because a
     # field added in the middle must not quietly renumber what every accessor reads.
     (
@@ -63,7 +71,7 @@ TERMS = (
         "vram_spend",
         re.compile(
             r"\[vram\] boot: spent=(?P<spent>[\d.]+) of spendable=(?P<spendable>[\d.]+) "
-            r"unaccounted=(?P<unaccounted>[+-]?[\d.]+)(?: reason=.*?)? "
+            r"unaccounted=(?P<unaccounted>[+-]?[\d.]+)(?: (?P<reason>reason=.*?))? "
             r"tokens=(?P<tokens>[\d,]+) bytes_per_token=(?P<bpt>n/a|-?[\d.]+) "
             r"kv_cell_bytes=(?P<cell>n/a|-?[\d.]+)"
         ),
@@ -234,6 +242,11 @@ class Boot:
     # Kept for callers that mean the exchange rate, not the pool's average.
     bytes_per_token = marginal_bytes_per_token
 
+    def token_cap(self) -> Optional[int]:
+        """The --max-total-tokens ceiling this boot ran with, if the user set one."""
+        cap = self.found.get("user_cap")
+        return int(cap) if cap is not None else None
+
     def price(self, *, util=None, slots=None):
         """The KV byte budget and token count under a different frac and/or slot count.
 
@@ -246,11 +259,26 @@ class Boot:
             raise ValueError("no mem_fraction_static was printed")
         arena = self.arena_gb() if slots is None else self.arena_for_slots(int(slots))
         kv = frac * self.number("pre") - self.fixed_gb() - arena
-        return kv, (kv - self.overhead_gb()) * GIB / self.marginal_bytes_per_token()
+        tokens = (kv - self.overhead_gb()) * GIB / self.marginal_bytes_per_token()
+        cap = self.token_cap()
+        if cap is not None and tokens > cap:
+            self._note(
+                f"--max-total-tokens {cap:,} binds first: the answer is {cap:,} tokens and "
+                f"{(tokens - cap) * self.marginal_bytes_per_token() / GIB:.2f} GiB of that "
+                "budget buys nothing"
+            )
+            tokens = float(cap)
+        return kv, tokens
 
     def required_util(self, tokens=None, *, slots=None):
         """The frac that would hold ``tokens`` (or one ``--max-model-len`` context)."""
         need = (self.number("tokens") if tokens is None else int(tokens))
+        cap = self.token_cap()
+        if cap is not None and need > cap:
+            self._note(
+                f"--max-total-tokens {cap:,} caps this at {cap:,} tokens: no frac reaches "
+                f"{need:,}"
+            )
         need_gb = need * self.marginal_bytes_per_token() / GIB + self.overhead_gb()
         arena = self.arena_gb() if slots is None else self.arena_for_slots(int(slots))
         return (need_gb + self.fixed_gb() + arena) / self.number("pre")
@@ -293,17 +321,37 @@ class Boot:
         boot_line = self.found.get("vram_boot")
         spend_line = self.found.get("vram_spend")
         if boot_line is not None:
-            delta = self.fixed_gb() - self.accounted_fixed_gb()
-            unused = float(spend_line["unaccounted"]) if spend_line else 0.0
-            if abs(delta) <= 0.05:
-                verdict = " -- OK"
-            elif abs(delta - unused) <= 0.05:
-                verdict = f" -- the budget left {unused:.2f} GiB unsused"
-            else:
-                verdict = " -- MISMATCH: bytes the account did not name sit in the budget"
+            # The budget is derived from the measured resident, so this delta can only find the
+            # two pre readings disagreeing -- it would blame the cache domain for a baseline.
+            baseline = self.number("pre") - float(boot_line["pre"])
+            complaint = self.found.get("unnamed")
+            verdict = (
+                " -- MISMATCH: the account itself says "
+                f"{complaint['unnamed']} GiB went to memory no term names"
+                if complaint is not None
+                else " -- OK"
+            )
             out.append(
-                f"  fixed terms: calibrated {self.fixed_gb():.2f} vs accounted "
-                f"{self.accounted_fixed_gb():.2f} GiB ({delta:+.2f}){verdict}"
+                f"  fixed terms: accounted {self.accounted_fixed_gb():.2f} GiB, calibrated "
+                f"{self.fixed_gb():.2f} ({baseline:+.2f} of that is this tool's pre reading "
+                f"vs the boot's){verdict}"
+            )
+            unused = float(spend_line["unaccounted"]) if spend_line else 0.0
+            if unused > 0.05:
+                out.append(
+                    f"  the budget left {unused:.2f} GiB unsused: "
+                    f"{(spend_line.get('reason') or 'reason=none given').strip()}"
+                )
+        else:
+            delta = self.fixed_gb() - self.accounted_fixed_gb()
+            out.append(
+                f"  fixed terms: calibrated {self.fixed_gb():.2f} vs assembled "
+                f"{self.accounted_fixed_gb():.2f} GiB ({delta:+.2f})"
+                + (
+                    " -- OK"
+                    if abs(delta) <= 0.05
+                    else " -- MISMATCH: bytes no term names sit in the budget"
+                )
             )
         minimum = self.found.get("minimum_viable")
         if minimum is not None:
@@ -316,6 +364,9 @@ class Boot:
 
     def answer(self, args) -> list[str]:
         out = []
+        # Pricing itself discovers the ceilings, so what it learned is printed with the answer
+        # rather than in the report above, which already ran.
+        priced = len(self.caveats)
         for label, kwargs in (
             ("slots", {"slots": args.slots} if args.slots is not None else None),
             ("util", {"util": args.util} if args.util is not None else None),
@@ -339,6 +390,8 @@ class Boot:
                 f"  {args.tokens:,} tokens: needs frac >= "
                 f"{self.required_util(args.tokens):.3f}"
             )
+        for caveat in self.caveats[priced:]:
+            out.append(f"  caveat: {caveat}")
         return out
 
 

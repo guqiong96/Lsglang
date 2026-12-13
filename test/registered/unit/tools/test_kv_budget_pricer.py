@@ -9,6 +9,7 @@ and the same prediction goes off by tens of percent.
 
 import importlib.util
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parents[4] / "tools" / "kv_budget.py"
@@ -24,12 +25,18 @@ KVB1, TOK1 = 5.56, 281664
 OVERHEAD = KVB1 - TOK1 * CELL / kv_budget.GIB
 
 
-def boot(slots: int, *, with_cell=True) -> str:
+def boot(slots: int, *, with_cell=True, cap=None, reason=None, unnamed=None) -> str:
     arena = slots * 40 * 884736 / kv_budget.GIB
     kv = FRAC * PRE - (FRAC * PRE - 1.85 - KVB1) - arena
     tokens = int((kv - OVERHEAD) * kv_budget.GIB / CELL)
+    if cap is not None:
+        tokens = min(tokens, cap)
+    args = "'model_path': '/m', 'mem_fraction_static': 0.82" + (
+        f", 'max_total_tokens': {cap}" if cap is not None else ""
+    )
     lines = [
-        "[00:00:00] server_args={'model_path': '/m', 'mem_fraction_static': 0.82}",
+        f"[00:00:00] server_args={{{args}}}",
+
         "[00:00:01 TP0] Memory baseline taken. mem usage=0.00 GB",
         f"[00:00:02 TP0] Load weight begin. avail mem={PRE:.2f} GB",
         f"[00:00:40 TP0] Load weight end. elapsed=38.00 s, type=M, "
@@ -45,14 +52,20 @@ def boot(slots: int, *, with_cell=True) -> str:
         f"[00:00:45 TP0] max_total_num_tokens={tokens}, chunked_prefill_size=4096, "
         "max_running_requests=2",
     ]
+    if unnamed is not None:
+        lines.append(
+            f"[00:00:45 TP0] [vram] boot: {unnamed:+.2f} GiB went to memory no term names. "
+            "resident=6.42 but the terms that name it add to 4.57"
+        )
     if with_cell:
+        gap = f" {reason} " if reason else " "
         lines += [
             f"[00:00:45 TP0] [vram] boot: pre={PRE:.2f} free_now=8.67 static=12.37 "
-            f"slack=2.72 | resident=6.42 weights=4.57 lk_arena={arena:.2f} "
+            f"slack=2.72 | resident=6.42 weights=4.57 loads=1 lk_arena={arena:.2f} "
             "undeclared=0.00 | mm=0.00 lk_reserved=0.00 mamba=0.00 dflash=0.00 "
             "budget=5.95 (GiB)",
             f"[00:00:45 TP0] [vram] boot: spent={kv:.2f} of spendable=5.95 "
-            f"unaccounted={5.95 - kv:+.2f} "
+            f"unaccounted={5.95 - kv:+.2f}{gap}"
             f"tokens={tokens} bytes_per_token={kv * kv_budget.GIB / tokens:.0f} "
             f"kv_cell_bytes={CELL}",
         ]
@@ -111,6 +124,41 @@ class TestKvBudgetPricer(unittest.TestCase):
         obj = kv_budget.boots(text)[0]
         self.assertNotIn("vram_spend", obj.found)
         self.assertIn("cannot read", "\n".join(obj.report()))
+
+    def test_a_user_token_cap_binds_before_the_byte_budget_does(self):
+        # --max-total-tokens is a second ceiling. Pricing a slot change without it promises
+        # tokens the boot cannot have and hides that the freed bytes buy nothing.
+        uncapped = kv_budget.boots(boot(56))[0].price(slots=40)[1]
+        text = boot(56, cap=200000)
+        priced = kv_budget.boots(text)[0].price(slots=40)
+        self.assertGreater(uncapped, 200000)
+        self.assertEqual(priced[1], 200000)
+        answer = "\n".join(kv_budget.boots(text)[0].answer(
+            SimpleNamespace(slots=40, util=None, tokens=None, max_model_len=None)
+        ))
+        self.assertIn("buys nothing", answer)
+        self.assertIn("200,000 tokens", answer)
+        self.assertIn("+0 vs booted", answer)
+
+    def test_an_unspent_budget_prints_the_reason_the_engine_gave(self):
+        # The leftover is only useful with its cause, and the cause belongs on the account
+        # line: the tool echoes what the boot recorded, it does not re-derive it.
+        reason = (
+            "reason=--max-total-tokens 200,000 capped the pool at 200,000 of 268,300 "
+            "profiled tokens"
+        )
+        text = boot(56, cap=200000, reason=reason)
+        report = "\n".join(kv_budget.boots(text)[0].report())
+        self.assertIn("capped the pool at 200,000", report)
+        self.assertIn("unsused", report)
+
+    def test_the_accounts_own_complaint_is_the_verdict_not_a_restatement(self):
+        # The engine already decides when unnamed bytes are too many. A second threshold here
+        # would be a second home for that number and free to drift from it.
+        text = boot(56, unnamed=1.80)
+        report = "\n".join(kv_budget.boots(text)[0].report())
+        self.assertIn("MISMATCH", report)
+        self.assertIn("+1.80 GiB went to memory no term names", report)
 
     def test_a_log_without_an_account_refuses_to_price_itself(self):
         text = "[00:00:00] server_args={'model_path': '/m'}\nnothing else printed\n"

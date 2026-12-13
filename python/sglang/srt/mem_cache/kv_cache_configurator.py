@@ -3608,6 +3608,11 @@ class KVCacheConfigurator:
                     f"max_total_tokens={user_limit} is larger than the profiled value "
                     f"{token_capacity}. Use the profiled value instead."
                 )
+            if user_limit < token_capacity:
+                vram_ledger.note_reason(
+                    f"--max-total-tokens {user_limit:,} capped the pool at {user_limit:,} "
+                    f"of {token_capacity:,} profiled tokens"
+                )
             token_capacity = min(token_capacity, user_limit)
 
         # Sync across PP ranks (each may have different layer counts)

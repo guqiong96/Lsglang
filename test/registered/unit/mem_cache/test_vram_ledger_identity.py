@@ -230,6 +230,42 @@ class TestVramLedgerIdentity(unittest.TestCase):
         self.assertEqual(head["loads"], "2")
         self.assertAlmostEqual(float(head["weights"]), 6.9, delta=0.01)
 
+    def test_the_token_cap_that_binds_says_so_on_the_account(self):
+        # An unspent remainder is only useful with its cause, and the cause is known only at
+        # the cap site. The control: a ceiling above the profiled value binds nothing.
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache import kv_cache_configurator as kcc
+
+        cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
+        for limit, want, expect_reason in ((524288, 524288, True), (900000, 689300, False)):
+            vram_ledger.reset()
+            with patch.object(
+                kcc, "get_schedule", return_value=SimpleNamespace(max_total_tokens=limit)
+            ), patch.object(
+                kcc, "get_parallel", return_value=SimpleNamespace(pp_size=1)
+            ):
+                self.assertEqual(cfg._apply_token_constraints(689300), want)
+            reason = vram_ledger.terms().reason
+            if expect_reason:
+                self.assertIn("--max-total-tokens 524,288" if limit == 524288 else "capped",
+                              reason or "")
+            else:
+                self.assertIsNone(reason)
+        vram_ledger.reset()
+
+    def test_a_reason_reaches_the_line_that_reports_the_remainder(self):
+        vram_ledger.reset()
+        vram_ledger.note_reason("--max-total-tokens 524,288 capped the pool")
+        self.assertIn("capped the pool", vram_ledger.terms().reason or "")
+        # The reason rides on the remainder line, and it is only printed once the remainder is
+        # big enough to need one.
+        text = "\n".join(
+            terms(reason=vram_ledger.terms().reason, free_after_pools_gb=5.1).lines()
+        )
+        self.assertIn("reason=--max-total-tokens 524,288 capped the pool", text)
+        vram_ledger.reset()
+
     def test_a_carve_out_the_window_allocates_is_added_not_compared(self):
         # The Mamba carve comes out of the KV budget and the same window allocates it, so
         # comparing the spend against the reduced budget invents an over-spend this boot did.

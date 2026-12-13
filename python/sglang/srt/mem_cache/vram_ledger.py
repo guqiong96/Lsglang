@@ -295,6 +295,14 @@ def reset() -> None:
     _TERMS = None
 
 
+def note_reason(reason: str) -> BootTerms:
+    """Say why the pools spent less than they were given. The account carries one string so
+    an unspent remainder is never a mystery a reader has to reproduce by hand."""
+    t = terms()
+    t.reason = reason if t.reason is None else f"{t.reason}; {reason}"
+    return t
+
+
 def record(**values) -> BootTerms:
     t = terms()
     for key, value in values.items():
