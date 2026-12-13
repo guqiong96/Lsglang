@@ -378,7 +378,9 @@ def audit_after_forward(room_bytes: int, inner: int, cover=()) -> bool:
         return True
     _ATTEMPTS[0] += 1
     peak = step_stream_peak_bytes()
-    if peak == 0 and _ATTEMPTS[0] < _MAX_ATTEMPTS:
+    # A site reporting its rows is the proof that a forward has carried streams and said so;
+    # promising only what a constructor knew would leave the forward's own streams unpriced.
+    if (peak == 0 or not _SEEN_ROWS) and _ATTEMPTS[0] < _MAX_ATTEMPTS:
         return False
     _AUDITED[0] = True
     if peak == 0:

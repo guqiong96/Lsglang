@@ -245,8 +245,9 @@ class StepStreamsTest(unittest.TestCase):
         self.assertIn("no forward promised", seen.output[0])
         self.assertTrue(step_streams.audit_after_forward(1, 1024))
 
-    def test_the_first_promise_is_enough_to_audit_once(self):
+    def test_a_promised_step_over_the_room_raises_once(self):
         step_streams.declare_step_stream_bytes("aux_hidden_pack", 20480)
+        step_streams.report_site_width("aux_hidden_pack", WIDTH)
         peak = step_streams.step_stream_peak_bytes()
         with self.assertRaises(ValueError):
             step_streams.audit_after_forward(peak - 1, 0)
@@ -393,6 +394,16 @@ class StepStreamsTest(unittest.TestCase):
         self.assertFalse(covered & {key[0] for key in groups if key[2] == "own"})
         self.assertFalse(covered & {key[0] for key in bigs})
         del pool
+
+    def test_the_audit_waits_for_a_site_to_report_the_rows_it_carried(self):
+        # A constructor-only promise is not the step's promise: the streams a forward declares
+        # for itself have to be in the list before the verdict is made.
+        step_streams.declare_step_stream_cap("qsa_prefill_logits", 128 << 20)
+        self.assertFalse(step_streams.audit_after_forward(1 << 33, 1024))
+        step_streams.report_site_width("mtp_draft_extend_hidden", 64)
+        with self.assertLogs(level="INFO") as seen:
+            self.assertTrue(step_streams.audit_after_forward(1 << 33, 1024))
+        self.assertIn("declared=", "\n".join(seen.output))
 
 
 if __name__ == "__main__":
