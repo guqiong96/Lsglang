@@ -237,6 +237,22 @@ class StepStreamsTest(unittest.TestCase):
         )
         del captures
 
+    def test_the_audit_waits_for_a_forward_that_promised_a_stream(self):
+        for _ in range(15):
+            self.assertFalse(step_streams.audit_after_forward(1 << 30, 1024))
+        with self.assertLogs(level="INFO") as seen:
+            self.assertTrue(step_streams.audit_after_forward(1 << 30, 1024))
+        self.assertIn("no forward promised", seen.output[0])
+        self.assertTrue(step_streams.audit_after_forward(1, 1024))
+
+    def test_the_first_promise_is_enough_to_audit_once(self):
+        step_streams.declare_step_stream_bytes("aux_hidden_pack", 20480)
+        peak = step_streams.step_stream_peak_bytes()
+        with self.assertRaises(ValueError):
+            step_streams.audit_after_forward(peak - 1, 0)
+        # Already audited: a later step cannot re-open the verdict the boot was made with.
+        step_streams.audit_after_forward(peak - 1, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

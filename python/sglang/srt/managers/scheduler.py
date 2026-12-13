@@ -370,7 +370,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracke
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
-from sglang.srt.model_executor.step_streams import audit_boot
+from sglang.srt.model_executor.step_streams import audit_after_forward
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdder
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
@@ -5680,12 +5680,12 @@ class Scheduler(
         )
 
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
-    def _audit_step_streams(self) -> None:
+    def _audit_step_streams(self) -> bool:
         """Price what one step promises against the room this boot leaves outside the pools."""
         room_gb = get_available_gpu_memory(
             self.device, get_device().gpu_id, empty_cache=False
         )
-        audit_boot(
+        return audit_after_forward(
             int(room_gb * (1 << 30)), int(get_schedule().chunked_prefill_size or 0)
         )
 
@@ -5698,10 +5698,9 @@ class Scheduler(
         launch = self._on_step_launch(batch)
 
         if not self._step_stream_audited:
-            # Once, and only once a forward has run: the streams a step carries price themselves
-            # from geometry inside the forward, so an earlier audit would promise nothing.
-            self._step_stream_audited = True
-            self._audit_step_streams()
+            # A step prices itself from geometry inside a forward, so an audit before one has run
+            # would promise nothing; the helper says when the audit has actually been made.
+            self._step_stream_audited = self._audit_step_streams()
 
         if self.forward_sleep_time is not None:
             logger.info(f"Scheduler.run_batch sleep {self.forward_sleep_time}s")

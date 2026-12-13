@@ -34,6 +34,12 @@ _COSTS: dict = {}
 # site -> the widest row count that site has seen the step's rows arrive at.
 _SEEN_ROWS: dict = {}
 
+# A step can only price itself from inside a forward, so the boot audit waits for a forward that
+# promised something; the attempts are capped so a boot that carries nothing says so and moves on.
+_MAX_ATTEMPTS = 16
+_ATTEMPTS = [0]
+_AUDITED = [False]
+
 
 def reset_step_streams() -> None:
     """Forget every declaration; the tests that need a clean engine ask for it."""
@@ -41,6 +47,8 @@ def reset_step_streams() -> None:
     _HELD_COSTS.clear()
     _COSTS.clear()
     _SEEN_ROWS.clear()
+    _ATTEMPTS[0] = 0
+    _AUDITED[0] = False
 
 
 def step_rows() -> int:
@@ -302,7 +310,32 @@ def audit_boot(room_bytes: int, inner: int, cover=()) -> None:
         logger.info("%s", line)
 
 
+def audit_after_forward(room_bytes: int, inner: int, cover=()) -> bool:
+    """Audit at the first forward that promised something; True once the audit is made.
+
+    A boot whose forwards carry no whole-step stream has to say so and move on, or the check
+    would wait forever for a promise that never comes.
+    """
+    if _AUDITED[0]:
+        return True
+    _ATTEMPTS[0] += 1
+    peak = step_stream_peak_bytes()
+    if peak == 0 and _ATTEMPTS[0] < _MAX_ATTEMPTS:
+        return False
+    _AUDITED[0] = True
+    if peak == 0:
+        logger.info(
+            "[step-streams] no forward promised a whole-width stream in %d steps: this boot's "
+            "room is priced by nothing but the pools",
+            _MAX_ATTEMPTS,
+        )
+        return True
+    audit_boot(room_bytes, inner, cover)
+    return True
+
+
 __all__ = [
+    "audit_after_forward",
     "audit_boot",
     "bytes_per_row",
     "census_over_inner",
