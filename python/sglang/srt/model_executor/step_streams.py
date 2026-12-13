@@ -39,6 +39,9 @@ _CAPS: dict = {}
 # site -> the widest row count that site has seen the step's rows arrive at.
 _SEEN_ROWS: dict = {}
 
+# CUDA-looking heap objects the census could not get an address for, by type name.
+_STAND_INS: dict = {}
+
 # A step can only price itself from inside a forward, so the boot audit waits for a forward that
 # promised something; the attempts are capped so a boot that carries nothing says so and moves on.
 _MAX_ATTEMPTS = 16
@@ -56,6 +59,7 @@ def reset_step_streams() -> None:
     _COSTS.clear()
     _CAPS.clear()
     _SEEN_ROWS.clear()
+    _STAND_INS.clear()
     _ATTEMPTS[0] = 0
     _AUDITED[0] = False
 
@@ -141,6 +145,22 @@ def _may_touch(value) -> bool:
     a gc walk reaches it; even isinstance() reads its __class__ and that raises ReferenceError.
     """
     return not isinstance(value, weakref.ProxyTypes)
+
+
+def _device_bytes(obj) -> Optional[tuple]:
+    """(address, storage address, bytes) for a tensor naming real device bytes, else None.
+
+    A tracer's stand-in answers is_cuda and a shape while its address is 0 or raises; asking is
+    the only test that covers every one of them, and the census reports the ones it skipped.
+    """
+    try:
+        storage = obj.untyped_storage()
+        address = obj.data_ptr()
+    except RuntimeError:
+        return None
+    if address == 0:
+        return None
+    return address, storage.data_ptr(), storage.nbytes()
 
 
 def stream_tensors(value, _depth: int = 0) -> list:
@@ -248,11 +268,16 @@ def census_over_inner(inner: int, promise_bytes: Optional[int], cover=()) -> tup
                 continue
             if not obj.is_cuda or obj.dim() < 2 or obj.element_size() < 2:
                 continue
-            if obj.data_ptr() in cover_ptrs:
+            addressed = _device_bytes(obj)
+            if addressed is None:
+                name = type(obj).__name__
+                _STAND_INS[name] = _STAND_INS.get(name, 0) + 1
                 continue
-            storage = obj.untyped_storage()
+            address, storage_ptr, block_bytes = addressed
+            if address in cover_ptrs:
+                continue
             shape = tuple(int(d) for d in obj.shape)
-            kind = "shared" if storage.data_ptr() in cover_storages else "own"
+            kind = "shared" if storage_ptr in cover_storages else "own"
             key = (shape, str(obj.dtype), kind)
             if int(shape[token_axis(shape)]) > int(inner):
                 # The block's own footprint: a band names fewer bytes than the stream it is cut
@@ -265,7 +290,7 @@ def census_over_inner(inner: int, promise_bytes: Optional[int], cover=()) -> tup
                     named = holders.setdefault(key, [])
                     if label not in named:
                         named.append(label)
-            if kind == "own" and promise_bytes and storage.nbytes() > int(promise_bytes):
+            if kind == "own" and promise_bytes and block_bytes > int(promise_bytes):
                 bigs[key] = bigs.get(key, 0) + 1
     return groups, holders, bigs
 
@@ -343,6 +368,11 @@ def report(inner: int, promise_bytes: Optional[int], cover=()) -> list[str]:
                 "[step-streams]   %s %s %s x%d" % (kind, "x".join(str(d) for d in shape),
                                                    dtype, count)
             )
+    if _STAND_INS:
+        lines.append(
+            "[step-streams] objects that look like CUDA tensors but name no bytes, skipped: %s"
+            % ", ".join(f"{name} x{n}" for name, n in sorted(_STAND_INS.items()))
+        )
     for site, (rows, rounds) in sorted(_SEEN_ROWS.items()):
         lines.append(
             "[step-streams]   site=%s rows=%d rounds=%d" % (site, rows, rounds)

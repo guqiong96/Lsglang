@@ -427,6 +427,35 @@ class StepStreamsTest(unittest.TestCase):
         self.assertIn(((WIDTH, 8), "torch.bfloat16", "own"), groups)
         del live, holder
 
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_traced_stand_in_names_no_device_bytes(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        live = _cuda((WIDTH, 8))
+        with FakeTensorMode():
+            traced = torch.zeros((WIDTH, 16), device="cuda")
+        with self.assertLogs(level="INFO") as seen:
+            step_streams.audit_boot(1 << 33, 1024)
+        text = "\n".join(seen.output)
+        self.assertIn("32768x8", text)
+        self.assertNotIn("32768x16", text)
+        self.assertIn("FakeTensor", text)
+        self.assertEqual(step_streams._STAND_INS.get("FakeTensor"), 1)
+        del live, traced
+
+    @unittest.skipUnless(HAS_CUDA, "needs a CUDA device")
+    def test_a_stand_in_that_refuses_its_address_is_named_not_swallowed(self):
+        class NoAddress(torch.Tensor):
+            def data_ptr(self, *args, **kwargs):
+                raise RuntimeError("Cannot access data pointer of Tensor")
+
+        refusing = _cuda((WIDTH, 8)).as_subclass(NoAddress)
+        with self.assertLogs(level="INFO") as seen:
+            step_streams.audit_boot(1 << 33, 1024)
+        self.assertIn("NoAddress", "\n".join(seen.output))
+        self.assertEqual(step_streams._STAND_INS.get("NoAddress"), 1)
+        del refusing
+
 
 if __name__ == "__main__":
     unittest.main()
