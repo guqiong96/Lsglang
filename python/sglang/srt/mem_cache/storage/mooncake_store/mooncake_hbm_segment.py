@@ -15,6 +15,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.vram_ledger import runtime_slack_gb
 from sglang.srt.runtime_context import get_memory
 
 logger = logging.getLogger(__name__)
@@ -59,7 +60,12 @@ def resolve_hbm_segment_bytes(
     --mem-fraction-static reserves; KV pools and weights are already resident."""
     if size == "auto":
         free_bytes, total_bytes = torch.cuda.mem_get_info(device)
-        size = free_bytes - int(total_bytes * (1 - mem_fraction_static))
+        # The slack term has one home (vram_ledger); here the base is the whole card.
+        gib = 1 << 30
+        slack_bytes = int(
+            runtime_slack_gb(total_bytes / gib, mem_fraction_static) * gib
+        )
+        size = free_bytes - slack_bytes
     return max(0, size) // SEGMENT_ALIGNMENT * SEGMENT_ALIGNMENT
 
 
