@@ -643,7 +643,11 @@ class TestGraphPoolBorrow(CustomTestCase):
             extend_input_logprob_token_ids_gpu=token_ids,
             token_ids_logprobs=None,
         )
-        processor = InputLogprobProcessor(vocab_size=vocab)
+        processor = InputLogprobProcessor(
+            vocab_size=vocab,
+            use_fp32_lm_head=False,
+            use_fp32_lm_head_output=False,
+        )
         processor.enable_fast_input_logprobs = False
         self.addCleanup(setattr, torch, "bmm", torch.bmm)
 
