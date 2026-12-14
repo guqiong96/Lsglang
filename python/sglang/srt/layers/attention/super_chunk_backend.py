@@ -66,6 +66,11 @@ _CHILD_REFUSALS = (
     ("llada_image_conditioning_text_lens_cpu", "llada image conditioning", None),
     ("multi_item_delimiter_indices", "multi-item delimiter rows", None),
     ("ragged_verify_layout", "ragged verify layout", None),
+    # A row window can only clamp these per-request ranges by intersecting them;
+    # neither the mm embed map nor the bidir block map is wired for that.
+    ("bidir_blocks", "bidirectional-prompt extend", None),
+    ("mm_inputs", "multimodal extend",
+     lambda fb: any(m is not None for m in (getattr(fb, "mm_inputs", None) or ()))),
     # A child zips this per-request list against its own lens, which only a
     # mid-request window can disagree about; a first-row window may not refuse.
     ("extend_logprob_start_lens_cpu", "prefill logprobs with a mid-request sub-chunk",
