@@ -72,6 +72,14 @@ def step_rows() -> int:
     return int(get_forward_token_width(get_schedule().chunked_prefill_size))
 
 
+def _published_step_rows() -> Optional[int]:
+    """`step_rows()`, or None where no server published a schedule and no step runs."""
+    try:
+        return step_rows()
+    except ValueError:
+        return None
+
+
 def bytes_per_row(stream) -> int:
     """What one token row of this stream costs, or 0 when it has no rows of its own.
 
@@ -220,11 +228,17 @@ def report_site_width(site: str, rows: int, rounds: int = 1) -> None:
     if seen is not None and rows <= seen[0]:
         return
     _SEEN_ROWS[site] = (rows, int(rounds))
-    width = step_rows()
+    width = _published_step_rows()
+    verdict = "no step"
+    if width is not None:
+        verdict = "tiled" if rows <= width else "WIDER THAN ONE FORWARD"
     logger.info(
-        "[step-streams] site=%s rows=%d forward_width=%d rounds=%d -> %s",
-        site, rows, width, int(rounds),
-        "tiled" if rows <= width else "WIDER THAN ONE FORWARD",
+        "[step-streams] site=%s rows=%d forward_width=%s rounds=%d -> %s",
+        site,
+        rows,
+        width,
+        int(rounds),
+        verdict,
     )
 
 
