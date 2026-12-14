@@ -569,6 +569,71 @@ def dsv41_index_page_size() -> int:
 DSV41_INDEX_PAGE_SIZE = dsv41_index_page_size()
 
 
+# fp4 index-K page row: 64 packed fp4 codes, one ue8m0 scale per 32 codes.
+INDEX_K_PAYLOAD_BYTES = 64
+INDEX_K_SCALE_BLOCK_CODES = 32
+INDEX_K_DIM = INDEX_K_PAYLOAD_BYTES * 2
+INDEX_K_SCALE_BYTES = INDEX_K_DIM // INDEX_K_SCALE_BLOCK_CODES
+# Live temporaries of one context row mid-dequant: the int64 page and column
+# indices, the payload's nibbles as table indices, and the fp32 values twice.
+INDEX_K_DEQUANT_ROW_BYTES = (
+    8 + INDEX_K_PAYLOAD_BYTES * (8 + 1 + 2) + INDEX_K_DIM * (8 + 4 + 4)
+)
+
+
+def index_k_columns(slots: torch.Tensor, page_size: int):
+    """Page rows and column ranges of ``slots`` in the fp4 index-K page layout
+    [page_size * 64 payload | page_size * 4 scale]: one addressing rule."""
+    page = (slots // page_size).unsqueeze(-1)
+    off = slots % page_size
+    payload = (off * INDEX_K_PAYLOAD_BYTES).unsqueeze(-1) + torch.arange(
+        INDEX_K_PAYLOAD_BYTES, device=slots.device
+    )
+    scale = (page_size * INDEX_K_PAYLOAD_BYTES + off * INDEX_K_SCALE_BYTES).unsqueeze(
+        -1
+    ) + torch.arange(INDEX_K_SCALE_BYTES, device=slots.device)
+    return page, payload, scale
+
+
+def index_k_dequant_tile_rows(rows: int, device: torch.device) -> int:
+    """Context rows to dequantize at once: all of them when the indexer's logits
+    budget covers the whole context, one budget's worth otherwise.
+
+    The dequantized context K is the other transient a prefill's indexer allocates
+    outside every pool that ``mem_fraction_static`` sizes, so it is priced by the
+    same rule as the indexer's logits tiles (mqa_logits_utils).
+    """
+    from sglang.srt.layers.attention.mqa_logits_utils import (
+        mqa_logits_budget_bytes,
+        mqa_logits_rows_per_chunk,
+        mqa_logits_static_budget_bytes,
+    )
+    from sglang.srt.model_executor.step_streams import declare_step_stream_cap
+
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if torch.cuda.is_current_stream_capturing():
+        # Capture cannot query free memory; its tile count is fixed with the shape.
+        budget = mqa_logits_static_budget_bytes(device_index=index)
+    else:
+        budget = mqa_logits_budget_bytes(device_index=index, allow_sync=True)
+    declare_step_stream_cap("index_k_dequant", budget)
+    tile = mqa_logits_rows_per_chunk(
+        num_rows=rows, row_bytes=INDEX_K_DEQUANT_ROW_BYTES, budget_bytes=budget
+    )
+    if tile is not None:
+        logger.debug(
+            "index-K dequant tiles %d context rows at %d bytes/row into %d-row "
+            "tiles (budget %d bytes)",
+            rows,
+            INDEX_K_DEQUANT_ROW_BYTES,
+            tile,
+            budget,
+        )
+        return tile
+    # An empty read has no tile to size, and a loop step of 0 rows is not a range.
+    return rows if rows > 0 else 1
+
+
 class DeepSeekV4IndexerPool(KVCache):
     quant_block_size = 128
     index_k_with_scale_buffer_dtype = torch.uint8
@@ -815,12 +880,7 @@ class DeepSeekV4IndexerPool(KVCache):
 
             return gather_fp4_index_k(buf, slots, page_size=self.page_size)
         slots = slots.to(torch.int64)
-        p = self.page_size
-        page, off = (slots // p).unsqueeze(-1), slots % p
-        payload_cols = (off * 64).unsqueeze(-1) + torch.arange(64, device=buf.device)
-        scale_cols = (p * 64 + off * 4).unsqueeze(-1) + torch.arange(
-            4, device=buf.device
-        )
+        page, payload_cols, scale_cols = index_k_columns(slots, self.page_size)
         payload = buf[page, payload_cols].view(torch.int8)  # [n, 64]
         scales = buf[page, scale_cols].contiguous().view(torch.int32).squeeze(-1)
         return payload, scales
@@ -836,21 +896,26 @@ class DeepSeekV4IndexerPool(KVCache):
         if slots is None:
             slots = torch.arange(self.size, device=buf.device)
         slots = slots.to(torch.int64)
-        # Page layout: see get_index_k_fp4.
-        p = self.page_size
-        page, off = (slots // p).unsqueeze(-1), slots % p
-        payload_cols = (off * 64).unsqueeze(-1) + torch.arange(64, device=buf.device)
-        scale_cols = (p * 64 + off * 4).unsqueeze(-1) + torch.arange(
-            4, device=buf.device
-        )
-        u = buf[page, payload_cols].view(torch.uint8)  # [n, 64]
-        codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)  # [n, 64, 2]
-        vals = DSV4_DEQUANT_FP4_TABLE.to(buf.device)[codes.long()].flatten(
-            1
-        )  # [n, 128]
-        exps = buf[page, scale_cols].to(torch.int32) & 0xFF  # [n, 4]
-        scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
-        return (vals * scales).to(torch.bfloat16)
+        rows = slots.numel()
+        out = torch.empty((rows, INDEX_K_DIM), dtype=torch.bfloat16, device=buf.device)
+        table = DSV4_DEQUANT_FP4_TABLE.to(buf.device)
+        # A whole context costs ~10x its output in wide temporaries, the allocation
+        # a long prefill dies on; the indexer's logits budget bounds a tile of it.
+        tile_rows = index_k_dequant_tile_rows(rows, buf.device)
+        for start in range(0, rows, tile_rows):
+            part = slots[start : start + tile_rows]
+            # Page layout: see index_k_columns.
+            page, payload_cols, scale_cols = index_k_columns(part, self.page_size)
+            u = buf[page, payload_cols].view(torch.uint8)  # [c, 64]
+            codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)  # [c, 64, 2]
+            vals = table[codes.long()].flatten(1)  # [c, 128] fp32
+            exps = buf[page, scale_cols].to(torch.int32) & 0xFF  # [c, 4]
+            scales = torch.exp2(exps.float() - 127)
+            out[start : start + part.numel()] = (
+                vals.view(-1, INDEX_K_SCALE_BYTES, INDEX_K_SCALE_BLOCK_CODES)
+                * scales.unsqueeze(-1)
+            ).flatten(1)
+        return out
 
 
 class _CompressedPoolConfig(NamedTuple):
