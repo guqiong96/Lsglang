@@ -2,10 +2,12 @@
 """Numerical parity, determinism, and CUDA graph tests for SM120 HC mix."""
 
 import sys
+import tempfile
 
 import pytest
 import torch
 import torch.nn.functional as F
+from transformers import LlamaConfig
 
 from sglang.kernels.ops.gemm.hc_mix_sm120 import (
     can_use_hc_mix_sm120,
@@ -13,6 +15,8 @@ from sglang.kernels.ops.gemm.hc_mix_sm120 import (
     hc_norm_mix_sm120,
 )
 from sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm import grouped_gemma_rmsnorm
+from sglang.srt.runtime_context import SpawnRanks, create_context, use_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
@@ -22,6 +26,35 @@ pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)),
     reason="SM120 required",
 )
+
+
+@pytest.fixture(autouse=True)
+def _published_runtime_context():
+    # A mix() the SM120 kernel declines falls through to the super-chunk row
+    # block, which reads the chunk size where it is decided.
+    with tempfile.TemporaryDirectory() as directory:
+        LlamaConfig(
+            hidden_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            intermediate_size=16,
+            vocab_size=32,
+            architectures=["LlamaForCausalLM"],
+        ).save_pretrained(directory)
+        context = create_context(
+            ServerArgs(
+                model_path=directory,
+                device="cpu",
+                dtype="float32",
+                skip_tokenizer_init=True,
+                disable_cuda_graph=True,
+            ),
+            role="test",
+            ranks=SpawnRanks(world_rank=0, gpu_id=None),
+        )
+    with use_context(context):
+        yield
 
 
 def _reference_mix(

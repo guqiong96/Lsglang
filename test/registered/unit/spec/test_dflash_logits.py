@@ -8,6 +8,7 @@ from unittest.mock import patch
 import msgspec
 import pytest
 import torch
+from transformers import LlamaConfig
 
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,

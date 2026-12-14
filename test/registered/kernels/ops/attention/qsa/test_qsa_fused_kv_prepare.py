@@ -130,6 +130,7 @@ def test_qsa_pool_routes_to_fused_prepare(monkeypatch, width):
     storage.quant_method = UnquantizedKVCacheMethod()
     storage.dtype = torch.bfloat16
     pool = QSATokenToKVPool.__new__(QSATokenToKVPool)
+    pool.kv_offload = None  # set unconditionally by the real __init__
     pool.full_kv_pool = storage
     cache = torch.zeros(64, 2, 256, device="cuda", dtype=torch.bfloat16)
     pool.get_key_buffer = lambda layer_id: cache
@@ -429,6 +430,7 @@ def test_fused_pool_eligibility(dtype, quantized, wrapped):
     pool = storage
     if wrapped:
         pool = QSATokenToKVPool.__new__(QSATokenToKVPool)
+        pool.kv_offload = None  # set unconditionally by the real __init__
         pool.full_kv_pool = storage
     backend = QwenSparseAttnBackend(SimpleNamespace(token_to_kv_pool=routed(pool)))
     assert backend._fused_kv_pool_eligible == (not quantized and dtype != torch.float16)
@@ -462,6 +464,7 @@ def test_defer_expansion_metadata(mode_name, ratio, budget, monkeypatch):
     storage.dtype = torch.bfloat16
     storage.quant_method = UnquantizedKVCacheMethod()
     pool = QSATokenToKVPool.__new__(QSATokenToKVPool)
+    pool.kv_offload = None  # set unconditionally by the real __init__
     pool.full_kv_pool = storage
     pool.qsa_compress_ratio = ratio
     pool.qsa_ring_size = qsa_pending_ring_size(ratio, 2)
