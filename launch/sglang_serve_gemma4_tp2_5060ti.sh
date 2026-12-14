@@ -18,9 +18,6 @@ fi
 # Gemma-4-26B-A4B-NVFP4 · 2× RTX 5060 Ti (SM120), TP2, plain decode (no
 # speculation), resident 0-1 + pool. 30 layers x 128 experts, top_k 8, moe_inter 704.
 
-# Same resource numbers as sglang_serve_qwen36_mtp_tp2_5060ti.sh; three of its flags are
-# not available to this checkpoint.
-
 # No speculative flags: the checkpoint carries no mtp/nextn tensors, and NEXTN with
 # draft = target builds a second copy of the model in this process.
 
