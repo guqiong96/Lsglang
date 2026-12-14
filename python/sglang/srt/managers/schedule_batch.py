@@ -2106,7 +2106,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     @staticmethod
     def swa_chunk_reclaim_frontier(
-        req: Req, pre_len: int, enable_overlap: bool
+        req: Req, pre_len: int, runs_ahead_of_forwards: bool
     ) -> Optional[int]:
         """How far a chunked-prefill pass may reclaim SWA, or None for "not now".
 
@@ -2119,7 +2119,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         frontier.  Both callers stay on the safe side of that because
         ``evict_sliding_windows`` never goes below ``swa_dead_lo``.
         """
-        if not enable_overlap:
+        if not runs_ahead_of_forwards:
             return pre_len
         # The second extend batch is scheduling while the first still runs.
         if req.extend_batch_idx < 2:
@@ -2213,7 +2213,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     # -- not max_total_tokens or context_len -- the longest
                     # prompt a server could serve at all.
                     pre_len = self.swa_chunk_reclaim_frontier(
-                        req, self.prefix_lens[idx], self.enable_overlap
+                        req, self.prefix_lens[idx], get_schedule().runs_ahead_of_forwards
                     )
                     if pre_len is not None:
                         self._evict_swa(req, pre_len)

@@ -4955,7 +4955,7 @@ class Scheduler(
         if not self.tree_cache.supports_swa():
             return
         pre_len = ScheduleBatch.swa_chunk_reclaim_frontier(
-            req, req.prefix_len, self.enable_overlap
+            req, req.prefix_len, get_schedule().runs_ahead_of_forwards
         )
         if pre_len is None:
             return

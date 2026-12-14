@@ -9,7 +9,12 @@ from transformers import LlamaConfig
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import SpawnRanks, create_context, use_context
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    create_context,
+    get_context,
+    use_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -61,6 +66,13 @@ class _ContextCase(CustomTestCase):
         scope.__enter__()
         self.addCleanup(scope.__exit__, None, None, None)
 
+    def _use_overlap(self, overlap: bool) -> None:
+        self.enterContext(
+            get_context().override_server_args(
+                disable_overlap_schedule=not overlap, chunked_prefill_size=CHUNK
+            )
+        )
+
 
 class TestSwaChunkReclaimFrontier(_ContextCase):
     def test_without_overlap_the_committed_prefix_is_the_frontier(self):
@@ -106,7 +118,7 @@ class TestChunkedReqPreBudgetReclaim(_ContextCase):
             free_group_begin=lambda: groups.append("begin"),
             free_group_end=lambda: groups.append("end"),
         )
-        scheduler.enable_overlap = overlap
+        self._use_overlap(overlap)
         return scheduler, calls, groups
 
     def test_a_continuing_chunk_reclaims_to_the_frontier(self):
@@ -152,7 +164,7 @@ class TestExtendReclaimNeedsNoFlag(_ContextCase):
         req = _req(extend_batch_idx, prefix_len=prefix_len)
         batch.reqs = [req]
         batch.prefix_lens = [prefix_len]
-        batch.enable_overlap = overlap
+        self._use_overlap(overlap)
         batch.forward_iter = 0
         calls = []
         batch._evict_swa = lambda req, pre_len, *, eviction_interval=1: calls.append(
