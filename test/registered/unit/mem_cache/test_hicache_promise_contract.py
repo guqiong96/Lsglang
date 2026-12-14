@@ -46,7 +46,10 @@ test_dir = Path(__file__).resolve().parent
 sys.path.insert(0, str(test_dir))
 
 from sglang.srt.managers.req import Req, ReqKvInfo  # noqa: E402
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder  # noqa: E402
+from sglang.srt.managers.scheduler_components.prefill_admission import (  # noqa: E402
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (  # noqa: E402
     CacheRequestHandle,
     EvictParams,
@@ -100,6 +103,7 @@ class TestHiCacheLoadBackPromise(_UnifiedHiCacheCase):
         match = self._match(tokens)
         req = mock.MagicMock(spec=Req)
         req.rid = "promise-probe"
+        req.session = None  # an instance attribute, so invisible to spec=Req
         req.extra_key = None
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = 0
