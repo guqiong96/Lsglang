@@ -56,6 +56,18 @@ def _published_mem_fraction_static() -> Optional[float]:
         return None
 
 
+def _published_deterministic_inference() -> bool:
+    """`enable_deterministic_inference`, or False when no server published a config.
+
+    `get_exec()` refuses before the exec namespace exists, which is the normal state
+    of a process that runs no server; such a process has claimed no flags either.
+    """
+    try:
+        return bool(get_exec().deterministic.enable_deterministic_inference)
+    except ValueError:
+        return False
+
+
 def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
     """Budget from configuration alone (no device query); safe during graph capture."""
     total_mem = get_device_module().get_device_properties(device_index).total_memory
@@ -81,11 +93,7 @@ def mqa_logits_budget_bytes(*, device_index: int, allow_sync: bool) -> int:
     from run to run, so a budget capped by it would change how the indexers
     split the logits into row chunks, and with it the result."""
     budget = mqa_logits_static_budget_bytes(device_index=device_index)
-    if (
-        allow_sync
-        and not is_xpu()
-        and not get_exec().deterministic.enable_deterministic_inference
-    ):
+    if allow_sync and not is_xpu() and not _published_deterministic_inference():
         free_mem, _ = torch.cuda.mem_get_info(device_index)
         budget = min(int(free_mem * mqa_logits_free_mem_fraction()), budget)
     if is_hip():

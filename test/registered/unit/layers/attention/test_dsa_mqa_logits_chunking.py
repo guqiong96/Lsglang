@@ -136,6 +136,34 @@ def test_deterministic_inference_budget_ignores_free_memory():
     assert budget == _budget(deterministic=False, free_bytes=64 * 2**30)[0]
 
 
+def test_the_budget_prices_itself_without_a_published_config():
+    """A process that runs no server publishes no config namespace, and a tile of
+    logits is still the largest transient of its indexer: the reads that a server
+    answers from config answer "not claimed" here, and free memory still caps it."""
+
+    def refuse():
+        raise ValueError("config namespace 'exec' not published")
+
+    total = 192 * 2**30
+    device_module = types.SimpleNamespace(
+        get_device_properties=lambda index: types.SimpleNamespace(total_memory=total)
+    )
+    mem_get_info = mock.Mock(return_value=(2**30, total))
+    with (
+        mock.patch.object(mqa_logits_utils, "get_device_module", lambda: device_module),
+        mock.patch.object(mqa_logits_utils, "get_schedule", refuse),
+        mock.patch.object(mqa_logits_utils, "get_exec", refuse),
+        mock.patch.object(mqa_logits_utils, "is_xpu", lambda: False),
+        mock.patch.object(mqa_logits_utils, "is_hip", lambda: False),
+        mock.patch.object(torch.cuda, "mem_get_info", mem_get_info),
+    ):
+        budget = mqa_logits_utils.mqa_logits_budget_bytes(
+            device_index=0, allow_sync=True
+        )
+    assert mem_get_info.called
+    assert budget == int(2**30 * mqa_logits_utils.mqa_logits_free_mem_fraction())
+
+
 if __name__ == "__main__":
     import sys
 

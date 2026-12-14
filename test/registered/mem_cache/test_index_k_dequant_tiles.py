@@ -5,7 +5,6 @@ the allocation a long prefill dies on. It is bounded by the indexer's logits bud
 """
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -98,17 +97,6 @@ def _independent_decode(buffer: torch.Tensor, rows: int) -> torch.Tensor:
     return (vals * scales).to(torch.bfloat16)
 
 
-def _no_determinism_check():
-    """The free-memory cap asks the exec bag; this process publishes no config."""
-    return patch.object(
-        mqa_logits_utils,
-        "get_exec",
-        return_value=SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=False)
-        ),
-    )
-
-
 class TestIndexKDequantTiles(CustomTestCase):
     def setUp(self):
         step_streams.reset_step_streams()
@@ -117,8 +105,7 @@ class TestIndexKDequantTiles(CustomTestCase):
         # Scale exponents stay in the normal range so fp32 and fp64 agree on the
         # exact product before it is rounded to bf16.
         buffer = _buffer(4096, seed=7, scale_lo=100, scale_hi=156)
-        with _no_determinism_check():
-            got = _Pool(buffer).dequant(torch.arange(4096, device="cuda"))
+        got = _Pool(buffer).dequant(torch.arange(4096, device="cuda"))
         self.assertTrue(torch.equal(got, _independent_decode(buffer, 4096)))
 
     def test_matches_untiled_decode_at_every_tile_count(self):
@@ -133,16 +120,15 @@ class TestIndexKDequantTiles(CustomTestCase):
                         if rows % 2
                         else torch.arange(rows, device="cuda")
                     )
-                    with _no_determinism_check():
-                        if budget is None:
+                    if budget is None:
+                        got = _Pool(buffer).dequant(slots)
+                    else:
+                        with patch.object(
+                            mqa_logits_utils,
+                            "mqa_logits_budget_bytes",
+                            return_value=budget,
+                        ):
                             got = _Pool(buffer).dequant(slots)
-                        else:
-                            with patch.object(
-                                mqa_logits_utils,
-                                "mqa_logits_budget_bytes",
-                                return_value=budget,
-                            ):
-                                got = _Pool(buffer).dequant(slots)
                     self.assertTrue(torch.equal(got, _untiled(buffer, slots)))
                     del buffer, slots, got
                     torch.cuda.empty_cache()
@@ -151,10 +137,9 @@ class TestIndexKDequantTiles(CustomTestCase):
         # The must-fail side of both equality tests: a gather index that ignored
         # `slots` would still pass them.
         buffer = _buffer(4096, seed=21, scale_lo=1, scale_hi=255)
-        with _no_determinism_check():
-            pool = _Pool(buffer)
-            in_order = pool.dequant(torch.arange(4096, device="cuda"))
-            shuffled = pool.dequant(torch.randperm(4096, device="cuda"))
+        pool = _Pool(buffer)
+        in_order = pool.dequant(torch.arange(4096, device="cuda"))
+        shuffled = pool.dequant(torch.randperm(4096, device="cuda"))
         self.assertFalse(torch.equal(in_order, shuffled))
 
     def test_tile_rows_follow_the_logits_budget(self):
@@ -176,8 +161,7 @@ class TestIndexKDequantTiles(CustomTestCase):
         # A request with nothing visible asks for zero rows; sizing a tile of zero
         # rows would be a loop step of zero.
         buffer = _buffer(256, seed=5, scale_lo=1, scale_hi=255)
-        with _no_determinism_check():
-            out = _Pool(buffer).dequant(torch.arange(0, device="cuda"))
+        out = _Pool(buffer).dequant(torch.arange(0, device="cuda"))
         self.assertEqual(out.shape, (0, pool_module.INDEX_K_DIM))
         with patch.object(
             mqa_logits_utils, "mqa_logits_budget_bytes", return_value=1 << 20
@@ -190,11 +174,8 @@ class TestIndexKDequantTiles(CustomTestCase):
         slots = torch.arange(rows, device="cuda")
 
         def peak_with(forced):
-            with (
-                patch.object(
-                    mqa_logits_utils, "mqa_logits_budget_bytes", return_value=forced
-                ),
-                _no_determinism_check(),
+            with patch.object(
+                mqa_logits_utils, "mqa_logits_budget_bytes", return_value=forced
             ):
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
