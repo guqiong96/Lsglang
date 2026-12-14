@@ -605,9 +605,14 @@ def fused_moe_kernel(
             b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
             if b_scale.dtype == tl.uint8:
                 b_scale = ue8m0_to_fp32(b_scale)
-            accumulator += tl.dot(a, e4m3fn_u8_to_f32(b).to(compute_type)) * b_scale[
-                None, :
-            ]
+            # Same rank rule as the w8a8 branch below: a tile no wider than one
+            # scale group loaded a single scale, so it is a scalar, not a row.
+            if BLOCK_SIZE_N > group_n:
+                accumulator += (
+                    tl.dot(a, e4m3fn_u8_to_f32(b).to(compute_type)) * b_scale[None, :]
+                )
+            else:
+                accumulator += tl.dot(a, e4m3fn_u8_to_f32(b).to(compute_type)) * b_scale
         elif use_fp8_w8a8 or use_int8_w8a8:
             if group_k > 0 and group_n > 0:
                 offs_ks = k_start // group_k
