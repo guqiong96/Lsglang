@@ -266,11 +266,7 @@ def _cuda_host_register(
         alignment_bytes if registration_granularity_bytes is not None else 64 << 20
     )
     # A single cudaHostRegister call above ~2 GiB returns EINVAL on the 595.x
-    # driver (dmesg: "Cannot map memory with base addr ... and size of ...
-    # pages"), and the default chunk limit is far above that, so the legacy
-    # single-call path could never pin a multi-GiB host pool.  Consecutive
-    # chunks stay byte-contiguous, so a transfer spanning a boundary is still
-    # entirely pinned.
+    # driver, so pools pin in <=1 GiB page-aligned chunks; copies must not span them.
     pin_one_call_max = 1 << 30
     if chunk_bytes > pin_one_call_max:
         if registration_granularity_bytes:
