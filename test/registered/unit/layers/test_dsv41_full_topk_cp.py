@@ -35,7 +35,18 @@ class TestDSV41FullTopKCP(CustomTestCase):
                 selector=TopKSelector(DSATopKBackend.SGL_KERNEL),
             )
 
-    def _inputs(self, req, pos, counts, ratio, *, explicit=False, device_counts=True):
+    def _inputs(
+        self,
+        req,
+        pos,
+        counts,
+        ratio,
+        *,
+        explicit=False,
+        device_counts=True,
+        req_pool_indices=(5, 2, 7),
+        seq_lens_cpu=(20, 0, 20),
+    ):
         rows = pos.numel()
         indexer = SimpleNamespace(
             index_topk=3,
@@ -43,13 +54,13 @@ class TestDSV41FullTopKCP(CustomTestCase):
             head_weights=lambda x: x.new_ones((x.shape[0], 1)),
             scores=lambda q, k, weights: q[:, 0, 0, None] * k[None, :, 0],
         )
-        req_pool_indices = torch.tensor([5, 2, 7])
-        seq_lens_cpu = [20, 0, 20]
+        req_pool_indices = torch.tensor(list(req_pool_indices))
+        seq_lens_cpu = list(seq_lens_cpu)
         return PrefillInputs(
             indexer=indexer,
             layer_id=0,
             compress_ratio=ratio,
-            freqs_cis=torch.zeros(64, 1),
+            freqs_cis=torch.zeros(max(int(pos.max()) + 1 if rows else 0, 64), 1),
             x=torch.ones(rows, 1),
             q_lora=torch.ones(rows, 1),
             positions=pos,
@@ -123,6 +134,25 @@ class TestDSV41FullTopKCP(CustomTestCase):
         req = torch.tensor([7, 5, 7])
         pos = torch.tensor([12, 8, 14])
         self._check(self._inputs(req, pos, [1, 0, 2], 2, explicit=True), req)
+
+    def test_long_context_reads_an_aligned_row_count(self):
+        # The K read is the context-sized allocation of a prefill indexer, so the
+        # GEMM's aligned width is asked for directly, not padded after the read.
+        self.req_to_token = torch.arange(1088).view(1, 1088) * 2
+        reads = []
+
+        def dequant(layer, slots):
+            reads.append(slots.shape[0])
+            return slots.float()[:, None]
+
+        self.pool.get_low_ratio_index_k_dequant = dequant
+        req = torch.tensor([0, 0, 0])
+        pos = torch.tensor([1082, 1083, 1084])
+        inputs = self._inputs(
+            req, pos, [3], 1, req_pool_indices=[0], seq_lens_cpu=[1085]
+        )
+        self._check(inputs, req)
+        self.assertEqual(reads, [1088])
 
 
 if __name__ == "__main__":

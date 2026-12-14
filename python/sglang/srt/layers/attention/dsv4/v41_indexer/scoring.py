@@ -492,14 +492,12 @@ def prefill_requests(
             continue
         j = torch.arange(lc, device=pos.device)
         slots = inputs.k_slots[k_starts[r] : k_starts[r] + lc]
+        # Keep the GEMM's output columns aligned by padding the slot list: the scores
+        # slice back to lc, so the read stays one allocation and no pad is selected.
+        if lc >= 1024 and lc % 64:
+            slots = torch.cat([slots, slots[:1].expand((lc + 63) // 64 * 64 - lc)])
         # Dequantize only this request's visible K rows; the table is pool-sized.
         index_k = pool.get_low_ratio_index_k_dequant(inputs.layer_id, slots)
-        # Keep BF16 GEMM output rows aligned for Hopper tensor-core kernels.
-        # Pad K once per request; padded positions never enter selection.
-        if index_k.is_cuda and index_k.dtype == torch.bfloat16 and lc >= 1024:
-            score_width = (lc + 63) // 64 * 64
-            if score_width != lc:
-                index_k = torch.nn.functional.pad(index_k, (0, 0, 0, score_width - lc))
         request = RequestScores(
             lc=lc, k=min(topk, lc), columns=j, tok=tok, lens=lens, slots=slots
         )
