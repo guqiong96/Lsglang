@@ -41,7 +41,7 @@ def _fp8_e4m3_to_f16(b):
     return (sign * val).to(tl.float16)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len", "seq_len_kv", "stride_logits_s"])
 def _fp8_mqa_logits_kernel(
     Q_ptr,
     KV_ptr,
@@ -61,7 +61,7 @@ def _fp8_mqa_logits_kernel(
     stride_kv_d: tl.constexpr,
     stride_w_s: tl.constexpr,
     stride_w_h: tl.constexpr,
-    stride_logits_s: tl.constexpr,
+    stride_logits_s,
     stride_logits_k: tl.constexpr,
     BLOCK_KV: tl.constexpr,
 ):
