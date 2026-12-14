@@ -188,7 +188,7 @@ def _PLE_NGRAM_SHARD_KEY(name: str) -> bool:
 
 
 def _ple_table_fingerprint(emb) -> "str":
-    from sglang.srt.models.qwen4_exp_ple_table import (
+    from sglang.srt.layers.ple_host_table import (
         ple_backend,
         ple_table_fingerprint,
     )
@@ -1397,7 +1397,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # The resident-set trimmer for a file-backed table is built below, once for
         # every non-NPU route. The nvme backend needs none of that: it purges the
         # loader mapping once instead of trimming it as faults creep.
-        from sglang.srt.models.qwen4_exp_ple_table import make_ple_nvme_reader
+        from sglang.srt.layers.ple_host_table import make_ple_nvme_reader
         self._nvme_reader = make_ple_nvme_reader(host_table)
         self._nvme = self._nvme_reader is not None
         self._nvme_purged = False
@@ -3839,7 +3839,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     ov_start = max(shard_start, tp_start)
                     ov_end = min(shard_end, tp_end)
                     if reader is not None and ov_start < ov_end:
-                        from sglang.srt.models.qwen4_exp_ple_table import (
+                        from sglang.srt.layers.ple_host_table import (
                             ple_nvme_matches_checkpoint,
                         )
                         skip = ple_nvme_matches_checkpoint(
@@ -3905,7 +3905,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             from sglang.srt.model_loader.weight_utils import (
                 add_weight_skip_predicate,
             )
-            from sglang.srt.models.qwen4_exp_ple_table import ple_table_is_ready
+            from sglang.srt.layers.ple_host_table import ple_table_is_ready
 
             ple_ready = all(
                 ple_table_is_ready(emb.weight, _ple_table_fingerprint(emb))
@@ -4109,7 +4109,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         # This run built (or verified) every derived table from the checkpoint:
         # record it so the next boot can skip the read entirely.
         if ple_build_marker and not ple_reuse_skipped:
-            from sglang.srt.models.qwen4_exp_ple_table import ple_table_mark_ready
+            from sglang.srt.layers.ple_host_table import ple_table_mark_ready
 
             for emb in ple_host_embeddings:
                 ple_table_mark_ready(emb.weight, _ple_table_fingerprint(emb))

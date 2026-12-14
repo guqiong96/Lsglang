@@ -22,7 +22,7 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.models.qwen4_exp_ple_table import (
+from sglang.srt.layers.ple_host_table import (
     PleFilePrefetcher,
     PleFileRssTrimmer,
     _mapping_rss_bytes,
