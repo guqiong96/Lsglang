@@ -5777,7 +5777,9 @@ class DeepseekSparseAttnBackend(
     def _dense_prefill_batch(self, forward_batch):
         """The batch the dense-vs-sparse decision is sized on: the whole
         forward, never the sub-chunk view a super-chunk child runs with."""
-        batch = forward_batch  # CONTROL
+        batch = super_chunk_parent_batch(forward_batch)
+        if batch is None:
+            batch = forward_batch
         assert batch.seq_lens_cpu is not None
         return batch
 

@@ -76,7 +76,11 @@ class _FakeBatch:
         self.out_cache_loc = torch.arange(total, dtype=torch.int64)
         self.out_cache_loc_virtual = None
         self.out_cache_loc_dsv4 = None
+        self.iteration_ids = None
+        self.iteration_cols = None
+        self.mrope_positions = None
         self.req_pool_indices = torch.arange(len(self.extend_seq_lens_cpu)) + 100
+        self.req_pool_indices_cpu = None
         self.extend_seq_lens = torch.tensor(
             self.extend_seq_lens_cpu, dtype=torch.int32
         )
