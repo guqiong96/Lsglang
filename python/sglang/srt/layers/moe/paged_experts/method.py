@@ -477,8 +477,9 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
         requested if requested is not None else _router_top_k(layer), num_experts
     )
     if requested is not None and check_cuda_graph_backend(Phase.DECODE, Backend.FULL):
-        # NEXTN target verify and draft extend capture a full chain per request; the
-        # device executor decides on routed entries, even ones choosing one expert.
+        # NEXTN target verify and draft extend capture a full chain per request.
+        # The decision to use the device executor is based on routed entries,
+        # even when multiple entries would ultimately select the same expert.
         spec = get_spec()
         width = spec.speculative_num_draft_tokens if spec.speculative_algorithm else 1
         entries = _router_top_k(layer) * width

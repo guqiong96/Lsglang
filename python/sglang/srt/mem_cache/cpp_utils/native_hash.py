@@ -2,7 +2,7 @@ import os
 import platform
 import sys
 from array import array
-from functools import lru_cache
+from functools import lru_cache, singledispatch
 from typing import Any, Optional
 
 
@@ -67,7 +67,8 @@ def _load_native_hash_module() -> Any:
         extra_cflags += [f"-I{d}" for d in inc_dirs]
         extra_ldflags = [f"-L{d}" for d in lib_dirs] + ["-lcrypto"]
         return load_extension_with_recovery(
-            name="hicache_hash_cpp",
+            # the media-aware ABI must not load the token-only binary from a shared cache
+            name="hicache_hash_cpp_v2",
             sources=[f"{abs_path}/hash_binding.cpp"],
             extra_cflags=extra_cflags,
             extra_ldflags=extra_ldflags,
@@ -119,10 +120,19 @@ def _native_hash_input(token_ids: Any) -> tuple[array, int, int, bool]:
     return array("q", raw[:logical_len]), logical_len, 1, is_bigram
 
 
+@singledispatch
 def get_native_hash(
     token_ids: Any, prior_digest: Optional[bytes], page_size: Optional[int] = None
 ) -> str | list[str]:
     raw, logical_len, unit_width, is_bigram = _native_hash_input(token_ids)
     return _load_native_hash_module().get_hash(
         raw, logical_len, unit_width, is_bigram, prior_digest, page_size
+    )
+
+
+def get_native_media_hash(
+    raw, logical_len, is_bigram, boundaries, prior_digest, page_size
+):
+    return _load_native_hash_module().get_media_hash(
+        raw, logical_len, is_bigram, boundaries, prior_digest, page_size
     )

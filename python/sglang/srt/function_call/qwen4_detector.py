@@ -40,8 +40,11 @@ logger = logging.getLogger(__name__)
 TOOL_CALL_OPEN = "<tool_call>"
 TOOL_CALL_CLOSE = "</tool_call>"
 
-# The checkpoint's own grammar (encoding_qwen4.py): a marker counts only on its own
-# line, so it stays part of a parameter value. A scanner, not its cubic regex.
+# The call grammar is the one the Qwen4 checkpoint ships in encoding_qwen4.py /
+# qwen4_detector.py: markers count only on their own line, so the same markers
+# inside a parameter value stay part of the value. It is read by a scanner
+# rather than the checkpoint's regex, which backtracks cubically on repeated
+# unclosed function lines.
 _FUNCTION_HEADERS = ("\n<function=", "\r\n<function=")
 _MAX_HEADER_LEN = max(len(header) for header in _FUNCTION_HEADERS)
 _CALL_END_RE = re.compile(rf"</function>\r?\n{re.escape(TOOL_CALL_CLOSE)}")
@@ -169,10 +172,6 @@ def _schema_types(
     constraints = [types for types in constraints if types is not None]
     if constraints:
         return frozenset.intersection(*constraints)
-    if "properties" in schema:
-        return frozenset({"object"})
-    if "items" in schema:
-        return frozenset({"array"})
     return None
 
 
@@ -1049,8 +1048,9 @@ class Qwen4Detector(BaseFormatDetector):
         return False
 
     def parses_required_natively(self) -> bool:
-        # A required call is in this format; the JSON a json_schema constraint
-        # forces is not what the model was trained to emit for a call.
+        # A required call is in the same format and read by this detector; the
+        # JSON a json_schema constraint forces is not what the model was
+        # trained to emit for a call.
         return True
 
     def structure_info(self) -> _GetInfoFunc:

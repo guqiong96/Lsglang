@@ -574,7 +574,7 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_retiree_lifecycle",
     "elastic_ep_reuse_cuda_graph",
     "enable_dsa_fp4_indexer",
-    "kda_dwdp_size",
+    "dense_dwdp_size",
     "weight_cache_transport",
     "uniboost_gamma",
     "enable_uniboost_gamma_ada",
@@ -588,10 +588,6 @@ POSITIONAL_FIELD_ORDER = (
     "cuda_graph_persistence_config",
     "enable_hi_engram",
     "hi_engram_config",
-    "shortest_prefill_boundary_halving_chunks",
-    "shortest_prefill_boundary_decay_start_chunks",
-    "shortest_prefill_budget_min_ratio",
-    "shortest_prefill_budget_doubling_chunks",
     "inkling2_loop_num_passes",
     "inkling2_loop_share_cache",
     "inkling2_tool_call_author_name_mode",
@@ -600,14 +596,26 @@ POSITIONAL_FIELD_ORDER = (
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
     "speculative_dfly_block_size",
+    "prefill_delayer_mode",
+    "prefill_delayer_fill_ratio",
+    "prefill_delayer_stall_ticks",
+    "prefill_delayer_ttft_ticks",
+    "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
     "enable_qsa_kv_offload",
     "qsa_kv_offload_host_size",
     "qsa_kv_offload_hot_blocks",
     "qsa_kv_offload_draft",
-    # Added by 92f07891678 without a slot here, so collect_input_fields appended
-    # it after every listed field; stating it at the end keeps that slot instead
-    # of moving it to its declaration position and shifting the rest.
+    "allowed_local_media_paths",
+    "disaggregation_decode_radix_cache_prompt_only",
+    "checkpoint_prepare_on_startup",
+    "lm_head_vp_size",
+    "enable_flashindexer",
+    "training_free_loop",
+    "shared_experts_dwdp_size",
+    "max_running_requests_cap",
+    # Declared without a slot here, so collect_input_fields appends it after
+    # every listed field; stating it last keeps that slot.
     "enable_fp8_lm_head",
 )
 # fmt: on

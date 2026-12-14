@@ -240,7 +240,10 @@ class QSATokenToKVPool(HybridLinearKVPool):
         self.qsa_compressed_page_size = page_size // self.qsa_compress_ratio
         self.qsa_compressed_capacity = -(state_size // -self.qsa_compress_ratio)
         # Pre-compression index-K state is a per-request ring, not a per-token cache:
-        # ``req_pool_idx * ring + position % ring`` (qsa_pending_ring_size).
+        # only the members of groups still to be compressed must survive a
+        # forward, addressed as ``req_pool_idx * ring + position % ring``
+        # (qsa_pending_ring_size). Request slot 0 is never allocated, so rows
+        # [0, ring) are the inert dump.
         if num_request_slots <= 0:
             raise ValueError(
                 f"QSA pending ring needs request slots, got {num_request_slots}"
