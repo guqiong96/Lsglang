@@ -5495,11 +5495,7 @@ class DeepseekV4Model(nn.Module):
                         )
                     else:
                         completed = hidden_states
-                    from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
-
-                    mhc_stream_mean(
-                        completed, out=dspark_aux_hidden_states.slot(completed[:, 0])
-                    )
+                    _dspark_capture(dspark_aux_hidden_states, completed, forward_batch)
                 # Layer-split prefetch (loop-body tail, matching the hc-pre
                 # loop): layer i's reads consumed kick(i), and kick(i+1) issued
                 # here overlaps the next layer's head kernels. No-op unless the

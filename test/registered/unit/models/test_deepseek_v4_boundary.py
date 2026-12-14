@@ -341,6 +341,21 @@ class TestDsparkCollectorChoice(unittest.TestCase):
                 "_builds_late_layer_tail(", inspect.getsource(fn), fn.__name__
             )
 
+    def test_both_layer_loops_write_the_capture_through_the_helper(self):
+        # Drift guard for the other half: a loop that writes the packer itself cannot
+        # see whether the packer was built for row bands, which is what it must know.
+        import inspect
+
+        from sglang.srt.models import deepseek_v4
+
+        for fn in (
+            deepseek_v4.DeepseekV4Model._forward_impl,
+            deepseek_v4.DeepseekV4Model._forward_layers_hc_pre_from_prev,
+        ):
+            source = inspect.getsource(fn)
+            self.assertIn("_dspark_capture(", source, fn.__name__)
+            self.assertNotIn("_hidden_states.slot(", source, fn.__name__)
+
 
 class TestMoeSourceRows(unittest.TestCase):
     def test_a2a_output_finalizes_locally_only_after_its_combine_summed(self):
