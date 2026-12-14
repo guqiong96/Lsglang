@@ -931,6 +931,13 @@ def prewarm_block_fp8_linear_kernels(root: torch.nn.Module) -> None:
         k = weight.shape[-1]
         warmed += 1
         shapes.add((int(weight.shape[0]), int(weight.shape[-1])))
+        if not hasattr(module, "small_m_w8a16"):
+            # apply reads this flag, which post-load processing sets later.
+            from sglang.kernels.ops.gemm.fused_a_gemm import fp8_small_m_eligible
+
+            module.small_m_w8a16 = fp8_small_m_eligible(
+                layer=module, weight_block_size=qm.weight_block_size
+            )
         for m in m_buckets:
             x = torch.zeros((m, k), dtype=torch.bfloat16, device=weight.device)
             qm.apply(module, x, None)
