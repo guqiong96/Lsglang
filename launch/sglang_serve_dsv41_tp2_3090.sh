@@ -15,7 +15,7 @@ else
     # session teardown could kill (EPIPE would take the engine down)
     exec >> "$LOG" 2>&1
 fi
-# DeepSeek-V4.1-Flash-1017 · 2× RTX 3090 (SM86), TP2, plain decode.
+# DeepSeek-V4.1-Flash-1214 · 2× RTX 3090 (SM86), TP2, plain decode.
 
 CUDA_DEVICE_ORDER=PCI_BUS_ID \
 GLOO_SOCKET_IFNAME=lo NCCL_SOCKET_IFNAME=lo \
@@ -46,8 +46,8 @@ SGLANG_SM8X_MARLIN_GROUP32_ONLY=1 \
 FLASHINFER_USE_CUDA_NORM=1 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
 sglang serve --sleep-on-idle \
-  --model ~/Models/DeepSeek-V4.1-Flash-1017 \
-  --served-model-name DeepSeek-V4.1-Flash-1017 \
+  --model ~/Models/DeepSeek-V4.1-Flash-1214 \
+  --served-model-name DeepSeek-V4.1-Flash-1214 \
   --host 0.0.0.0 \
   --port 8070 \
   --admin-api-key lkmoe-admin \

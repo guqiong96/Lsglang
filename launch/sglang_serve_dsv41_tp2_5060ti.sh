@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# DeepSeek-V4.1-Flash-1017 on 2x RTX 5060 Ti (SM120), TP2.
+# DeepSeek-V4.1-Flash-1214 on 2x RTX 5060 Ti (SM120), TP2.
 # 5060 Ti sibling of sglang_serve_dsv41_tp2_3090.sh.
 #
 # Cards: under CUDA_DEVICE_ORDER=PCI_BUS_ID the 5060 Ti pair is 1,2 (0,3 are the
@@ -88,8 +88,8 @@ SGLANG_OPT_FP8_WO_A_GEMM=1 \
 SGLANG_OPT_DEEPGEMM_HC_PRENORM=1 \
 SGLANG_DEBUG_SWA_REPLAY_MATCH=1 \
 sglang serve --sleep-on-idle \
-  --model ~/Models/DeepSeek-V4.1-Flash-1017 \
-  --served-model-name DeepSeek-V4.1-Flash-1017 \
+  --model ~/Models/DeepSeek-V4.1-Flash-1214 \
+  --served-model-name DeepSeek-V4.1-Flash-1214 \
   --host 0.0.0.0 \
   --port 8070 \
   --admin-api-key lkmoe-admin \
