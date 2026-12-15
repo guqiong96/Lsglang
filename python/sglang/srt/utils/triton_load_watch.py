@@ -116,6 +116,31 @@ def preload_compiled_kernels() -> int:
     return loaded
 
 
+_preload_on_idle_armed = False
+
+
+def preload_on_next_idle() -> None:
+    """Arm a one-shot sweep for the scheduler's first idle tick.
+
+    Engine warmup batches run after serving started, so specializations whose
+    first launch lives there compile after the loop-top sweep and are invisible
+    to it; the first idle tick still loads them before real traffic.
+    """
+    global _preload_on_idle_armed
+    _preload_on_idle_armed = True
+
+
+def maybe_preload_on_idle() -> int:
+    """Run the armed sweep exactly once; a no-op unless armed."""
+    global _preload_on_idle_armed
+    if not _preload_on_idle_armed:
+        return 0
+    _preload_on_idle_armed = False
+    loaded = preload_compiled_kernels()
+    logger.info("Triton re-sweep after engine warmup: %d new cubin(s).", loaded)
+    return loaded
+
+
 def mark_serving_started() -> None:
     """Arm diagnostics for subsequent Triton compilations and device-loads."""
     global _serving_started

@@ -101,6 +101,45 @@ class TestSweepIsWiredBeforeServing(unittest.TestCase):
             calls.index("mark_serving_started"),
             "the sweep would load after the watch armed",
         )
+        # Warmup batches launch their kernels after the loop-top sweep, so the
+        # loop must arm a re-sweep for the first idle tick, before arming.
+        self.assertIn("preload_on_next_idle", calls)
+        self.assertLess(
+            calls.index("preload_on_next_idle"),
+            calls.index("mark_serving_started"),
+        )
+        idle = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "on_idle"
+        )
+        self.assertIn(
+            "maybe_preload_on_idle",
+            [
+                node.func.attr
+                for node in ast.walk(idle)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "triton_load_watch"
+            ],
+            "the idle tick never runs the armed re-sweep",
+        )
+
+    def test_the_armed_resweep_runs_exactly_once(self):
+        from unittest import mock
+
+        triton_load_watch.maybe_preload_on_idle()  # disarm any leftover arm
+        with mock.patch.object(
+            triton_load_watch, "preload_compiled_kernels", return_value=0
+        ) as sweep:
+            triton_load_watch.preload_on_next_idle()
+            triton_load_watch.maybe_preload_on_idle()
+            triton_load_watch.maybe_preload_on_idle()
+            self.assertEqual(1, sweep.call_count, "the re-sweep swept more than once")
+            # Must-fail control: unarmed ticks never sweep.
+            triton_load_watch.maybe_preload_on_idle()
+            self.assertEqual(1, sweep.call_count, "an unarmed idle tick ran a sweep")
 
 
 if __name__ == "__main__":

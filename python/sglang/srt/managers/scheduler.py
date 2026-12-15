@@ -2472,6 +2472,9 @@ class Scheduler(
         # Compiled-but-never-launched cubins load here, at idle, not at the
         # first serve-time use under the pool's tight headroom.
         triton_load_watch.preload_compiled_kernels()
+        # Warmup batches launch their kernels after the sweep above, compiling
+        # them too late for it; the first idle tick catches those.
+        triton_load_watch.preload_on_next_idle()
         triton_load_watch.mark_serving_started()
 
         if use_mlx():
@@ -7035,6 +7038,7 @@ class Scheduler(
     @scheduler_stage_method(SCHEDULER_STAGE_IDLE)
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
+        triton_load_watch.maybe_preload_on_idle()
         self.dp_attn_adapter.drop_sync_wait_carry()
         self.deferred_responses.stream_released()
         # Flush any health-check signal deferred while the engine was busy.
