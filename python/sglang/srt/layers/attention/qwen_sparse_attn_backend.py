@@ -2118,7 +2118,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             sequence_lens, dtype=torch.int32, device=q.device
         )
         max_seqlen = max(sequence_lens, default=1)
-        if save_kv_cache:
+        if save_kv_cache and fp4_kv is None:
             # Every selected token, prefix or new, is in the pool now, so read
             # it in place instead of packing each request's whole context per
             # layer.

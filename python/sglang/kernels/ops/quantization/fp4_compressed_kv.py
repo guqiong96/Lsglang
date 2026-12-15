@@ -5,7 +5,11 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from sglang.kernels.ops.quantization.fp8_emulate import round_to_e4m3fn_f32
+from sglang.kernels.ops.quantization.fp8_emulate import (
+    e4m3fn_u8_to_f32,
+    fp8_native_supported,
+    round_to_e4m3fn_f32,
+)
 
 
 @triton.jit
@@ -161,15 +165,36 @@ def store_compressed_kv_fp4_pair(
 
 
 @triton.jit
-def dequant_compressed_kv_fp4(byte, high, scale_byte):
+def dequant_compressed_kv_fp4(byte, high, scale_byte, NATIVE_FP8: tl.constexpr = True):
     nib = tl.where(high, byte >> 4, byte & 15).to(tl.int32)
     e = (nib >> 1) & 3
     man = (nib & 1).to(tl.float32)
     mag = tl.where(
         e == 0, man * 0.5, (1.0 + man * 0.5) * tl.exp2((e - 1).to(tl.float32))
     )
-    scale = scale_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    if NATIVE_FP8:
+        scale = scale_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    else:
+        scale = e4m3fn_u8_to_f32(scale_byte)
     return tl.where((nib & 8) != 0, -mag, mag) * scale
+
+
+@triton.jit
+def _dequantize_compressed_kv_fp4_kernel(
+    codes_ptr,
+    scales_ptr,
+    out_ptr,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NATIVE_FP8: tl.constexpr = True,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < D
+    byte = tl.load(codes_ptr + row * (D // 2) + cols // 2, mask=mask, other=0)
+    scale_byte = tl.load(scales_ptr + row * (D // 16) + cols // 16, mask=mask, other=0)
+    value = dequant_compressed_kv_fp4(byte, (cols % 2) == 1, scale_byte, NATIVE_FP8)
+    tl.store(out_ptr + row * D + cols, value, mask=mask)
 
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -179,6 +204,21 @@ def dequantize_compressed_kv_fp4(
     codes: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = torch.bfloat16
 ) -> torch.Tensor:
     codes = codes.view(torch.uint8)
+    if codes.is_cuda:
+        dim = codes.shape[-1] * 2
+        assert scales.shape[:-1] == codes.shape[:-1] and scales.shape[-1] * 16 == dim
+        out = torch.empty((*codes.shape[:-1], dim), dtype=dtype, device=codes.device)
+        rows = out.numel() // dim
+        if rows:
+            _dequantize_compressed_kv_fp4_kernel[(rows,)](
+                codes.reshape(rows, dim // 2).contiguous(),
+                scales.view(torch.uint8).reshape(rows, dim // 16).contiguous(),
+                out,
+                D=dim,
+                BLOCK=triton.next_power_of_2(dim),
+                NATIVE_FP8=fp8_native_supported(),
+            )
+        return out
     nibbles = torch.stack([codes & 15, codes >> 4], dim=-1).flatten(-2).long()
     table = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=codes.device)
     values = table[nibbles & 7] * torch.where(nibbles >= 8, -1.0, 1.0)

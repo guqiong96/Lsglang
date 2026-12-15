@@ -844,19 +844,29 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
 
     def test_sparse_prefill_kv_buffer_reuses_and_grows(self):
         from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
+            _WORKSPACE_BUCKET_BYTES,
+            WORKSPACE_DIM,
             SparsePrefillKVBuffer,
         )
 
+        bucket_rows = _WORKSPACE_BUCKET_BYTES // (
+            WORKSPACE_DIM * torch.bfloat16.itemsize
+        )
         workspace = SparsePrefillKVBuffer(torch.device("cpu"))
         first = workspace.get(3)
         reused = workspace.get(2)
         grown = workspace.get(7)
 
-        self.assertEqual(first.shape, (3, 1, 512))
+        self.assertEqual(first.shape, (3, 1, WORKSPACE_DIM))
         self.assertEqual(reused.data_ptr(), first.data_ptr())
-        self.assertEqual(grown.shape, (7, 1, 512))
-        self.assertNotEqual(grown.data_ptr(), first.data_ptr())
-        self.assertEqual(workspace._buffer.data_ptr(), grown.data_ptr())
+        self.assertEqual(grown.shape, (7, 1, WORKSPACE_DIM))
+        # Growth inside one bucket keeps the address (the request-ladder churn
+        # this bucketing removed is what fragmented the serve-time pool).
+        self.assertEqual(grown.data_ptr(), first.data_ptr())
+        self.assertEqual(workspace._buffer.shape[0], bucket_rows)
+        crossed = workspace.get(bucket_rows + 1)
+        self.assertNotEqual(crossed.data_ptr(), first.data_ptr())
+        self.assertEqual(workspace._buffer.data_ptr(), crossed.data_ptr())
 
     def test_sparse_prefill_c4_uses_live_extent(self):
         page_table = torch.zeros((2, 4096), dtype=torch.int32)
