@@ -3114,36 +3114,36 @@ class Qwen4ExpAttentionDecoderLayer(
         # [CAP, ...] indexer tensor outlives its chunk. Capture-mode overlap
         # is mutually exclusive with the plan.
         from sglang.srt.layers.attention.super_chunk_backend import (
+            super_chunk_collect,
             super_chunk_token_plan,
         )
 
         plan = None if overlap_indexer else super_chunk_token_plan(forward_batch)
         if plan is not None:
-            outs = []
             # mrope (VL checkpoints) carries positions as [axes, tokens]; the
             # token axis is the LAST one, not dim 0.
             pos_is_2d = positions.ndim == 2
-            for lo, hi, child_fb in plan:
-                tok = slice(lo, hi)
+
+            def _band(band):
+                tok = slice(band.lo, band.hi)
                 pos_sl = (
-                    positions[:, lo:hi] if pos_is_2d else positions[tok]
+                    positions[:, band.lo : band.hi] if pos_is_2d else positions[tok]
                 )
                 qsa_kwargs = {}
                 if self.is_qsa:
                     qsa_kwargs["topk_indices"] = self._compute_qsa_topk_indices(
-                        hidden_states[tok], pos_sl, child_fb
+                        hidden_states[tok], pos_sl, band.child_fb
                     )
                 q, k, v, gate = self._prepare_qkv_gate(
                     positions=pos_sl,
                     hidden_states=hidden_states[tok],
-                    forward_batch=child_fb,
+                    forward_batch=band.child_fb,
                 )
-                outs.append(
-                    self._attend_and_project(
-                        q, k, v, gate, child_fb, **qsa_kwargs
-                    )
+                return self._attend_and_project(
+                    q, k, v, gate, band.child_fb, **qsa_kwargs
                 )
-            return outs[0] if len(outs) == 1 else torch.cat(outs, dim=0)
+
+            return super_chunk_collect(plan, _band)
 
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,

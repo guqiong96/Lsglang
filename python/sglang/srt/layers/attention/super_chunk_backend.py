@@ -27,13 +27,14 @@ from __future__ import annotations
 
 import copy
 import weakref
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Tuple
 
 import torch
 
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
 )
+from sglang.srt.model_executor.step_streams import token_axis
 from sglang.srt.utils import logger
 from sglang.srt.utils.common import (
     is_super_chunk_debug,
@@ -132,6 +133,22 @@ _CHILD_BATCH_OWNED_FIELDS = {
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+
+class SuperChunkBand(NamedTuple):
+    """One band of the active plan: its half-open token range and the view to run it with.
+
+    The range travels with the band so the collector can check the bands tile the forward;
+    a bare width would leave every reader to decide whether it means hi-lo or hi.
+    """
+
+    lo: int
+    hi: int
+    child_fb: ForwardBatch
+
+    @property
+    def rows(self) -> int:
+        return self.hi - self.lo
 
 
 def _super_chunk_unsupported_reason(
@@ -675,7 +692,7 @@ class SuperChunkAttnBackend(AttentionBackend):
         if self._primary_in_late_layer_tail():
             return None
         return [
-            (lo, hi, self._child_batches[i])
+            SuperChunkBand(lo, hi, self._child_batches[i])
             for i, (lo, hi) in enumerate(self._child_bounds)
         ]
 
@@ -896,38 +913,17 @@ class SuperChunkAttnBackend(AttentionBackend):
                     b=None if b is None else _slice_token_axis(b, total, lo, hi),
                     **extra,
                 )
-            if mixed_qkv is None and r.dim() >= 1:
-                # Write-through into the joined stream: the chunk result is
-                # freed immediately, so the peak is stream + one chunk, not
-                # stream + all chunks (torch.cat's 2x). Pure copies.
-                # A 4D result keeps the token axis at dim 1 ([B, tokens, ...],
-                # GDN and absorbed MLA alike), so its stream buffer is
-                # (B, total, ...) instead of (total, ...).
+            if len(self._child_bounds) > 1:
+                # Write-through: each band's result is placed at once and freed, where
+                # collecting them and torch.cat-ing costs the whole forward width twice.
                 if out is None:
-                    if r.dim() == 4:
-                        out = torch.empty(
-                            (r.shape[0], total, *r.shape[2:]),
-                            dtype=r.dtype,
-                            device=r.device,
-                        )
-                    else:
-                        out = torch.empty(
-                            (total, *r.shape[1:]), dtype=r.dtype, device=r.device
-                        )
-                if out.dim() == 4:
-                    out[:, lo:hi] = r
-                else:
-                    out[lo:hi] = r
+                    out = super_chunk_output_like(r, total, rows=hi - lo)
+                super_chunk_write_band(out, r, lo, rows=hi - lo)
             else:
                 outs.append(r)
         if out is not None:
             return out
-        if len(outs) == 1:
-            return outs[0]
-        if mixed_qkv is not None and outs[0].dim() == 4:
-            # GDN returns [1, tokens, heads, dim]: the token axis is dim 1.
-            return torch.cat(outs, dim=1)
-        return torch.cat(outs, dim=0)
+        return outs[0]
 
     def shared_read_ends(self, fm):
         return self.primary.shared_read_ends(fm)
@@ -1019,6 +1015,74 @@ def super_chunk_token_plan(forward_batch: ForwardBatch, name: str = ""):
     backend = _super_chunk_backend(forward_batch)
     plan_fn = getattr(backend, "super_chunk_plan", None)
     return plan_fn() if plan_fn is not None else None
+
+
+def super_chunk_band_axis(result: torch.Tensor, rows: int) -> int:
+    """Which axis of this band's result the plan cut.
+
+    The rows say it: the axis whose length is the band's row count. Where a square band
+    makes several axes fit, the step's own convention decides -- a leading length-1 axis is
+    the batch, so its tokens sit on dim 1.
+    """
+    fits = [axis for axis, size in enumerate(result.shape) if int(size) == int(rows)]
+    if not fits:
+        raise ValueError(
+            f"BUG: a band of {rows} rows returned {tuple(result.shape)}; no axis carries "
+            "the rows the plan cut."
+        )
+    axis = token_axis(result.shape)
+    return axis if axis in fits else fits[0]
+
+
+def super_chunk_output_like(
+    result: torch.Tensor, total: int, *, rows: int
+) -> torch.Tensor:
+    """One whole-forward result the bands write into, sized from the first band's geometry."""
+    sizes = list(result.shape)
+    sizes[super_chunk_band_axis(result, rows)] = int(total)
+    return torch.empty(sizes, dtype=result.dtype, device=result.device)
+
+
+def super_chunk_write_band(
+    out: torch.Tensor, result: torch.Tensor, lo: int, *, rows: int
+) -> None:
+    """Place one band's result in the whole-forward result. Pure copy."""
+    out.narrow(super_chunk_band_axis(result, rows), int(lo), int(rows)).copy_(result)
+
+
+def super_chunk_collect(plan, run: Callable):
+    """Run ``run(band)`` over the plan's bands and return ONE whole-forward result.
+
+    The bands' own ranges say where each result goes, so nothing here derives a width from a
+    loop count. Collecting the bands in a list and torch.cat-ing them costs the whole forward
+    width twice at once, which is the width the step exists to keep off the card.
+    """
+    bands = list(plan)
+    if not bands:
+        raise ValueError("BUG: an empty super-chunk plan runs no rows at all")
+    total = bands[-1].hi
+    if bands[0].lo != 0 or any(a.hi != b.lo for a, b in zip(bands, bands[1:])):
+        raise ValueError(
+            f"BUG: super-chunk bands must tile [0, {total}) with no gap or overlap, got "
+            + " ".join(f"[{a.lo},{a.hi})" for a in bands)
+        )
+    if len(bands) == 1:
+        return run(bands[0])
+    out = None
+    axis = None
+    for band in bands:
+        result = run(band)
+        here = super_chunk_band_axis(result, band.rows)
+        if out is None:
+            axis = here
+            out = super_chunk_output_like(result, total, rows=band.rows)
+        elif here != axis:
+            raise ValueError(
+                f"BUG: the band at row {band.lo} puts its rows on axis {here}, the first "
+                f"band put them on axis {axis}: {tuple(result.shape)}"
+            )
+        out.narrow(axis, band.lo, band.rows).copy_(result)
+    return out
 
 
 def _delegate_to_primary(name: str):
