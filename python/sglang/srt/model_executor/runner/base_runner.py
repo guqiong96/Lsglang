@@ -423,6 +423,30 @@ class BaseRunner(ABC):
                 except Exception:
                     logger.warning("DSpark accept pre-load failed", exc_info=True)
 
+            # DFLASH's accept arm sits above the model forward too, and for
+            # DFLASH the verified width IS the block size: num_draft_tokens.
+            if mr.spec_algorithm.is_dflash():
+                from sglang.kernels.ops.speculative.dflash import (
+                    preload_dflash_accept_kernels,
+                )
+
+                try:
+                    preload_dflash_accept_kernels(
+                        mr.device,
+                        max_bs,
+                        mr.model_config.vocab_size,
+                        num_draft_tokens,
+                    )
+                    logger.info(
+                        "pre-loaded the DFlash accept kernels: bs=1..%d, "
+                        "block=%d, vocab=%d",
+                        max_bs,
+                        num_draft_tokens,
+                        mr.model_config.vocab_size,
+                    )
+                except Exception:
+                    logger.warning("DFlash accept pre-load failed", exc_info=True)
+
         # FLA gated RMS-norm (the linear-attention layers' norm): its Triton
         # kernel is keyed on the row count, which serving supplies per request,
         # so the first request of a new size pays the device-load mid-serving.

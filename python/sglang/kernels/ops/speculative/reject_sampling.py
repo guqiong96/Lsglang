@@ -1228,3 +1228,59 @@ def chain_speculative_sampling_triton(
         BLOCK_REDUCE=block_reduce,
         num_warps=num_warps,
     )
+
+
+def preload_chain_sampling_kernels(device, batch_sizes, vocab_size, num_slots) -> None:
+    """Device-load every chain-sampling specialization these shapes can ask for.
+
+    Kept next to the kernels because the argument shapes and dtypes below are the
+    ones serving builds (dflash_utils._get_or_create_chain_verify_buffers), and
+    VOCAB_SIZE / NUM_SLOTS are constexpr: a pre-load with other values loads a
+    cubin serving will never launch. bs=1 is its own cubin too, since Triton
+    folds an integer argument of 1 into the key, and block_verification changes
+    num_warps, so both arms are loaded.
+    """
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    vocab_size = int(vocab_size)
+    num_slots = max(2, int(num_slots))
+    with torch.inference_mode():
+        for bs in batch_sizes:
+
+            def i32(*shape: int) -> torch.Tensor:
+                return torch.zeros(shape, dtype=torch.int32, device=dev)
+
+            def i64(*shape: int) -> torch.Tensor:
+                return torch.zeros(shape, dtype=torch.int64, device=dev)
+
+            for block_verification in (False, True):
+                chain_speculative_sampling_triton(
+                    predicts=torch.zeros(
+                        (bs * num_slots,), dtype=torch.int32, device=dev
+                    ),
+                    accept_index=torch.full(
+                        (bs, num_slots), -1, dtype=torch.int32, device=dev
+                    ),
+                    accept_token_num=i32(bs),
+                    candidates=i64(bs, num_slots),
+                    retrive_index=i64(bs, num_slots),
+                    retrive_next_token=i64(bs, num_slots),
+                    retrive_next_sibling=torch.full(
+                        (bs, num_slots), -1, dtype=torch.int64, device=dev
+                    ),
+                    uniform_samples=torch.rand(
+                        (bs, max(1, num_slots - 1)), dtype=torch.float32, device=dev
+                    ),
+                    uniform_samples_for_final_sampling=torch.rand(
+                        (bs,), dtype=torch.float32, device=dev
+                    ),
+                    target_probs=torch.zeros(
+                        (bs, num_slots, vocab_size), dtype=torch.float32, device=dev
+                    ),
+                    draft_probs=torch.zeros(
+                        (bs, num_slots, vocab_size), dtype=torch.float32, device=dev
+                    ),
+                    threshold_single=1.0,
+                    threshold_acc=1.0,
+                    deterministic=True,
+                    block_verification=block_verification,
+                )

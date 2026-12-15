@@ -15,15 +15,14 @@ CUDA graphs committed (~1.1-1.5 GiB free). That load spins on the driver
 instead of failing -- GPU idle, one core at 100%, the batch wedged -- so it is
 paid here, at warmup, while the allocator still has room.
 
-Two details decide whether a pre-load actually covers serving:
+What decides whether a pre-load actually covers serving:
 
 * Batch size. Triton folds an integer argument that equals 1 into the kernel
   key as a constexpr, so ``bs=1`` (a single request) and ``bs=2`` are different
   specialisations. This loops over every bucket via ``batch_buckets``.
-* Dtypes. They are the ones the serving path builds (``dflash_utils
-  ._get_or_create_chain_verify_buffers``): int64 for the chain-retrieve buffers
-  and the candidates, int32 for predicts / accept_index / accept_token_num, and
-  int32 for the length/trim tensors. Keep these in sync with that function.
+
+The chain-sampling arm itself is shared with DFlash, so its argument shapes and
+dtypes live in one place: ``reject_sampling.preload_chain_sampling_kernels``.
 
 Greedy traffic never enters this arm (``AcceptGreedy`` handles it), so without
 this pre-load a deployment that only sees greedy requests looks clean while the
@@ -43,7 +42,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     softmax_temp_triton,
 )
 from sglang.kernels.ops.speculative.reject_sampling import (
-    chain_speculative_sampling_triton,
+    preload_chain_sampling_kernels,
 )
 from sglang.srt.utils.triton_preload import batch_buckets
 
@@ -127,38 +126,4 @@ def preload_dspark_accept_kernels(
                 rows_per_request=num_slots,
             )
 
-            # speculative_sampling_classic_kernel: chain rejection sampling.
-            # Both block-verification arms are loaded because that flag changes
-            # num_warps, i.e. it is part of the kernel key.
-            for block_verification in (False, True):
-                chain_speculative_sampling_triton(
-                    predicts=torch.zeros(
-                        (bs * num_slots,), dtype=torch.int32, device=dev
-                    ),
-                    accept_index=torch.full(
-                        (bs, num_slots), -1, dtype=torch.int32, device=dev
-                    ),
-                    accept_token_num=i32(bs),
-                    candidates=i64(bs, num_slots),
-                    retrive_index=i64(bs, num_slots),
-                    retrive_next_token=i64(bs, num_slots),
-                    retrive_next_sibling=torch.full(
-                        (bs, num_slots), -1, dtype=torch.int64, device=dev
-                    ),
-                    uniform_samples=torch.rand(
-                        (bs, max(1, num_slots - 1)), dtype=torch.float32, device=dev
-                    ),
-                    uniform_samples_for_final_sampling=torch.rand(
-                        (bs,), dtype=torch.float32, device=dev
-                    ),
-                    target_probs=torch.zeros(
-                        (bs, num_slots, vocab_size), dtype=torch.float32, device=dev
-                    ),
-                    draft_probs=torch.zeros(
-                        (bs, num_slots, vocab_size), dtype=torch.float32, device=dev
-                    ),
-                    threshold_single=1.0,
-                    threshold_acc=1.0,
-                    deterministic=True,
-                    block_verification=block_verification,
-                )
+        preload_chain_sampling_kernels(dev, batch_buckets(max_bs), vocab_size, num_slots)

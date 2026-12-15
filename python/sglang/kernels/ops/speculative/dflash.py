@@ -660,3 +660,40 @@ def dflash_grouped_conv(
         num_warps=4 if num_tokens < 256 else 2,
     )
     return out
+
+
+def preload_dflash_accept_kernels(device, batch_size, vocab_size, block_size) -> None:
+    """Device-load the DFLASH accept arm while the allocator still has room.
+
+    The accept step runs above the model forward (dflash_worker_v2 ->
+    accept_sampling -> dflash_commit_block), so no dummy model replay reaches it:
+    the first sampled request would otherwise compile and cuModuleLoadData with
+    the pools and graphs committed.
+    """
+    from sglang.kernels.ops.speculative.reject_sampling import (
+        preload_chain_sampling_kernels,
+    )
+    from sglang.srt.utils.triton_preload import batch_buckets
+
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    block_size = max(2, int(block_size))
+    buckets = list(batch_buckets(batch_size))
+    with torch.inference_mode():
+        for bs in buckets:
+            # new_seq_lens_out follows the seq_len dtype serving hands in, and a
+            # long-context config can hand it either width.
+            for prefix_dtype in (torch.int32, torch.int64):
+                dflash_commit_block(
+                    candidates=torch.zeros(
+                        (bs, block_size), dtype=torch.int64, device=dev
+                    ),
+                    num_correct_drafts=torch.zeros((bs,), dtype=torch.int32, device=dev),
+                    bonus_tokens=torch.zeros((bs,), dtype=torch.int64, device=dev),
+                    prefix_lens=torch.zeros((bs,), dtype=prefix_dtype, device=dev),
+                    out_tokens=torch.zeros(
+                        (bs, block_size), dtype=torch.int64, device=dev
+                    ),
+                    num_accept_tokens_out=torch.zeros((bs,), dtype=torch.int32, device=dev),
+                    new_seq_lens_out=torch.zeros((bs,), dtype=torch.int64, device=dev),
+                )
+    preload_chain_sampling_kernels(dev, buckets, vocab_size, block_size)
