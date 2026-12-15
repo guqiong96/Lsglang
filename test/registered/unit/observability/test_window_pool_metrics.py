@@ -10,7 +10,11 @@ from unittest import mock
 import prometheus_client
 
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
+from sglang.srt.managers.scheduler_components.memory_usage import (
+    GIB,
+    allocator_readings,
+    build_memory_usage,
+)
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     SchedulerPoolStatsObserver,
 )
@@ -24,6 +28,19 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+# A card whose holders add up to the card: 16 GiB, of which this rank holds 7 GiB of live
+# tensors, 1 GiB of allocator cache and 6 GiB outside torch.
+_ALLOCATOR_READINGS = allocator_readings(
+    stats={
+        "allocated_bytes.all.current": 7 * GIB,
+        "reserved_bytes.all.current": 8 * GIB,
+        "num_alloc_retries": 0,
+        "num_ooms": 0,
+    },
+    free_bytes=2 * GIB,
+    total_bytes=16 * GIB,
+)
 
 # The three window sub-pools the prefix tree keeps, in its window order,
 # each with the history it retains.
@@ -307,6 +324,7 @@ class TestWindowPoolMetrics(CustomTestCase):
             token_capacity_window={"window_4096": 200},
             target_graph_memory_usage=None,
             draft_graph_memory_usage=None,
+            allocator=_ALLOCATOR_READINGS,
         )
         self.assertEqual(memory_usage["token_capacity_swa"], 200)
         self.assertEqual(memory_usage["token_capacity_window"], {"window_4096": 200})
@@ -326,6 +344,7 @@ class TestWindowPoolMetrics(CustomTestCase):
             token_capacity_window={},
             target_graph_memory_usage=None,
             draft_graph_memory_usage=None,
+            allocator=_ALLOCATOR_READINGS,
         )
         self.assertIsNone(memory_usage["token_capacity_swa"])
 

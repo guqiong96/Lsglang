@@ -16,7 +16,10 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReq,
     SetInternalStateReqOutput,
 )
-from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
+from sglang.srt.managers.scheduler_components.memory_usage import (
+    build_memory_usage,
+    device_allocator_readings,
+)
 from sglang.srt.runtime_context import get_context, get_exec, get_lora, get_parallel
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
@@ -94,6 +97,7 @@ class SchedulerInternalStateController:
             draft_graph_memory_usage=(
                 None if draft_worker is None else draft_worker.graph_memory_usage
             ),
+            allocator=device_allocator_readings(),
         )
 
     def _add_disaggregation(self, state: Dict[str, Any]) -> None:
