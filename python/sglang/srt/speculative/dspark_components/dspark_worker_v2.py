@@ -794,6 +794,24 @@ class DSparkWorkerV2(BaseSpecWorker):
                     )
         except Exception as exc:  # noqa: BLE001
             logger.warning("SWA page-free prewarm failed: %r", exc)
+        # Same wedge, same path: this commit is first reached by the first real
+        # decode. A ring pool addresses rows with torch ops, so it needs nothing.
+        try:
+            from sglang.kernels.ops.speculative.dspark.commit_swa import (
+                prewarm_committed_swa_locations as _prewarm_commit_swa,
+            )
+
+            _pool = self.draft_model_runner.token_to_kv_pool
+            _mapping = getattr(_pool, "full_to_swa_index_mapping", None)
+            _ring = getattr(_pool, "swa_req_ring_size", None)
+            if _ring is None and _mapping is not None:
+                _prewarm_commit_swa(_mapping, self._kv_injector.verify_num_draft_tokens)
+                logger.info(
+                    "Prewarmed draft commit SWA-location kernel (width=%d)",
+                    self._kv_injector.verify_num_draft_tokens,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("commit SWA-location prewarm failed: %r", exc)
         capture_decode_cuda_graph = self._decode_graph_allowed
         available_mem = self._tp_sync.available_memory_gb(
             SpecTpSyncSite.DSPARK_MEM,
