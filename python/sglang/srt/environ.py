@@ -2206,6 +2206,9 @@ class Envs:
     # Multimodal processing
     # ===================================================================
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
+    # What the media-decode process keeps for its CUDA context on this card, off the KV
+    # budget. 0 hands those bytes to KV.
+    SGLANG_MM_MEDIA_CONTEXT_MB = EnvInt(256)
     # Pinned host MB for copies of the embeddings the VLM cache evicts. 0 = off.
     SGLANG_VLM_HOST_CACHE_SIZE_MB = EnvInt(0)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)

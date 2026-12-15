@@ -40,6 +40,9 @@ def profile(mem_fraction_static, *, available, pre, mm_reservation, draft_ring):
     configurator.device = "cpu"
     configurator.gpu_id = 0
     configurator.mambaish_config = None
+    configurator.is_draft_worker = False
+    # __new__ skips __init__, so every attribute this path reads has to appear here.
+    configurator.post_capture_kv_active = False
     configurator.model_config = SimpleNamespace(is_multimodal=True)
     schedule = SimpleNamespace(
         mem_fraction_static=mem_fraction_static, prefill_max_requests=None
