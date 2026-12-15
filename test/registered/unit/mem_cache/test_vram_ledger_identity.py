@@ -280,61 +280,21 @@ class TestVramLedgerIdentity(unittest.TestCase):
         self.assertAlmostEqual(t.identity_gaps()["spendable_minus_spent"], 0.0, delta=0.01)
         self.assertAlmostEqual(t.identity_gaps()["static_minus_spending"], 0.0, delta=0.01)
 
-    def test_a_multimodal_boot_keeps_the_media_process_bytes(self):
-        # The tokenizer process opens a CUDA context on this card once the pool is sized;
-        # a boot with nothing outside its pools died at the first image.
+    def test_the_media_decode_process_is_not_a_kv_budget_term(self):
+        # A fixed charge for the tokenizer's CUDA context cost a thin-KV boot 46% of its
+        # tokens; those bytes are runtime slack, not KV. The knob must not come back.
         from sglang.srt.environ import envs
         from sglang.srt.mem_cache.kv_cache_configurator import (
             mm_runtime_reservation_gb as reserve,
         )
 
-        no_pools = patch.object(envs.SGLANG_VLM_CACHE_SIZE_MB, "get", return_value=0)
-        keep = patch.object(envs.SGLANG_MM_MEDIA_CONTEXT_MB, "get", return_value=256)
-        zero = patch.object(envs.SGLANG_MM_MEDIA_CONTEXT_MB, "get", return_value=0)
-        with no_pools, keep:
-            plain = reserve(is_multimodal=False, mm_feature_transport="cpu")
-            multimodal = reserve(is_multimodal=True, mm_feature_transport="cpu")
-        # Must-fail control: the term is the env it names, not a literal in a line.
-        with no_pools, zero:
-            nothing = reserve(is_multimodal=True, mm_feature_transport="cpu")
-        self.assertEqual(0.0, plain)
-        self.assertGreater(multimodal, 0.0)
-        self.assertAlmostEqual(256 / 1024, multimodal, delta=1e-9)
-        self.assertEqual(0.0, nothing)
-
-    def test_the_media_bytes_join_the_pool_side_reservation(self):
-        # The transport pools and the media context are both bytes the sizing cannot see,
-        # so one call prices both; a second subtraction site would charge them twice.
-        from sglang.srt.environ import envs
-        from sglang.srt.mem_cache.kv_cache_configurator import (
-            mm_runtime_reservation_gb as reserve,
+        with patch.object(envs.SGLANG_VLM_CACHE_SIZE_MB, "get", return_value=100):
+            reserved = reserve(is_multimodal=True, mm_feature_transport="cpu")
+        self.assertAlmostEqual(100 / 1024, reserved, delta=1e-9)
+        self.assertFalse(
+            [name for name in vars(type(envs)) if "MEDIA_CONTEXT" in name],
+            "a KV-budget knob for the media-decode process",
         )
-        from sglang.srt.mem_cache.vram_ledger import media_context_gb
-
-        cache = patch.object(envs.SGLANG_VLM_CACHE_SIZE_MB, "get", return_value=100)
-        keep = patch.object(envs.SGLANG_MM_MEDIA_CONTEXT_MB, "get", return_value=256)
-        with cache, keep:
-            reserved = reserve(is_multimodal=True, mm_feature_transport="cuda_ipc")
-        self.assertGreater(reserved, media_context_gb())
-        feature_cache_mb = envs.SGLANG_MM_FEATURE_CACHE_MB.get()
-        self.assertAlmostEqual(
-            media_context_gb() + (100 + feature_cache_mb) / 1024,
-            reserved,
-            delta=1e-9,
-        )
-
-    def test_the_media_context_env_has_one_home_in_the_tree(self):
-        from pathlib import Path
-
-        root = Path(vram_ledger.__file__).resolve().parents[1]
-        offenders = []
-        for path in root.rglob("*.py"):
-            if path.name in ("environ.py", "vram_ledger.py"):
-                continue
-            for number, text in enumerate(path.read_text().splitlines(), start=1):
-                if "SGLANG_MM_MEDIA_CONTEXT_MB" in text.split("#")[0]:
-                    offenders.append(f"{path.relative_to(root)}:{number}: {text.strip()}")
-        self.assertEqual([], offenders, "a second home for the media context term")
 
     def test_the_static_budget_expression_has_one_home_in_the_tree(self):
         # A second copy of the slack expression is free to drift the day someone adds a term

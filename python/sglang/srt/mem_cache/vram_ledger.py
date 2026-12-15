@@ -34,21 +34,6 @@ _UNACCOUNTED_WARN_GIB = 0.5
 _UNDECLARED_WARN_GIB = 0.5
 
 
-def media_context_gb() -> float:
-    """What the media-decode process keeps for itself on this card.
-
-    GPU media decode runs in the tokenizer process, so its CUDA context comes off the
-    same free memory the KV pool is sized from. ``cudaMemGetInfo`` reports those bytes
-    late, so a boot that leaves nothing outside its pools fails at the first image.
-    Every rank books it: the free-memory reading the pool is sized from is already the
-    rank minimum, so charging it once would buy no extra tokens.
-    ``SGLANG_MM_MEDIA_CONTEXT_MB`` carries the measurement the default came from.
-    """
-    from sglang.srt.environ import envs
-
-    return max(0, int(envs.SGLANG_MM_MEDIA_CONTEXT_MB.get())) / 1024.0
-
-
 def runtime_slack_gb(pre_model_load_gb: float, mem_fraction_static: float) -> float:
     """What the runtime keeps for itself: the non-static part of the boot reading.
 

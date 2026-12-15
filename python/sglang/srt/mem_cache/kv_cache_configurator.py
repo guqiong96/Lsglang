@@ -293,26 +293,26 @@ def _should_enable_lazy_compaction() -> bool:
 def mm_runtime_reservation_gb(
     *, is_multimodal: bool, mm_feature_transport: Optional[str]
 ) -> float:
-    """Multimodal GPU memory the KV sizing cannot see: what gets allocated only after
-    the pool is sized (mm embedding cache + GPU feature-transport pools), plus what the
-    media-decode process pays for its context on this card. Both come out of the KV
-    budget so neither has to fit in the runtime slack."""
+    """Multimodal GPU memory allocated only after the KV pool is sized
+    (mm embedding cache + GPU feature-transport pools); reserve it out of
+    the KV budget so it doesn't have to fit in the runtime slack.
+
+    The media-decode process's CUDA context is deliberately not a term here: a fixed
+    charge costs far more than its bytes on a boot whose variable KV is thin, and those
+    bytes belong to the runtime slack like every other runtime byte does.
+    """
     if not is_multimodal:
         return 0.0
     reserved_mb = envs.SGLANG_VLM_CACHE_SIZE_MB.get()
     if mm_feature_transport in ("cuda_ipc", "cuda_vmm"):
         reserved_mb += envs.SGLANG_MM_FEATURE_CACHE_MB.get()
-    context_gb = vram_ledger.media_context_gb()
-    if reserved_mb > 0 or context_gb > 0:
+    if reserved_mb > 0:
         logger.info(
-            "Reserving %.2f GB of the KV budget for multimodal bytes the pool sizing "
-            "cannot see: %.2f GB of post-sizing allocations (feature-transport pools + "
-            "embedding cache) and %.2f GB for the media-decode process's CUDA context.",
-            reserved_mb / 1024 + context_gb,
+            "Reserving %.2f GB of the KV budget for post-sizing multimodal "
+            "allocations (feature-transport pools + embedding cache).",
             reserved_mb / 1024,
-            context_gb,
         )
-    return reserved_mb / 1024 + context_gb
+    return reserved_mb / 1024
 
 
 def _lk_moe_device_reservation_gb() -> float:
