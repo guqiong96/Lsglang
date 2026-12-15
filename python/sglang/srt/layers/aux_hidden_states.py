@@ -240,6 +240,8 @@ AuxHiddenStateAccumulator = Union[AuxHiddenStateList, AuxHiddenStatePacker]
 def pack_aux_hidden_states(aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
     if isinstance(aux_hidden_states, torch.Tensor):
         return aux_hidden_states
+    if isinstance(aux_hidden_states, AuxHiddenStatePacker):
+        return aux_hidden_states.finalize()
     if len(aux_hidden_states) == 1:
         return aux_hidden_states[0]
     from sglang.srt.model_executor.step_streams import (

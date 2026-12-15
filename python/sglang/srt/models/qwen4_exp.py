@@ -38,7 +38,11 @@ from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
 )
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStateAccumulator,
+    AuxHiddenStatePacker,
+    pack_aux_hidden_states,
+)
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_shard_hidden_states,
@@ -2814,7 +2818,7 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         ple_batch: Optional[Union[_PLEBatch, _BreakablePLEBatch]],
-        captured: Optional[AuxHiddenStateList] = None,
+        captured: Optional[AuxHiddenStateAccumulator] = None,
     ) -> torch.Tensor:
         self._hc_stream_fb = forward_batch
         # The read runs inside prepare and reaches the PLE batch through the
@@ -3263,6 +3267,16 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
     capture_final_mix = False
 
+    def _aux_collector(self, forward_batch: ForwardBatch):
+        """Where this forward's captures go. The packer writes every capture
+        straight into its column of one packed buffer; the list form has to hold
+        K private captures alive until the cat, so its peak is twice the pack's.
+        """
+        num_captures = len(self.layers_to_capture)
+        if forward_batch.aux_hidden_states_buffer is not None:
+            return AuxHiddenStatePacker.for_batch(forward_batch, num_captures)
+        return AuxHiddenStatePacker(num_captures)
+
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
         num_layers = self.config.num_hidden_layers
         self.capture_final_mix = num_layers in layers_to_capture
@@ -3404,7 +3418,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 ngram_size=self.ple_ngram_size,
                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
             )
-        aux_hidden_states = AuxHiddenStateList()
+        aux_hidden_states = (
+            self._aux_collector(forward_batch) if self.layers_to_capture else None
+        )
         prepared_norm = None
         try:
             for i in range(self.start_layer, self.end_layer):
@@ -3546,7 +3562,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
             )
         self.last_hc_hidden_states = hc_hidden_states
         if self.layers_to_capture:
-            return hidden_states, aux_hidden_states
+            return hidden_states, pack_aux_hidden_states(aux_hidden_states)
         return hidden_states
 
 
