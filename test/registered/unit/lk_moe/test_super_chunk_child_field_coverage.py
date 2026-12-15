@@ -15,6 +15,7 @@ A new read with nothing covering it fails here, not on a machine.
 Pure-python: no GPU, CPU tensors only.
 """
 
+import ast
 import dataclasses
 import pathlib
 import re
@@ -46,6 +47,19 @@ ATTENTION_PACKAGE = (
 ID_SPACES = (
     pathlib.Path(__file__).resolve().parents[4]
     / "python" / "sglang" / "srt" / "mem_cache" / "kv" / "alloc"
+)
+# A band closure lives in the model that bands its attention, so a child is visible in
+# ``srt/models`` too; which models, answered by the code: a file that mentions super_chunk.
+MODELS_PACKAGE = (
+    pathlib.Path(__file__).resolve().parents[4] / "python" / "sglang" / "srt" / "models"
+)
+# What opens a chunk window: the calls that hand a closure a child batch.
+_CHUNK_ENTRY = frozenset(
+    {
+        "super_chunk_token_plan",
+        "super_chunk_collect",
+        "build_super_chunk_children",
+    }
 )
 READ = re.compile(r"\b(?:forward_batch|fb)\.([a-z_][a-z0-9_]*)")
 READ_ATTR = re.compile(r"getattr\(\s*(?:forward_batch|fb)\s*,\s*[\"']([a-z_][a-z0-9_]*)[\"']")
@@ -164,6 +178,71 @@ def _forward_batch_class():
     return ForwardBatch
 
 
+def _opens_a_chunk(func) -> bool:
+    """Does this function open a chunk window, i.e. hand a closure a child batch?"""
+    for node in ast.walk(func):
+        if not isinstance(node, ast.Call):
+            continue
+        target = node.func
+        if isinstance(target, ast.Attribute):
+            name = target.attr
+        elif isinstance(target, ast.Name):
+            name = target.id
+        else:
+            continue
+        if name in _CHUNK_ENTRY:
+            return True
+    return False
+
+
+def _batch_field_read(node):
+    """The field name behind ``fb.x`` / ``forward_batch.x`` / ``getattr(fb, "x", ...)``."""
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+        if node.value.id in ("fb", "forward_batch"):
+            return node.attr
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and node.args
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id in ("fb", "forward_batch")
+        and len(node.args) > 1
+        and isinstance(node.args[1], ast.Constant)
+    ):
+        return node.args[1].value
+    return None
+
+
+def _band_closure_reads(text: str, where: str) -> dict:
+    """Reads a band closure makes off a forward batch, in one file's source.
+
+    Only the nested functions are read: the enclosing forward runs once for the whole width,
+    so what it reads is the parent's and needs no view. Inside a closure the batch it is handed
+    may be a child, and a per-row field inherited there is parent rows under child indices.
+    """
+    reads = {}
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:  # a file that does not parse is not this check's problem to solve
+        return reads
+    for host in ast.walk(tree):
+        if not isinstance(host, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not _opens_a_chunk(host):
+            continue
+        for closure in ast.walk(host):
+            if closure is host or not isinstance(
+                closure, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                continue
+            for node in ast.walk(closure):
+                name = _batch_field_read(node)
+                if name:
+                    reads.setdefault(name, where)
+    return reads
+
+
 def _attention_reads():
     """Field names the attention path reads off a forward batch, each a field of ForwardBatch."""
     reads = {}
@@ -172,6 +251,12 @@ def _attention_reads():
             text = path.read_text(errors="replace")
             for name in READ.findall(text) + READ_ATTR.findall(text):
                 reads.setdefault(name, path.name)
+    for path in sorted(MODELS_PACKAGE.rglob("*.py")):
+        text = path.read_text(errors="replace")
+        if "super_chunk" not in text:
+            continue
+        for name, seen in _band_closure_reads(text, path.name).items():
+            reads.setdefault(name, seen)
     fields = {f.name for f in dataclasses.fields(_forward_batch_class())}
     return {name: where for name, where in reads.items() if name in fields}
 
@@ -388,6 +473,44 @@ class TestSuperChunkChildFieldCoverage(CustomTestCase):
         with mock.patch.object(torch.cuda, "is_current_stream_capturing", return_value=False):
             reason = _super_chunk_unsupported_reason(_parent(), 8)
             self.assertIsNone(reason, f"a forward where every feature is off was refused: {reason}")
+
+    def test_a_band_closure_reading_the_parents_batch_is_in_the_scan(self):
+        """Where a band closure lives, a child is visible, and models/ is where those are now.
+
+        Reads off the closure's own child view are the builder's business and stay out, or every
+        model would trip this; a read of the batch the enclosing forward was handed is the hazard:
+        inside the closure that object may be the parent, at the whole forward's width.
+        """
+        source = '''
+class Layer:
+    def forward(self, hidden_states, positions, forward_batch):
+        plan = super_chunk_token_plan(forward_batch)
+
+        def _band(band):
+            self.note(band.child_fb.extend_seq_lens)
+            return self.attend(hidden_states[band.lo : band.hi], forward_batch.seq_lens)
+
+        return super_chunk_collect(plan, _band)
+
+    def forward_at_the_whole_width(self, forward_batch):
+        return forward_batch.seq_lens_sum
+'''
+        self.assertEqual(
+            _band_closure_reads(source, "a_model.py"),
+            {"seq_lens": "a_model.py"},
+            "a band closure's read of the enclosing batch escaped the scan, or a child view or a "
+            f"whole-width read was counted: {_band_closure_reads(source, 'a_model.py')}",
+        )
+        hosts = [
+            path.name
+            for path in MODELS_PACKAGE.rglob("*.py")
+            if "super_chunk" in path.read_text(errors="replace")
+        ]
+        self.assertTrue(
+            hosts,
+            f"no model mentions super_chunk under {MODELS_PACKAGE}, so the root added to the "
+            "scan reads nothing at all",
+        )
 
     def test_a_refusal_field_refuses_only_while_it_holds_rows(self):
         """Off must not refuse, rows must: the two directions of the same declaration."""
