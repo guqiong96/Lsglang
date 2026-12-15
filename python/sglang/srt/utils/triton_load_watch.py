@@ -60,6 +60,62 @@ def install() -> None:
     _installed = True
 
 
+def preload_compiled_kernels() -> int:
+    """Device-load every Triton cubin this process has already compiled.
+
+    A specialization warmup compiled but never launched at full width (the QSA
+    slot resolver was only reached by a 250K prefill) still pays its module load
+    at first serve-time use, where the pools have almost no room. One sweep at
+    the top of the event loop moves every such load to idle time. Call it before
+    mark_serving_started() so the loads are not themselves diagnosed as late.
+
+    Returns the number of cubins loaded. The walk enumerates every live JIT
+    function's cache entries, so a specialization warmup compiled is swept;
+    anything the walk cannot see is still diagnosed by the late-load hook.
+    """
+    import gc
+
+    try:
+        from triton.compiler.compiler import CompiledKernel
+        from triton.runtime.jit import JITFunction
+    except ImportError:
+        return 0
+
+    loaded = 0
+    failed = 0
+    for obj in gc.get_objects():
+        try:
+            # A dead weakref proxy on the heap raises on even isinstance; the
+            # step_streams census learned this in a serving process.
+            if not isinstance(obj, JITFunction):
+                continue
+        except ReferenceError:
+            continue
+        for caches in obj.device_caches.values():
+            kernel_cache = caches[0]
+            for kernel in list(kernel_cache.values()):
+                if not isinstance(kernel, CompiledKernel) or kernel.module is not None:
+                    continue
+                try:
+                    kernel._init_handles()
+                except Exception:
+                    failed += 1
+                    logger.debug(
+                        "Triton preload failed for %s", kernel.name, exc_info=True
+                    )
+                    continue
+                loaded += 1
+    if failed:
+        logger.warning(
+            "Triton preload: %d compiled kernel(s) refused to load at init; "
+            "their first serve-time launch will pay a cold cuModuleLoad.",
+            failed,
+        )
+    if loaded:
+        logger.info("Preloaded %d compiled Triton kernel(s) at idle.", loaded)
+    return loaded
+
+
 def mark_serving_started() -> None:
     """Arm diagnostics for subsequent Triton compilations and device-loads."""
     global _serving_started

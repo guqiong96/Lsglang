@@ -2469,6 +2469,9 @@ class Scheduler(
         # Engine init (graph capture, warmups) is done; from here on any
         # Triton kernel device-load is a lazy first-use at serving time.
         triton_load_watch.install()
+        # Compiled-but-never-launched cubins load here, at idle, not at the
+        # first serve-time use under the pool's tight headroom.
+        triton_load_watch.preload_compiled_kernels()
         triton_load_watch.mark_serving_started()
 
         if use_mlx():
