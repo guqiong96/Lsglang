@@ -3266,6 +3266,20 @@ ALL_DECODER_LAYER_TYPES = {
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
     capture_final_mix = False
+    # Reserved by the runner before the KV pool sizes itself.
+    aux_pack_area = None
+
+    def reserve_aux_pack_area(
+        self, *, layer_ids, rows: int, dtype: torch.dtype, device
+    ) -> int:
+        if not layer_ids or rows <= 0:
+            return 0
+        self.aux_pack_area = torch.empty(
+            (int(rows), len(layer_ids) * int(self.config.hidden_size)),
+            dtype=dtype,
+            device=device,
+        )
+        return self.aux_pack_area.numel() * self.aux_pack_area.element_size()
 
     def _aux_collector(self, forward_batch: ForwardBatch):
         """Where this forward's captures go. The packer writes every capture
@@ -3275,7 +3289,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         num_captures = len(self.layers_to_capture)
         if forward_batch.aux_hidden_states_buffer is not None:
             return AuxHiddenStatePacker.for_batch(forward_batch, num_captures)
-        return AuxHiddenStatePacker(num_captures)
+        return AuxHiddenStatePacker(num_captures, area=self.aux_pack_area)
 
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
         num_layers = self.config.num_hidden_layers
@@ -4155,6 +4169,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             return
         if quantize_lm_head_to_fp8_block128(self.lm_head):
             logger.info("Quantized lm_head to FP8 e4m3 with 128x128 block scales")
+
+    def reserve_aux_pack_area(self, *, layer_ids, rows, dtype, device) -> int:
+        if not self.pp_group.is_last_rank or not layer_ids:
+            return 0
+        return self.model.reserve_aux_pack_area(
+            layer_ids=layer_ids, rows=rows, dtype=dtype, device=device
+        )
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics

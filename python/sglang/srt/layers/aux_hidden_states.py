@@ -59,6 +59,9 @@ class AuxHiddenStatePacker:
 
     Built with ``rows=CAP`` it instead accepts each capture in row bands, for a
     model whose forward runs inside the super-chunk inner loop.
+
+    ``area`` is standing packed storage reserved before the KV pool, sliced to the
+    forward's rows; without it the pack is allocated inside the forward.
     """
 
     def __init__(
@@ -66,6 +69,7 @@ class AuxHiddenStatePacker:
         num_captures: int,
         out: Optional[torch.Tensor] = None,
         rows: Optional[int] = None,
+        area: Optional[torch.Tensor] = None,
     ) -> None:
         self._num_captures = int(num_captures)
         self._buffer = out
@@ -79,6 +83,10 @@ class AuxHiddenStatePacker:
         self._rows = None if rows is None else int(rows)
         self._col = 0
         self._filled = 0
+        self._area = area
+        # Set when the packed buffer is a view of standing storage, so the census
+        # does not price the pack a second time as a step-held stream.
+        self._standing = False
 
     @classmethod
     def for_batch(
@@ -158,10 +166,15 @@ class AuxHiddenStatePacker:
         return self._buffer[lo:hi, start : start + self._feature_size]
 
     def _init_buffer(self, like: torch.Tensor, shape) -> None:
-        """Aliasing rule shared by both forms: reuse the buffer the batch already
-        owns when it fits, and say so loudly when it does not."""
+        """Aliasing rule shared by the three forms: the buffer a decode graph
+        owns, else a slice of the standing area, else fresh storage; each says so
+        loudly when it does not fit."""
         if self._buffer is None:
-            self._buffer = like.new_empty(shape)
+            if self._area is None:
+                self._buffer = like.new_empty(shape)
+            else:
+                self._buffer = self._area_view(like, shape)
+                self._standing = True
             self._declare_stream()
         elif (
             tuple(self._buffer.shape) != tuple(shape)
@@ -171,6 +184,21 @@ class AuxHiddenStatePacker:
                 f"aux hidden output buffer is {tuple(self._buffer.shape)} "
                 f"{self._buffer.dtype}, captures need {tuple(shape)} {like.dtype}"
             )
+
+    def _area_view(self, like: torch.Tensor, shape) -> torch.Tensor:
+        rows, width = int(shape[0]), int(shape[1])
+        if int(self._area.shape[1]) != width or self._area.dtype != like.dtype:
+            raise ValueError(
+                f"the aux pack area is {tuple(self._area.shape)} "
+                f"{self._area.dtype}, captures need {tuple(shape)} {like.dtype}"
+            )
+        if rows > int(self._area.shape[0]):
+            raise RuntimeError(
+                f"a forward of {rows} rows is wider than the "
+                f"{int(self._area.shape[0])}-row pack area, which is sized as wide "
+                "as one forward is allowed to be"
+            )
+        return self._area[:rows]
 
     def _declare_stream(self) -> None:
         """Say what the pack costs per token row: it is allocated inside this call, so it
@@ -184,7 +212,10 @@ class AuxHiddenStatePacker:
         per_row = (
             self._feature_size * self._num_captures * self._buffer.element_size()
         )
-        declare_step_stream_bytes("aux_hidden_pack", per_row)
+        if not self._standing:
+            declare_step_stream_bytes("aux_hidden_pack", per_row)
+        # Standing storage was charged to the pool profile where it was reserved;
+        # pricing it again here would be a second derivation of the same bytes.
         report_site_width("aux_hidden_pack", rows)
 
     def append(

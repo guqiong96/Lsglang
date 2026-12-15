@@ -989,6 +989,7 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        self.maybe_reserve_aux_pack_area()
 
         self.warm_late_triton_modules()
 
@@ -1197,6 +1198,51 @@ class ModelRunner:
             spec_algorithm=self.spec_algorithm,
             is_draft_worker=self.is_draft_worker,
         )
+
+    def maybe_reserve_aux_pack_area(self) -> None:
+        """Reserve what the spec draft's aux captures are packed into.
+
+        Packing happens inside a forward, so an unreserved pack is a serve-time
+        allocation under the pool's headroom; reserved here it is charged to the
+        pool profile instead, once.
+        """
+        reserve = getattr(self.model, "reserve_aux_pack_area", None)
+        if reserve is None or self.is_draft_worker:
+            if reserve is None and self.spec_aux_config.dflash_use_aux_hidden_state:
+                # A model that packs but reserves nothing pays for the pack at
+                # serve time, so say which model still needs the hook.
+                logger.info(
+                    "%s captures aux hidden states but reserves no pack area, so "
+                    "each forward allocates its own pack.",
+                    type(self.model).__name__,
+                )
+            return
+        if not self.spec_aux_config.dflash_use_aux_hidden_state:
+            return
+        if self.server_args.enable_two_batch_overlap:
+            # Two micro-batches of one step would pack into the one standing
+            # area, so there each forward keeps allocating its own pack.
+            logger.info(
+                "Two-batch overlap is on: the aux hidden-state pack stays a "
+                "per-forward allocation instead of one standing area."
+            )
+            return
+        from sglang.srt.model_executor.step_streams import step_rows
+
+        rows = step_rows()
+        reserved = reserve(
+            layer_ids=self.spec_aux_config.dflash_target_layer_ids,
+            rows=rows,
+            dtype=self.model_config.dtype,
+            device=self.device,
+        )
+        if reserved:
+            logger.info(
+                "Reserved %.2f GiB for the aux hidden-state pack (%d rows), "
+                "charged to the KV pool profile.",
+                reserved / 2**30,
+                rows,
+            )
 
     def get_pp_proxy_topk_size(self) -> Optional[int]:
         return misc_utils.resolve_pp_proxy_topk_size(
