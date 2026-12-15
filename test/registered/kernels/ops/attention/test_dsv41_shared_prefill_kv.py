@@ -10,9 +10,12 @@ import torch
 from sglang.srt.layers.attention import deepseek_v4_backend as backend
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     WORKSPACE_DIM,
+    _WORKSPACE_BUCKET_BYTES,
     CompressedGather,
     SparsePrefillKVBuffer,
 )
+
+_BUCKET_ROWS = _WORKSPACE_BUCKET_BYTES // (WORKSPACE_DIM * torch.bfloat16.itemsize)
 from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -136,7 +139,11 @@ def test_shared_compressed_dequant_lifetime():
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
             # Workspace replacement invalidates even an unchanged source identity.
-            obj.shared_compressed_prefill_workspaces[1].get(256 + step * 256)
+            # Cross a bucket each step so the growth really moves the buffer;
+            # growth inside one bucket must not change its address.
+            obj.shared_compressed_prefill_workspaces[1].get(
+                256 + (step + 1) * _BUCKET_ROWS
+            )
             active[0] = True
             before = len(calls)
             actual = forward(2)

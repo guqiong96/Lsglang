@@ -44,6 +44,8 @@ from sglang.srt.utils.device import async_h2d
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
 # output: 448 fp8 nope (dequanted) + 64 bf16 rope = 512.
 WORKSPACE_DIM = DIM_NOPE + DIM_ROPE
+# One growth step of SparsePrefillKVBuffer, in bytes.
+_WORKSPACE_BUCKET_BYTES = 32 << 20
 DSV4_Q8KV8_PREFILL_ENV = "SGLANG_DSV4_Q8KV8_PREFILL"
 
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
@@ -114,11 +116,16 @@ class SparsePrefillKVBuffer:
 
     def _reserve(self, num_tokens: int, dtype: torch.dtype) -> torch.Tensor:
         assert num_tokens > 0
+        row_bytes = WORKSPACE_DIM * dtype.itemsize
+        # Bucket the capacity: growing one context length at a time must not move
+        # this buffer's address -- each freed exact-size block leaves a hole.
+        rows_per_bucket = max(1, _WORKSPACE_BUCKET_BYTES // row_bytes)
+        capacity = -(-num_tokens // rows_per_bucket) * rows_per_bucket
         current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
         current_dtype = self._buffer.dtype if self._buffer is not None else None
-        if num_tokens > current_capacity or dtype != current_dtype:
+        if capacity > current_capacity or dtype != current_dtype:
             self._buffer = torch.empty(
-                (num_tokens, 1, WORKSPACE_DIM),
+                (capacity, 1, WORKSPACE_DIM),
                 dtype=dtype,
                 device=self.device,
             )
