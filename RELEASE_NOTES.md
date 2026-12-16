@@ -1,3 +1,18 @@
+# lsglang 1.8.6 (from 1.8.5)
+
+Needs lk_moe 2.9.4 -- the two ship as a pair.
+
+```
+pip install lsglang==1.8.6
+```
+
+Follows upstream sglang main at 79da21d7a6, 2026-12-15.
+
+A long prefill needs less memory while it runs. A prompt long enough to run in pieces writes each
+piece into the rows it owns, so the card holds one forward's width once instead of twice, and on a
+DeepSeek-V4 checkpoint the scratch that scoring the index over a long context needs is bounded by a
+byte budget rather than by the context length. Prompts that ran before answer the same.
+
 # lsglang 1.8.5 (from 1.8.4)
 
 Needs lk_moe 2.9.4 -- the two ship as a pair.
