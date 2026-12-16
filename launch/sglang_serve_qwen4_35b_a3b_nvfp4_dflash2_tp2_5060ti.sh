@@ -52,7 +52,7 @@ sglang serve --sleep-on-idle \
   --model /home/guqiong/Models/Qwen4-35B-A3B-NVFP4 \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
   --host 0.0.0.0 \
-  --port 8072 \
+  --port 8070 \
   --admin-api-key lkmoe-admin \
   --trust-remote-code \
   --tensor-parallel-size 2 \
