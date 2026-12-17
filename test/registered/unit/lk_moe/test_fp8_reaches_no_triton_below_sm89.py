@@ -252,8 +252,9 @@ if component == "moe":
     def go():
         outs = []
         for A, W, scale, top_k, out_width in STAGES:
+            # A 4th positional is ignore_invalid_expert, not an expert map.
             sorted_ids, expert_ids, padded = moe_align_block_size(
-                ids, config["BLOCK_SIZE_M"], E, None)
+                ids, block_size=config["BLOCK_SIZE_M"], num_experts=E)
             out = torch.empty(A.shape[0], top_k, out_width, dtype=torch.bfloat16,
                               device=device)
             invoke_fused_moe_kernel(
