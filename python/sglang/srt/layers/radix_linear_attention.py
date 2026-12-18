@@ -38,6 +38,17 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
+def _projected_row_bytes(
+    mixed_qkv: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
+) -> int:
+    """Bytes the projections carry per row: one tensor, or the fused arm's halves."""
+    parts = mixed_qkv if isinstance(mixed_qkv, tuple) else (mixed_qkv,)
+    rows = parts[0].shape[0]
+    if rows == 0:
+        return 0
+    return sum(t.numel() * t.element_size() for t in parts) // rows
+
+
 class RadixLinearAttention(nn.Module):
     """
     The Linear Attention Layer Implementation.
@@ -95,13 +106,11 @@ class RadixLinearAttention(nn.Module):
         b: torch.Tensor,
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
-        # This tensor may be a band view of the projection's buffer, so price a row and let the
-        # instrument multiply: quoting numel() would price one band and miss the rest of the step.
-        if mixed_qkv.shape[0] > 0:
-            declare_step_stream_bytes(
-                "linear_attn_proj",
-                mixed_qkv.numel() * mixed_qkv.element_size() // mixed_qkv.shape[0],
-            )
+        # The fused decode arm hands a tuple of the projection halves; a tensor may be a
+        # band view, so price a row and let the instrument multiply for the whole step.
+        row_bytes = _projected_row_bytes(mixed_qkv)
+        if row_bytes:
+            declare_step_stream_bytes("linear_attn_proj", row_bytes)
         if (
             is_in_prefill_graph_scope()
             and is_extend

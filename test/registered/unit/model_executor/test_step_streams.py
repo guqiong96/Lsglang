@@ -538,5 +538,19 @@ class StepStreamsTest(unittest.TestCase):
         )
 
 
+    def test_the_fused_decode_tuple_and_the_split_tensor_price_the_same_row(self):
+        # Must-fail control: pricing only the first tuple half, or reading .shape off the
+        # fused arm's tuple, is what broke plain decode; the unequal controls say both halves count.
+        from sglang.srt.layers.radix_linear_attention import _projected_row_bytes
+
+        qkvz = torch.zeros(8, 64, dtype=torch.bfloat16)
+        ba = torch.zeros(8, 16, dtype=torch.bfloat16)
+        joined = torch.zeros(8, 80, dtype=torch.bfloat16)
+        self.assertEqual(_projected_row_bytes(joined), 80 * 2)
+        self.assertEqual(_projected_row_bytes((qkvz, ba)), 80 * 2)
+        self.assertNotEqual(_projected_row_bytes((qkvz,)), 80 * 2)
+        self.assertEqual(_projected_row_bytes(torch.zeros(0, 80, dtype=torch.bfloat16)), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
