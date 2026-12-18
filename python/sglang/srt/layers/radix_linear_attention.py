@@ -32,6 +32,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
 )
+from sglang.srt.model_executor.step_streams import declare_step_stream_bytes
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -94,6 +95,13 @@ class RadixLinearAttention(nn.Module):
         b: torch.Tensor,
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
+        # This tensor may be a band view of the projection's buffer, so price a row and let the
+        # instrument multiply: quoting numel() would price one band and miss the rest of the step.
+        if mixed_qkv.shape[0] > 0:
+            declare_step_stream_bytes(
+                "linear_attn_proj",
+                mixed_qkv.numel() * mixed_qkv.element_size() // mixed_qkv.shape[0],
+            )
         if (
             is_in_prefill_graph_scope()
             and is_extend
@@ -111,6 +119,12 @@ class RadixLinearAttention(nn.Module):
                 (1, seq_len, self.num_v_heads, self.head_v_dim),
                 dtype=mixed_qkv.dtype,
                 device=mixed_qkv.device,
+            )
+            # The same stream the backend would allocate for itself: priced here because this
+            # arm makes it instead of the backend.
+            declare_step_stream_bytes(
+                "linear_attn_out",
+                self.num_v_heads * self.head_v_dim * output.element_size(),
             )
             if is_in_breakable_cuda_graph() and _linear_extend_in_graph():
                 _linear_attention_with_output_impl(

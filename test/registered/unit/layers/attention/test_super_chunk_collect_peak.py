@@ -142,6 +142,48 @@ class TestNoWholeWidthJoinAnywhere(unittest.TestCase):
                     offenders.append(f"{path.relative_to(root)}:{node.lineno}")
         self.assertEqual([], offenders, "a whole-width collect-then-cat")
 
+    def test_a_wide_forward_names_why_it_ran_untiled_without_a_debug_switch(self):
+        # A step's room is judged against what a whole-width forward holds, so the case where the
+        # wrapper declines a wide forward has to say its reason without a debug switch.
+        source = Path(__file__).resolve().parents[5] / "python" / "sglang" / "srt"
+        module = source / "layers" / "attention" / "super_chunk_backend.py"
+        tree = ast.parse(module.read_text(), str(module))
+        init = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "init_forward_metadata"
+        )
+        announced = [
+            node
+            for node in ast.walk(init)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "warning"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value.startswith("[super-chunk] a forward of")
+        ]
+        self.assertEqual(1, len(announced), "no wide-forward refusal line")
+        parents = {}
+        for node in ast.walk(init):
+            for child in ast.iter_child_nodes(node):
+                parents[id(child)] = node
+        guarded = []
+        cursor = announced[0]
+        while id(cursor) in parents:
+            cursor = parents[id(cursor)]
+            if isinstance(cursor, ast.If):
+                guarded.append(cursor)
+        names = {
+            word.id
+            for test in (guard.test for guard in guarded)
+            for word in ast.walk(test)
+            if isinstance(word, ast.Name)
+        }
+        self.assertNotIn("_SC_DEBUG", names, "the refusal line is behind the debug switch")
+        self.assertIn("rows", names, "the refusal is not keyed on how wide the forward is")
+
 
 if __name__ == "__main__":
     unittest.main()

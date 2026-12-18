@@ -68,6 +68,7 @@ from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.step_streams import declare_step_stream_bytes
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -2034,6 +2035,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
                             shape,
                             dtype=core_attn_out.dtype,
                             device=core_attn_out.device,
+                        )
+                        # The band's buffer is the step's output, so price it per row: the promise
+                        # is then the whole step's buffer, not the band that ran first.
+                        declare_step_stream_bytes(
+                            "linear_attn_out",
+                            outs.numel() * outs.element_size() // actual_seq_len,
                         )
                     _write_token_axis(outs, core_attn_out, lo)
                     # Released before the next band allocates, so one band's rows

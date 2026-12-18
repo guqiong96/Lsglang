@@ -48,6 +48,14 @@ _MAX_ATTEMPTS = 16
 _ATTEMPTS = [0]
 _AUDITED = [False]
 
+# The boot audit prices the promise at the full width but scans while warmup still runs narrow, so
+# a block only a whole-width forward makes was a band when that table was printed.
+_CENSUSED = [False]
+
+# Rows of the step whose metadata was built last, when that step is a whole one: a banded step
+# hands its layers child batches, so only the metadata sees the width the scan is looking for.
+_ARMED = [0]
+
 # How deep a value is opened for the tensors it carries: pool, its buffer list, the tensor.
 _STREAM_DEPTH = 3
 
@@ -62,6 +70,8 @@ def reset_step_streams() -> None:
     _STAND_INS.clear()
     _ATTEMPTS[0] = 0
     _AUDITED[0] = False
+    _CENSUSED[0] = False
+    _ARMED[0] = 0
 
 
 def step_rows() -> int:
@@ -72,7 +82,7 @@ def step_rows() -> int:
     return int(get_forward_token_width(get_schedule().chunked_prefill_size))
 
 
-def _published_step_rows() -> Optional[int]:
+def published_step_rows() -> Optional[int]:
     """`step_rows()`, or None where no server published a schedule and no step runs."""
     try:
         return step_rows()
@@ -228,7 +238,7 @@ def report_site_width(site: str, rows: int, rounds: int = 1) -> None:
     if seen is not None and rows <= seen[0]:
         return
     _SEEN_ROWS[site] = (rows, int(rounds))
-    width = _published_step_rows()
+    width = published_step_rows()
     verdict = "no step"
     if width is not None:
         verdict = "tiled" if rows <= width else "WIDER THAN ONE FORWARD"
@@ -396,6 +406,41 @@ def report(inner: int, promise_bytes: Optional[int], cover=()) -> list[str]:
     return lines
 
 
+def census_arm(rows: int) -> None:
+    """Record the rows of the step whose metadata was just built; the scan happens inside it.
+
+    A banded step hands its layers child views, so a layer alone would read one band as the step's
+    width. Only the wrapper's metadata sees the whole step's rows.
+    """
+    _ARMED[0] = int(rows)
+
+
+def census_full_width_step(inner: int, rows: int, where: str) -> bool:
+    """Scan the first whole-width step, once. True when this call is the one that scanned.
+
+    The boot audit's scan runs on the FIRST forward that promised something, and warmup starts
+    narrow, so this is the one scan of the widths the scheduler is actually allowed to admit. Only
+    the row verdict is made: at a layer boundary the pools are not in the cover, and a pool the
+    cover misses reads as a block large enough to OOM the step.
+    """
+    if _CENSUSED[0] or torch.cuda.is_current_stream_capturing():
+        return False
+    width = published_step_rows()
+    if width is None or max(int(_ARMED[0]), int(rows)) < int(width):
+        return False
+    _CENSUSED[0] = True
+    logger.info(
+        "[step-streams] census at a whole-width forward: site=%s rows=%d armed=%d inner=%d",
+        where,
+        int(rows),
+        int(_ARMED[0]),
+        int(inner),
+    )
+    for line in report(int(inner), None):
+        logger.info("%s", line)
+    return True
+
+
 def audit_boot(room_bytes: int, inner: int, cover=()) -> None:
     """Price what a step promises against what the boot leaves it, and say so.
 
@@ -453,12 +498,15 @@ __all__ = [
     "audit_after_forward",
     "audit_boot",
     "bytes_per_row",
+    "census_arm",
+    "census_full_width_step",
     "census_over_inner",
     "declare_step_stream_bytes",
     "declare_step_stream_cap",
     "declare_step_streams",
     "report",
     "report_site_width",
+    "published_step_rows",
     "reset_step_streams",
     "step_rows",
     "step_stream_peak_bytes",

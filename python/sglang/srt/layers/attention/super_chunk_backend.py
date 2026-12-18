@@ -34,20 +34,23 @@ import torch
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
 )
-from sglang.srt.model_executor.step_streams import token_axis
+from sglang.srt.model_executor.step_streams import (
+    census_arm,
+    census_full_width_step,
+    published_step_rows,
+    token_axis,
+)
 from sglang.srt.utils import logger
 from sglang.srt.utils.common import (
     is_super_chunk_debug,
     super_chunk_loop_disabled,
 )
 
-# One line per process, not per wrapper instance: the wrapper is built per
-# layer, so a per-instance guard prints the same line once per layer per rank.
-# One-shot diagnostics (which plan was taken, why the wrapper declined). Off
-# by default: they are useful while chasing a layout bug and pure noise in a
-# production boot log. The name is parsed once, in the LK_* registry.
+# One line per process, not per wrapper instance: the wrapper is built per layer.
+# Declining a WIDE forward is not behind the switch: that step needs the room covered.
 _SC_DEBUG = is_super_chunk_debug()
 _SC_WARNED_REASONS = set()
+_SC_WIDE_REFUSALS = set()
 
 # Values that address a space a child view cannot express, each one a feature whose layout is
 # not the wrapper's sequential [lo, hi) one; one counts only while it holds rows.
@@ -697,6 +700,7 @@ class SuperChunkAttnBackend(AttentionBackend):
         ]
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        census_arm(int(forward_batch.extend_num_tokens or 0))
         reason = _super_chunk_unsupported_reason(
             forward_batch,
             self.inner_size,
@@ -716,6 +720,22 @@ class SuperChunkAttnBackend(AttentionBackend):
             self._active = False
             self._child_batches = None
             self._child_bounds = None
+            # One announcement per reason, and only for a forward wide enough that running it
+            # untiled is what the step's room has to pay for.
+            rows = int(forward_batch.extend_num_tokens or 0)
+            width = published_step_rows()
+            if (
+                width is not None
+                and reason not in _SC_WIDE_REFUSALS
+                and 2 * rows >= width
+            ):
+                _SC_WIDE_REFUSALS.add(reason)
+                logger.warning(
+                    "[super-chunk] a forward of %d rows runs untiled: reason=%s inner=%s",
+                    rows,
+                    reason,
+                    self.inner_size,
+                )
             if _SC_DEBUG and reason not in _SC_WARNED_REASONS:
                 _SC_WARNED_REASONS.add(reason)
                 logger.warning(
@@ -768,6 +788,11 @@ class SuperChunkAttnBackend(AttentionBackend):
         b: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        census_full_width_step(
+            self.inner_size,
+            int(getattr(forward_batch, "extend_num_tokens", 0) or 0),
+            "attn",
+        )
         if self._primary_in_late_layer_tail():
             # Decoder SWA bounded replay tail: q/k/v are the tail-gathered
             # rows and the primary already holds the matching metadata.

@@ -15,6 +15,7 @@ from sglang.srt.model_executor import step_streams
 
 WIDTH = 32768
 MODULE = os.path.abspath(step_streams.__file__)
+SRT = os.path.dirname(os.path.dirname(MODULE))
 HAS_CUDA = torch.cuda.is_available()
 
 
@@ -137,6 +138,56 @@ class StepStreamsTest(unittest.TestCase):
         with self.assertLogs(level="INFO") as seen:
             step_streams.report_site_width("handoff", WIDTH)
         self.assertIn("-> tiled", seen.output[0])
+
+    @unittest.skipUnless(HAS_CUDA, "the census reads the capture flag")
+    def test_the_census_scans_the_whole_step_not_a_band_or_a_warmup(self):
+        with patch.object(step_streams, "published_step_rows", return_value=WIDTH):
+            warmup = step_streams.census_full_width_step(1024, WIDTH // 4, "attn")
+            self.assertFalse(warmup, "a narrow warmup step is not the whole step")
+            step_streams.census_arm(WIDTH)
+            with self.assertLogs(level="INFO") as seen:
+                banded = step_streams.census_full_width_step(1024, WIDTH // 32, "attn")
+            self.assertTrue(banded, "a banded layer of an armed step never scanned")
+            again = step_streams.census_full_width_step(1024, WIDTH, "attn")
+        self.assertFalse(again)
+        self.assertIn("census at a whole-width forward", seen.output[0])
+        self.assertIn(f"armed={WIDTH}", seen.output[0])
+
+    def test_every_whole_width_linear_attn_stream_is_priced(self):
+        # Must-fail control: a kernel that stops declaring its scratch drops the term, and this
+        # name lookup is the thing that says so.
+        files = (
+            "layers/attention/linear/gdn_backend.py",
+            "layers/radix_linear_attention.py",
+        )
+        source = {}
+        for name in files:
+            with open(os.path.join(SRT, name)) as handle:
+                source[name] = handle.read()
+        for name in ("linear_attn_proj", "linear_attn_out"):
+            priced = [path for path, text in source.items() if f'"{name}"' in text]
+            self.assertTrue(priced, f"nothing prices the {name} stream")
+        for path, text in source.items():
+            tree = ast.parse(text, path)
+            called = {
+                node.func.id
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id.startswith("declare_step_stream")
+            }
+            bound = set()
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ImportFrom) or node.module != (
+                    "sglang.srt.model_executor.step_streams"
+                ):
+                    continue
+                bound |= {alias.asname or alias.name for alias in node.names}
+            self.assertEqual(
+                set(),
+                called - bound,
+                f"{path} declares a step stream through a symbol it never imports",
+            )
 
     def test_the_boot_raises_when_a_step_promises_more_than_the_room(self):
         step_streams.declare_step_stream_bytes("aux_hidden_pack", 20480)
