@@ -45,6 +45,8 @@ def _kv(total, fp4, gen):
     return dequantize_compressed_kv_fp4(codes, scales).to(torch.bfloat16).contiguous()
 
 
+# The BF16 KV path falls back to sparse_gqa_fwd_interface_triton and the FP4 KV
+# path to sparse_gqa_fwd_interface_triton_ck; the SM120 kernel must match both.
 # Bit-exactness against Triton is a toolchain claim (its exp lowering differs
 # across builds), so one bf16 ulp is the cross-implementation contract here.
 def _assert_within_one_ulp(actual: torch.Tensor, expected: torch.Tensor) -> None:

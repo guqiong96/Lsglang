@@ -614,6 +614,10 @@ POSITIONAL_FIELD_ORDER = (
     "training_free_loop",
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
+    "dsv41_lora_can_fuse_wqa_wkv",
+    "mm_preprocessing_device",
+    "_allow_legacy_dspine",
+    "metrics_server_port",
     # Declared without a slot here, so collect_input_fields appends it after
     # every listed field; stating it last keeps that slot.
     "enable_fp8_lm_head",

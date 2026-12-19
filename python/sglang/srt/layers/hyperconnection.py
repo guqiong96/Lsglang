@@ -458,6 +458,52 @@ class GatedResidual(nn.Module):
             None if gate is None else _SM120Gate(gate),
         )
 
+    def _sm120_boundary_mix(
+        self, hyper_input: torch.Tensor, pending: Optional[_PendingCombine]
+    ):
+        """Fused SM120 mix for one Qwen request's rows (<= 16), applying a pending combine first;
+        None when the operands do not fit it."""
+        if not (
+            self._sm120_boundary_ok
+            and hyper_input.ndim == 2
+            and 1 <= hyper_input.shape[0] <= min(16, _sm120_qwen_request_rows())
+            and not is_batch_invariant_mode_enabled()
+        ):
+            return None
+        from sglang.kernels.ops.gemm.hc_boundary_sm120 import hc_boundary_sm120
+        from sglang.kernels.ops.gemm.hc_mix_sm120 import can_use_hc_mix_sm120
+
+        down = self.input_mix_weight_down.weight
+        up = self.input_mix_weight_up.weight
+        source = hyper_input if pending is None else pending.residual
+        if not can_use_hc_mix_sm120(
+            source, down, up, self.hc_count, self.hidden_size, self.hc_norm.weight
+        ):
+            return None
+        if pending is not None and not (
+            pending.block_output.is_contiguous()
+            and pending.block_output.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+        ):
+            return None
+        mixed, combined, normed, gate = hc_boundary_sm120(
+            source,
+            self.hc_norm.weight,
+            down,
+            up,
+            self.block_inject_weight.weight if self._use_combine else None,
+            self.hc_norm.variance_epsilon,
+            combine=(
+                None if pending is None else (pending.block_output, pending.gate.dots)
+            ),
+            x_out=None if pending is None else hyper_input,
+        )
+        return mixed, (
+            combined,
+            normed,
+            None if gate is None else _SM120Gate(gate),
+        )
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -715,6 +761,13 @@ class GatedResidual(nn.Module):
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )
             return out, (sumsq if next_norm is not None else None)
+        if isinstance(partials, _SM120Gate):
+            if next_norm is not None and block_output.shape[0] > 0:
+                # The next stage's mix fills the placeholder before any read of it.
+                return torch.empty_like(hyper_input), _PendingCombine(
+                    block_output, hyper_input, partials
+                )
+            return self.combine(block_output, residuals), None
         if (
             partials is not None
             and next_norm is not None
@@ -774,6 +827,8 @@ class GatedResidual(nn.Module):
             return hc_apply_inject(
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )[0]
+        if isinstance(partials, _SM120Gate):
+            return _apply_sm120_gate(block_output, hyper_input, partials.dots)
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,

@@ -1,3 +1,4 @@
+import contextlib
 import sys
 import tempfile
 import threading
@@ -10,6 +11,7 @@ import pytest
 import torch
 from transformers import LlamaConfig
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -933,6 +935,49 @@ def test_accept_commits_the_block_in_one_launch_into_the_accept_ring(
     assert len(launches) == (0 if branch == "triton_failed" else 2)
 
 
+@pytest.mark.parametrize("with_cutoff", [False, True])
+def test_selector_broadcasts_sampled_decision_before_commit(with_cutoff):
+    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+    candidates = torch.tensor([[9, 1]])
+    accept_len = torch.tensor([1], dtype=torch.int32)
+    bonus = torch.tensor([7])
+    cap_trim_lens = torch.tensor([0], dtype=torch.int32)
+    sync_tensors = []
+
+    def sync(site, tensor):
+        assert site == worker_mod.SpecTpSyncSite.DFLASH_SELECTOR
+        sync_tensors.append(tensor)
+        if tensor is accept_len:
+            tensor.zero_()
+        if tensor is bonus:
+            tensor.fill_(8)
+
+    worker = SimpleNamespace(
+        _selector_sample=(object(), object()),
+        _selector_sampling_accept=lambda **kwargs: (accept_len, bonus, cap_trim_lens),
+        _use_triton_accept_bonus=False,
+        _tp_sync=SimpleNamespace(sync=sync),
+    )
+    accept = worker_mod.DFlashWorkerV2._accept_block(
+        worker,
+        candidates=candidates,
+        next_token_logits=None,
+        sampling_info=None,
+        draft_input=object(),
+        prefix_lens=torch.tensor([3]),
+        bs=1,
+        cutoff_verify_lens=torch.tensor([2]) if with_cutoff else None,
+    )
+    expected = [accept_len, bonus]
+    if with_cutoff:
+        expected.append(cap_trim_lens)
+    assert list(map(id, sync_tensors)) == list(map(id, expected))
+    assert accept.accept_lens.tolist() == [1]
+    assert accept.tokens.tolist() == [[8, 0]]
+    assert accept.new_seq_lens.tolist() == [4]
+
+
 def test_grouped_conv_supports_runtime_block_sizes():
     """The conv indexes a position inside the block, so it must follow whatever
     block size the worker resolved -- including one that is not a power of two."""
@@ -1312,6 +1357,52 @@ class TestDFlashHotVocabulary(CustomTestCase):
         model = self._model(torch.float32)
         model.refresh_hot_vocab()
         self.assertIsNone(model.hot_head_weight)
+
+    def test_tied_embedding_head_takes_a_token_map(self):
+        """A head tied to a plain nn.Embedding (Gemma 4) has no tp_size; mapping it
+        must still bind, and candidates stay global ids."""
+        model = self._model(torch.float32)
+        tied = torch.nn.Embedding(11, 8)
+        with torch.no_grad():
+            tied.weight.copy_(model.lm_head.weight[:11])
+        model.lm_head = tied
+        model.set_hot_vocab(torch.tensor([10, 2, 7, 0, 9]))
+        ids, _ = model.compute_candidates(torch.ones(6, 8))
+        self.assertEqual(ids.tolist(), [[10, 9, 7]] * 6)
+
+    def test_sharded_head_over_another_group_is_rejected_once(self):
+        """The TP-group check runs only for a vocab-sharded head (one head-type
+        check per proposal), and still rejects a head sharded elsewhere."""
+        from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
+
+        head = SimpleNamespace(
+            weight=torch.zeros(8, 4),
+            tp_size=2,
+            org_vocab_size=8,
+            shard_indices=SimpleNamespace(num_org_elements=4, org_vocab_start_index=0),
+        )
+        with mock.patch(
+            "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
+            return_value=SimpleNamespace(tp_size=4),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "enable-dp-lm-head"):
+                candidate_topk(torch.zeros(2, 4), head, 2)
+
+    def test_hot_head_copy_lives_in_the_weights_region(self):
+        """With the memory saver, releasing the weights must release the copy too."""
+        regions = []
+
+        class Adapter:
+            @contextlib.contextmanager
+            def region(self, tag, enable_cpu_backup=False):
+                regions.append(tag)
+                yield
+
+        model = self._model(torch.float32)
+        model.set_hot_vocab(
+            torch.tensor([10, 2, 7, 0, 9]), memory_saver_adapter=Adapter()
+        )
+        self.assertEqual(regions, [GPU_MEMORY_TYPE_WEIGHTS])
 
     def test_invalid_map_does_not_replace_an_existing_valid_binding(self):
         """Failed startup binding must not partially replace an admitted map."""

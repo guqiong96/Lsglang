@@ -68,6 +68,7 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4E4M3Block16KVCacheMethod,
 )
+from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
@@ -2063,10 +2064,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
         max_seqlen = max(sequence_lens, default=1)
+        has_prefix = any(prefix_lens)
+        # Only a fresh, unpadded SM120 prefill of more than 512 rows takes the kernel.
         is_fresh_unpadded = (
-            not any(prefix_lens) and sum(extend_lens) == q.shape[0] and q.shape[0] > 512
+            not has_prefix
+            and _sm120_fp4_sparse_decode()
+            and q.shape[0] > 512
+            and sum(extend_lens) == q.shape[0]
         )
-        if not any(prefix_lens) and fp4_kv is None:
+        if not has_prefix and fp4_kv is None:
             q_contig = q.contiguous()
             k_valid = k[:num_valid_rows].contiguous()
             v_valid = v[:num_valid_rows].contiguous()
@@ -2117,7 +2123,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         sequence_lens_tensor = torch.tensor(
             sequence_lens, dtype=torch.int32, device=q.device
         )
-        max_seqlen = max(sequence_lens, default=1)
         if save_kv_cache and fp4_kv is None:
             # Every selected token, prefix or new, is in the pool now, so read
             # it in place instead of packing each request's whole context per
@@ -2194,16 +2199,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 k_scales=kv_scales[0],
                 v_scales=kv_scales[1],
             )
-        output = sparse_gqa_fwd_interface_triton_ck(
-            q.contiguous(),
-            packed_k,
-            packed_v,
-            topk_indices,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            sequence_lens_tensor,
-            layer.scaling,
-        )
         q_contig = q.contiguous()
         output = None
         if is_fresh_unpadded:
@@ -2811,6 +2806,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices = topk_indices.to(torch.int32).contiguous()
         if (
             _sm120_fp4_sparse_decode()
+            # One request's rows (a decode token or its verify tokens); larger
+            # batches keep the shared paths below.
+            and q.shape[0] <= sm120_qwen_request_rows()
             and q.dtype == torch.bfloat16
             # FP4 pools are token-major; a BF16 pool may also be HND [pages, heads, page, D].
             and (k_buffer.dim() == 3 or (kv_scales is None and k_buffer.dim() == 4))

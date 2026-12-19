@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
 
@@ -164,6 +164,27 @@ class AuxHiddenStatePacker:
         start = self._col * self._feature_size
         self._filled += hi - lo
         return self._buffer[lo:hi, start : start + self._feature_size]
+    def slot_of(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
+        """``slot`` for a capture of ``shape`` and ``dtype``; needs the ``out``
+        buffer, for a producer that has no tensor of the capture's dtype. A packer
+        built with a row count takes its captures through ``slot(rows=...)``."""
+        if self._rows is not None or self._buffer is None:
+            raise RuntimeError(
+                "slot_of takes a whole capture; this packer was built with a row"
+                " count, i.e. for bands, or has no buffer of its own"
+            )
+        feature_size = int(shape[-1])
+        if self._feature_size is None:
+            full = (*shape[:-1], feature_size * self._num_captures)
+            if tuple(self._buffer.shape) != tuple(full) or self._buffer.dtype != dtype:
+                raise ValueError(
+                    f"aux hidden output buffer is {tuple(self._buffer.shape)} "
+                    f"{self._buffer.dtype}, captures need {full} {dtype}"
+                )
+            self._feature_size = feature_size
+        start = self._idx * self._feature_size
+        self._idx += 1
+        return self._buffer[..., start : start + self._feature_size]
 
     def _init_buffer(self, like: torch.Tensor, shape) -> None:
         """Aliasing rule shared by the three forms: the buffer a decode graph
