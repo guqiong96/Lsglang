@@ -60,10 +60,14 @@ class TestNvFp4MoeDispatch(CustomTestCase):
         )
         layer = FusedMoE.__new__(FusedMoE)
         draft_prefix = "stages.0.mlp.experts"
+        capabilities = {"sm90": (9, 0), "sm100": (10, 0), "sm120": (12, 0)}
 
         with (
             published_topology(moe_runner_backend="marlin"),
             mock.patch.object(modelopt_quant, "get_platform") as get_platform,
+            mock.patch.object(
+                modelopt_quant, "_worker_device_capability"
+            ) as worker_capability,
             mock.patch.object(modelopt_quant, "ModelOptNvFp4FusedMoEMethod") as nvfp4,
         ):
             initialize_moe_config()
@@ -82,6 +86,8 @@ class TestNvFp4MoeDispatch(CustomTestCase):
                     get_platform.return_value = SimpleNamespace(
                         is_sm90=arch == "sm90", is_sm120=arch == "sm120"
                     )
+                    # The TRT-LLM arm asks this worker's GPU, not the platform flag.
+                    worker_capability.return_value = capabilities[arch]
                     self.assertIsInstance(
                         config.get_quant_method(layer, draft_prefix), expected
                     )
