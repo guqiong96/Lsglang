@@ -2047,11 +2047,17 @@ class ModelRunner:
             load_group=self.load_group, deferred=self.startup_weight_load is not None
         ):
             self._finish_model_load(
-                tic_total=tic_total, before_avail_memory=before_avail_memory
+                tic_total=tic_total,
+                before_avail_memory=before_avail_memory,
+                allocated_before_weights=allocated_before_weights,
             )
 
     def _finish_model_load(
-        self, *, tic_total: float, before_avail_memory: float
+        self,
+        *,
+        tic_total: float,
+        before_avail_memory: float,
+        allocated_before_weights: Optional[int],
     ) -> None:
         # Same leaf `configure_kv_cache_dtype` reads: the bag, not the startup
         # record, so the FP8 gate and the pool cannot disagree after an
