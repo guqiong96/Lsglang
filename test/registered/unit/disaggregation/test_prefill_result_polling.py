@@ -981,6 +981,8 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
     and for process_prefill_chunk to send a chunk."""
 
     _on_step_launch = Scheduler._on_step_launch
+    _step_stream_audited = Scheduler._step_stream_audited
+    _audit_step_streams = Scheduler._audit_step_streams
 
     def __init__(self):
         self.scheduler_stage_metrics = None

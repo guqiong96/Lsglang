@@ -97,6 +97,8 @@ class _StubFusedMoE:
         self.moe_tp_rank = 0
         self.use_padded_loading = use_padded_loading
         self.use_presharded_weights = use_presharded_weights
+        # The real layer sets this unconditionally (layer.py:1879).
+        self.is_gpu_resident_layer = False
         self._has_fused_shared = has_fused_shared
         self._num_local_routed = NUM_LOCAL_ROUTED
         self.moe_runner_config = SimpleNamespace(is_gated=True)

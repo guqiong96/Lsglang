@@ -205,6 +205,7 @@ class TestQuarkMxfp4MoEPaddedTpLoading(CustomTestCase):
             use_presharded_weights=False,
             moe_tp_rank=rank,
             moe_tp_size=self.TP,
+            is_gpu_resident_layer=False,  # layer.py:1879 sets it on the real layer
         )
 
         def fused_moe_weight_loader(param, w, name, shard_id, expert_id):
