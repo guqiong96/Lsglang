@@ -119,6 +119,7 @@ class TestModelSlimMapping(CustomTestCase):
                 quant_config=cfg,
                 wo_a_fp8=False,
                 use_npu_arch35_mxfp8_wo_a=False,
+                _nvme_engram_loaded=False,
                 num_fused_shared_experts=0,
                 post_load_weights=lambda **_: None,
                 _prewarm_mhc_kernels=lambda: None,
