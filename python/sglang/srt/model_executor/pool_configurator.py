@@ -369,6 +369,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
     coeff = cell_size; bias = double-buffered KV-shard scratch, otherwise zero.
     """
 
+    # Declared on the class so every instance has it: a configurator built with
+    # __new__ (as the pool-sizing tests do) never runs __init__.
+    _qsa_kv_offload = None
+
     def __init__(self, kvc: KVCacheConfigurator):
         self._kvc = kvc
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
