@@ -221,6 +221,7 @@ class TestQwen4ExpAbortedForward(CustomTestCase):
         model.layers = [_FailingLayer(), SimpleNamespace(ple=ple)]
         model._start_layer, model._end_layer = 0, 2
         model.has_ple = True
+        model.layers_to_capture = []
         model.ple_ngram_size = model.ple_ngram_eos_token_id = None
         model.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
         forward_batch = SimpleNamespace(

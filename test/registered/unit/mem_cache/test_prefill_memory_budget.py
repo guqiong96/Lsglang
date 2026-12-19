@@ -568,6 +568,7 @@ class _RetiringWindows(RadixCache):
     def __init__(self, windows, *, page_size, rows, reprefill_tail=0):
         self.disable = False
         self.windows = dict(windows)
+        self.page_size = page_size
         self.reprefill_tail = reprefill_tail
         self.freed = dict.fromkeys(self.windows, 0)
         self.req_to_token_pool = SimpleNamespace(
