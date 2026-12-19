@@ -184,10 +184,18 @@ class TestMovesAgainstRunningCopies(CustomTestCase):
             )
 
     def test_end_flush_does_not_wait_a_copy_of_pages_it_keeps(self):
+        # A first kernel launch loads its module, which waits for the device to
+        # idle: pay it with the load finished, so this asserts the flush, not CUDA.
+        self._end_flush_keeps_a_page(delay=False)
+        self._end_flush_keeps_a_page()
+
+    def _end_flush_keeps_a_page(self, *, delay: bool = True):
         """An end flush does not wait a host copy of pages it keeps. A delayed
         load writes one owner page the flush keeps; after its delay it also
         stamps a page the flush moves, unrecorded, as a clock: if the copy
-        waited the load, the moved page carries the stamp."""
+        waited the load, the moved page carries the stamp. ``delay`` False runs
+        the same steps with their loads finished at once, to load what they
+        launch."""
         pool, alloc, live, schedule, copier = self._chain()
         full = alloc.full_attn_allocator
         epp = full.entry_bytes_per_page
@@ -205,7 +213,8 @@ class TestMovesAgainstRunningCopies(CustomTestCase):
         torch.cuda.synchronize()
         done = torch.cuda.Event()
         with torch.cuda.stream(copier):
-            torch.cuda._sleep(500_000_000)
+            if delay:
+                torch.cuda._sleep(500_000_000)
             pool.raw[kept_page * epp : (kept_page + 1) * epp].fill_(100)
             pool.raw[stamped_page * epp : (stamped_page + 1) * epp].fill_(55)
             done.record()
@@ -214,6 +223,8 @@ class TestMovesAgainstRunningCopies(CustomTestCase):
         with torch.cuda.stream(schedule):
             full.record_transfer(done, kept, writes=True)
             moves = full.flush_for_allocation()
+        if not delay:
+            return
         self.assertFalse(done.query(), "the flush blocked the host on the load")
         torch.cuda.synchronize()
         self.assertGreater(moves, 0, "the geometry moved no page")
