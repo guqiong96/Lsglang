@@ -422,11 +422,14 @@ class TestFieldCopyPlan(unittest.TestCase):
         from sglang.srt.model_executor import cuda_graph_buffer_registry as registry
         from sglang.srt.model_executor.runner_utils import buffers
 
+        import os
+
         dst = SimpleNamespace(is_cuda=True)
         for module in (registry, buffers):
             for planned in (True, False):
                 with (
                     self.subTest(module=module.__name__, planned=planned),
+                    patch.dict(os.environ, {"SGLANG_ENABLE_SMALL_COPY": "1"}),
                     patch(
                         "sglang.kernels.ops.memory.small_field_copy."
                         "cached_small_field_copy",
