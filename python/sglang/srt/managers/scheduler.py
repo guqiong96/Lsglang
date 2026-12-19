@@ -6338,14 +6338,17 @@ class Scheduler(
     @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
     def _audit_step_streams(self) -> bool:
         """Price what one step promises against the room this boot leaves outside the pools."""
-        room_gb = get_available_gpu_memory(
-            self.device, get_device().gpu_id, empty_cache=False
-        )
-        # The pools are named to the census: bytes they hold are accounted for, not carried.
+        # Read when priced, not before: a boot whose forwards never promise a whole-width
+        # stream is asked for neither the room nor the pools it would have covered.
         return audit_after_forward(
-            int(room_gb * (1 << 30)),
-            int(get_schedule().chunked_prefill_size or 0),
-            cover=(
+            lambda: int(
+                get_available_gpu_memory(
+                    self.device, get_device().gpu_id, empty_cache=False
+                )
+                * (1 << 30)
+            ),
+            lambda: int(get_schedule().chunked_prefill_size or 0),
+            lambda: (
                 self.tp_worker.model_runner.token_to_kv_pool,
                 self.req_to_token_pool,
             ),

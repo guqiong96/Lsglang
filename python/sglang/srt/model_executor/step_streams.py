@@ -472,7 +472,8 @@ def audit_after_forward(room_bytes: int, inner: int, cover=()) -> bool:
     """Audit at the first forward that promised something; True once the audit is made.
 
     A boot whose forwards carry no whole-step stream has to say so and move on, or the check
-    would wait forever for a promise that never comes.
+    would wait forever for a promise that never comes. Any argument may be a callable: a boot
+    that never promises is never asked for the room, the chunk width or the pools it covered.
     """
     if _AUDITED[0]:
         return True
@@ -490,7 +491,11 @@ def audit_after_forward(room_bytes: int, inner: int, cover=()) -> bool:
             _MAX_ATTEMPTS,
         )
         return True
-    audit_boot(room_bytes, inner, cover)
+    audit_boot(
+        room_bytes() if callable(room_bytes) else room_bytes,
+        inner() if callable(inner) else inner,
+        cover() if callable(cover) else cover,
+    )
     return True
 
 
