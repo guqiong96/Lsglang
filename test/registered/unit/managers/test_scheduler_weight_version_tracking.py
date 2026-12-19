@@ -619,7 +619,9 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
 
 class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
     def test_sync_before_each_pause(self):
-        kv = ["release_queue", "sync", "kv_cache", "flush"]
+        # Two drains before the KV pause: the unconditional one, for a retraction
+        # backup still reading the arena, and the saver's own before it unmaps.
+        kv = ["release_queue", "sync", "sync", "kv_cache", "flush"]
         weights = ["export", "barrier", "sync", "weights"]
         graph = ["sync", "cuda_graph"]
         for tags, expected in (
