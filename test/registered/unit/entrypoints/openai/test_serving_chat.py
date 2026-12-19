@@ -6201,6 +6201,9 @@ class TestQwen4Serving(CustomTestCase):
                     has_tool_calls={},
                     created=0,
                     flush=True,
+                    # The flush guard reads this, not content: same as the caller
+                    # in _generate_chat_stream.
+                    finish_reason=finish_reason,
                 )
             ]
 
