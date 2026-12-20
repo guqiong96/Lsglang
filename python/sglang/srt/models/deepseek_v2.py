@@ -74,6 +74,10 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
+from sglang.srt.layers.attention.super_chunk_backend import (
+    super_chunk_bands,
+    super_chunk_collect,
+)
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import dsa_indexer_cls
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
 from sglang.srt.layers.attention.dsa.dsa_token_shard import dsa_token_shard_enabled
@@ -2091,32 +2095,6 @@ class DeepseekV2MoE(nn.Module):
             fused_in_topk=self.routed_scaling_factor_fused_in_topk,
         )
 
-    def _shared_experts_super_chunk_plan(self, hidden_states):
-        """Active sub-chunk plan for this MLP forward, else None.
-
-        Same contract as the model-side attention/HC loops: only the full-row
-        call takes the plan (recursive segment calls see rows != plan total and
-        stay monolithic). Read from the ambient forward context because
-        forward_normal carries no forward_batch.
-        """
-        from sglang.srt.layers.attention.super_chunk_backend import (
-            _SC_DEBUG,
-            super_chunk_token_plan,
-        )
-
-        plan = super_chunk_token_plan(None, "shexp")
-        if plan is None or len(plan) < 2 or plan[-1][1] != hidden_states.shape[0]:
-            return None
-        if _SC_DEBUG and not getattr(self, "_shared_super_chunk_logged", False):
-            self._shared_super_chunk_logged = True
-            logger.info(
-                "[sc-dbg] shared-expert LOOP active plan=%d rows=%d chunk_max=%d",
-                len(plan),
-                hidden_states.shape[0],
-                max(hi - lo for lo, hi, _ in plan),
-            )
-        return plan
-
     def _forward_shared_experts(
         self,
         hidden_states,
@@ -2127,35 +2105,28 @@ class DeepseekV2MoE(nn.Module):
             if pre_quant_input is None and _is_hip:
                 # the gfx950 FFN norm launch's fp8 + ue8m0 of these rows
                 pre_quant_input = getattr(hidden_states, "_hip_mxfp8_operand", None)
-            plan = self._shared_experts_super_chunk_plan(hidden_states)
+            plan = super_chunk_bands(None, hidden_states.shape[0], "shexp")
             if plan is not None:
                 # Super-chunk (the qwen3_5/glm5 GDN-loop pattern): the dense
                 # shared MLP runs per sub-chunk so its [CAP, 2*intermediate]
                 # gate/up transient never outlives its chunk; rows are
                 # independent, so the segment outputs stream into one full-row
                 # buffer (peak = buffer + one chunk).
-                out = None
-                for lo, hi, _child_fb in plan:
-                    tok = slice(lo, hi)
+                def _band(band):
+                    tok = band.as_slice()
                     if pre_quant_input is None:
                         seg_pq = None
                     elif torch.is_tensor(pre_quant_input):
                         seg_pq = pre_quant_input[tok]
                     else:
                         seg_pq = tuple(v[tok] for v in pre_quant_input)
-                    seg = self._forward_shared_experts(
+                    return self._forward_shared_experts(
                         hidden_states[tok],
                         gemm_output_zero_allocator,
                         pre_quant_input=seg_pq,
                     )
-                    if out is None:
-                        out = torch.empty(
-                            (hidden_states.shape[0], *seg.shape[1:]),
-                            dtype=seg.dtype,
-                            device=seg.device,
-                        )
-                    out[tok] = seg
-                return out
+
+                return super_chunk_collect(plan, _band)
             if pre_quant_input is not None:
                 # SGLANG_OPT_MOE_QUANT_ONCE: (q, s) rows may be padded to a
                 # multiple of 4; the padded rows flow through the MLP (all ops

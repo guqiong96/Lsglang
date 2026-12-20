@@ -43,6 +43,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.super_chunk_backend import (
+    super_chunk_bands,
+    super_chunk_walk,
+)
 from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
@@ -113,9 +117,8 @@ def empty_deepgemm_mxfp8_pair(
 def fused_mhc_tp_ok(tp_size: int) -> bool:
     return tp_size in _FUSED_MHC_TP_SIZES
 
+
 logger = logging.getLogger(__name__)
-_SC_POST_LOGGED = False
-_SC_COMBINE_LOGGED = False
 
 # ---------------------------------------------------------------------------
 # What a layer hands this module
@@ -573,20 +576,13 @@ def _combine(
     # kernel than the whole forward does.
     plan = None
     if not quantize and not (get_platform().is_blackwell or get_platform().is_sm90):
-        from sglang.srt.layers.attention.super_chunk_backend import (
-            _SC_DEBUG,
-            super_chunk_in_late_tail,
-            super_chunk_token_plan,
-        )
-
-        if not super_chunk_in_late_tail(None):
-            plan = super_chunk_token_plan(None, "mhc")
-            if plan is not None and (len(plan) < 2 or plan[-1][1] != x.shape[0]):
-                plan = None
+        plan = super_chunk_bands(None, x.shape[0], "mhc")
     if plan is not None:
         out = None
-        for lo, hi, _child_fb in plan:
-            tok = slice(lo, hi)
+
+        def _band(band):
+            nonlocal out
+            tok = band.as_slice()
             rows = _combine(
                 hc,
                 HcState(x[tok], None if apply_pre is None else apply_pre[tok]),
@@ -597,15 +593,8 @@ def _combine(
                     (x.shape[0],) + rows.shape[1:], dtype=rows.dtype, device=rows.device
                 )
             out[tok] = rows
-        global _SC_COMBINE_LOGGED
-        if _SC_DEBUG and not _SC_COMBINE_LOGGED:
-            _SC_COMBINE_LOGGED = True
-            logger.info(
-                "[sc-dbg] mhc-combine LOOP active plan=%d rows=%d chunk_max=%d",
-                len(plan),
-                x.shape[0],
-                max(hi - lo for lo, hi, _ in plan),
-            )
+
+        super_chunk_walk(plan, _band)
         return out
 
     x_flat = x.flatten(1)
@@ -689,35 +678,19 @@ def post(
     # result back over `residual` (the caller replaces that stream with the
     # return value). The monolithic empty_like(residual) is [CAP, mult, H]
     # bf16: 640 MiB at CAP=16K, and it is the post path's largest transient.
-    from sglang.srt.layers.attention.super_chunk_backend import (
-        _SC_DEBUG,
-        super_chunk_in_late_tail,
-        super_chunk_token_plan,
-    )
-
-    plan = None
-    if not super_chunk_in_late_tail(None):
-        plan = super_chunk_token_plan(None, "mhc")
-    if plan is not None and (len(plan) < 2 or plan[-1][1] != x.shape[0]):
-        plan = None
+    plan = super_chunk_bands(None, x.shape[0], "mhc")
     if plan is not None:
-        for lo, hi, _child_fb in plan:
-            tok = slice(lo, hi)
+
+        def _band(band):
+            tok = band.as_slice()
             view = residual[tok]
             updated = post(
                 cfg, x[tok], view, post_mix[tok], comb[tok], residual_out=view
             )
             if updated is not view:
                 view.copy_(updated)
-        global _SC_POST_LOGGED
-        if _SC_DEBUG and not _SC_POST_LOGGED:
-            _SC_POST_LOGGED = True
-            logger.info(
-                "[sc-dbg] mhc-post LOOP active plan=%d rows=%d chunk_max=%d",
-                len(plan),
-                x.shape[0],
-                max(hi - lo for lo, hi, _ in plan),
-            )
+
+        super_chunk_walk(plan, _band)
         return residual
 
     if _model_ops is not None:

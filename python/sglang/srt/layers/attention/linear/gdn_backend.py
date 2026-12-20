@@ -1590,6 +1590,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         from sglang.srt.runtime_context import get_schedule
         from sglang.srt.layers.attention.super_chunk_backend import (
             compute_super_chunk_token_bounds,
+            super_chunk_widest_rows,
         )
 
         inner = get_schedule().chunked_prefill_size or 0
@@ -1663,7 +1664,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 "[gdn-scan] walking the step in %d bands, rows=%d, widest=%d",
                 len(bands),
                 rows,
-                max(hi - lo for lo, hi, _, _ in bands),
+                super_chunk_widest_rows(bands),
             )
         return bands
 

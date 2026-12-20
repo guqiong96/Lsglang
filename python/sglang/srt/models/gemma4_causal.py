@@ -34,6 +34,10 @@ from sglang.kernels.ops.moe.gemma4_routing import (
     gemma_routing_post_topk,
 )
 from sglang.srt.distributed.utils import get_group_rank_size
+from sglang.srt.layers.attention.super_chunk_backend import (
+    super_chunk_bands,
+    super_chunk_collect,
+)
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.communication import gemma4_ar_fusion
 from sglang.srt.layers.layer_boundary import (
@@ -71,10 +75,6 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
-    is_in_breakable_cuda_graph,
-)
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -88,10 +88,6 @@ from sglang.srt.runtime_context import (
     get_server_args,
 )
 from sglang.srt.utils import is_cpu
-from sglang.srt.utils.common import (
-    is_super_chunk_debug,
-    super_chunk_loop_disabled,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -117,9 +113,6 @@ def get_attention_sliding_window_size(config):
 Gemma4MLP = Gemma3MLP
 Gemma4TextScaledWordEmbedding = Gemma3TextScaledWordEmbedding
 
-_SC_DEBUG = is_super_chunk_debug()
-_SC_REPORTED: set = set()
-
 
 def _scratch_storage(t: torch.Tensor, avoid=()) -> Optional[torch.Tensor]:
     """`t` as caller-owned scratch for a fused epilogue, or None to allocate.
@@ -143,85 +136,6 @@ def _scratch_storage(t: torch.Tensor, avoid=()) -> Optional[torch.Tensor]:
         if t_lo < o_lo + other.numel() * other.element_size() and o_lo < t_hi:
             return None
     return t
-
-
-def _super_chunk_plan_gap(plan, rows: int) -> bool:
-    """True unless the plan tiles [0, rows) exactly: contiguous, no hole, no
-    overlap, ending at `rows`.
-
-    The banding loops write one band at a time into a buffer they allocated with
-    `torch.empty`, so a row no band covers keeps whatever the allocator left
-    there. Trusting only the last bound would let a gapped plan through.
-    """
-    end = 0
-    for lo, hi, _child in plan:
-        if lo != end or hi <= lo:
-            return True
-        end = hi
-    return end != rows
-
-
-def _super_chunk_plan(forward_batch, rows: int, name: str):
-    """Token-axis [(lo, hi, child_forward_batch)] for this forward, or None.
-
-    None means "run today's monolithic pass" (no super-chunk wrapper, a
-    passthrough forward, decode, cuda-graph capture, ...). Otherwise the caller
-    loops its per-token math over the ranges: every intermediate then stays at
-    chunk shape instead of CAP shape, which is the whole point -- the wrapper
-    can only slice tensors the model ALREADY projected at full size, and the
-    projections are the largest of those.
-
-    A child view's calls keep working: `RadixAttention.forward` routes straight
-    to that child's backend (marked by ``super_chunk_child_index``), so the
-    segment loop below never re-enters itself.
-
-    Guards: a rows mismatch (a plan built from different bounds, or DP-padded
-    rows) falls back to the monolithic pass -- slicing by a stale plan is never
-    sound. Breakable-capture pieces are excluded too, since a graph piece
-    replaying the wrapper must not depend on live-iterator state.
-
-    ``name`` only picks the diagnostic off-switch (LK_SUPER_CHUNK_NO_<NAME>, and
-    LK_SUPER_CHUNK_NO_LOOPS for all of them); the plan itself is the wrapper's
-    single token plan, shared by every caller.
-    """
-    if forward_batch is None or get_is_capture_mode():
-        return None
-    if getattr(forward_batch, "super_chunk_child_index", None) is not None:
-        return None
-    if is_in_breakable_cuda_graph():
-        return None
-    if get_forward().sp_active:
-        # Sequence parallel reduces inside the row-parallel linears, so a cut
-        # would run several collectives where the layer runs one.
-        return None
-    if super_chunk_loop_disabled(name) or super_chunk_loop_disabled("plan"):
-        return None
-    from sglang.srt.layers.attention.super_chunk_backend import (
-        super_chunk_in_late_tail,
-        super_chunk_token_plan,
-    )
-
-    if super_chunk_in_late_tail(forward_batch):
-        return None
-    plan = super_chunk_token_plan(forward_batch, name)
-    gapped = plan is not None and _super_chunk_plan_gap(plan, rows)
-    if _SC_DEBUG:
-        # One line per site per verdict. A component that silently keeps running
-        # at CAP rows is otherwise only visible as a CAP-shaped allocation.
-        verdict = "FALLBACK" if plan is None or gapped else "LOOP"
-        key = (name, verdict, None if plan is None else len(plan))
-        if key not in _SC_REPORTED:
-            _SC_REPORTED.add(key)
-            logger.info(
-                "[sc-dbg] %s plan %s plan=%s rows=%d",
-                name,
-                verdict,
-                None if plan is None else len(plan),
-                rows,
-            )
-    if plan is None or gapped:
-        return None
-    return plan
 
 
 def _super_chunk_slice_positions(positions: torch.Tensor, tok: slice) -> torch.Tensor:
@@ -681,7 +595,7 @@ class Gemma4Attention(nn.Module):
         plan = (
             None
             if output_tensor is not None
-            else _super_chunk_plan(forward_batch, hidden_states.shape[0], "attn")
+            else super_chunk_bands(forward_batch, hidden_states.shape[0], "attn")
         )
         if plan is None:
             return self._forward_rows(
@@ -689,24 +603,16 @@ class Gemma4Attention(nn.Module):
             )
         # Every projection runs per band into ONE preallocated buffer, so no
         # [CAP, *] tensor outlives its band; the TP sum stays the boundary's.
-        out = None
-        for lo, hi, child_fb in plan:
-            tok = slice(lo, hi)
-            seg = self._forward_rows(
-                _super_chunk_slice_positions(positions, tok),
-                hidden_states[tok],
-                child_fb,
+        return super_chunk_collect(
+            plan,
+            lambda band: self._forward_rows(
+                _super_chunk_slice_positions(positions, band.as_slice()),
+                hidden_states[band.as_slice()],
+                band.child_fb,
                 None,
                 **kwargs,
-            )
-            if out is None:
-                out = torch.empty(
-                    (plan[-1][1], *seg.shape[1:]),
-                    dtype=seg.dtype,
-                    device=seg.device,
-                )
-            out[tok] = seg
-        return out
+            ),
+        )
 
     def _forward_rows(
         self,
@@ -1014,21 +920,12 @@ class Gemma4DecoderLayer(nn.Module):
         is [rows, 2 * intermediate/TP] and every byte of it is dead by the time
         the boundary needs its result, so it must never be built at CAP rows.
         """
-        plan = _super_chunk_plan(forward_batch, hidden_states.shape[0], "dense")
+        plan = super_chunk_bands(forward_batch, hidden_states.shape[0], "dense")
         if plan is None:
             return self.mlp(hidden_states)
-        out = None
-        for lo, hi, _child_fb in plan:
-            tok = slice(lo, hi)
-            seg = self.mlp(hidden_states[tok])
-            if out is None:
-                out = torch.empty(
-                    (plan[-1][1], *seg.shape[1:]),
-                    dtype=seg.dtype,
-                    device=seg.device,
-                )
-            out[tok] = seg
-        return out
+        return super_chunk_collect(
+            plan, lambda band: self.mlp(hidden_states[band.as_slice()])
+        )
 
     def _sparse_branch(
         self, moe_input: torch.Tensor, forward_batch: ForwardBatch
@@ -1045,24 +942,17 @@ class Gemma4DecoderLayer(nn.Module):
         every block to write into, on top of the per-block ladder scratch.
         Inside a band it stays under that size and never allocates it at all.
         """
-        plan = _super_chunk_plan(forward_batch, moe_input.shape[0], "moe")
+        plan = super_chunk_bands(forward_batch, moe_input.shape[0], "moe")
         if plan is None:
             router_logits = self.router(moe_input)
             return self.moe(self.pre_feedforward_layernorm_2(moe_input), router_logits)
-        out = None
-        for lo, hi, _child_fb in plan:
-            tok = slice(lo, hi)
-            rows = moe_input[tok]
+
+        def _band(band):
+            rows = moe_input[band.as_slice()]
             router_logits = self.router(rows)
-            seg = self.moe(self.pre_feedforward_layernorm_2(rows), router_logits)
-            if out is None:
-                out = torch.empty(
-                    (plan[-1][1], *seg.shape[1:]),
-                    dtype=seg.dtype,
-                    device=seg.device,
-                )
-            out[tok] = seg
-        return out
+            return self.moe(self.pre_feedforward_layernorm_2(rows), router_logits)
+
+        return super_chunk_collect(plan, _band)
 
     def _next_stream(
         self,

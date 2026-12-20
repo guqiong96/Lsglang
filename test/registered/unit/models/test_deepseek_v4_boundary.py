@@ -309,6 +309,10 @@ class TestDsparkCollectorChoice(unittest.TestCase):
                 )
 
     def test_packer_with_a_plan_writes_the_same_bytes_as_the_list(self):
+        from sglang.srt.layers.attention.super_chunk_backend import (
+            SuperChunkBand,
+            SuperChunkPlan,
+        )
         from sglang.srt.layers.aux_hidden_states import (
             AuxHiddenStatePacker,
             pack_aux_hidden_states,
@@ -320,7 +324,11 @@ class TestDsparkCollectorChoice(unittest.TestCase):
         packed = AuxHiddenStatePacker(1, rows=4)
         listed = AuxHiddenStateList()
         with patch.object(
-            deepseek_v4, "_super_chunk_aux_bounds", return_value=[(0, 2), (2, 4)]
+            deepseek_v4,
+            "_super_chunk_aux_bounds",
+            return_value=SuperChunkPlan(
+                [SuperChunkBand(0, 2, None), SuperChunkBand(2, 4, None)]
+            ),
         ):
             deepseek_v4._dspark_capture(packed, values, self._fb(ForwardMode.EXTEND))
         deepseek_v4._dspark_capture(listed, values, self._fb(ForwardMode.EXTEND))

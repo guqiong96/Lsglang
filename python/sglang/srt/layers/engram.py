@@ -56,6 +56,10 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+from sglang.srt.layers.attention.super_chunk_backend import (
+    super_chunk_bands,
+    super_chunk_collect,
+)
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     dp_gather_replicate,
@@ -98,8 +102,6 @@ from sglang.srt.utils.common import (
 )
 
 logger = logging.getLogger(__name__)
-_SC_DEBUG = is_super_chunk_debug()
-_SC_LOGGED = False
 
 
 _MILLER_RABIN_WITNESSES = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
@@ -2370,14 +2372,11 @@ class Engram(nn.Module):
         # at CAP=16K) even though attention/shared already loop at 1024.
         # CP all-gathers the whole local row range, so it keeps one pass.
         plan = None
-        if not cp_all_tokens:
-            from sglang.srt.layers.attention.super_chunk_backend import (
-                super_chunk_token_plan,
-            )
-
-            plan = super_chunk_token_plan(forward_batch)
-            if plan is not None and (len(plan) < 2 or plan[-1][1] != x.shape[0]):
-                plan = None
+        staged = None if forward_batch is None else forward_batch.engram_staged_rows
+        if not cp_all_tokens and staged is None:
+            # Staged rows are the whole forward's, so a band narrower than the forward
+            # trips dequant_staged's row assert; the unstaged lookup is per band's rows.
+            plan = super_chunk_bands(forward_batch, x.shape[0], "engram")
         if plan is None:
             return self._forward_rows(
                 x,
@@ -2387,24 +2386,12 @@ class Engram(nn.Module):
                 cp_all_tokens=cp_all_tokens,
                 gate_basis=gate_basis,
             )
-        # ONCE PER PROCESS, not once per module: engram is built per layer, so a
-        # per-instance guard prints the same line once per layer per rank (45 x
-        # 2 on this model) which floods the boot log without adding information.
-        global _SC_LOGGED
-        if _SC_DEBUG and not _SC_LOGGED:
-            _SC_LOGGED = True
-            logger.info(
-                "[sc-dbg] engram LOOP active plan=%d rows=%d chunk_max=%d",
-                len(plan),
-                x.shape[0],
-                max(hi - lo for lo, hi, _ in plan),
-            )
         if inplace:
             # The caller replaces its residual with the return value and does
             # not need the pre-engram rows, so write the gated segment back
             # (peak = x + one chunk, never a second CAP-wide buffer).
-            for lo, hi, _child_fb in plan:
-                tok = slice(lo, hi)
+            def _band(band):
+                tok = band.as_slice()
                 x[tok].copy_(
                     self._forward_rows(
                         x[tok],
@@ -2414,23 +2401,19 @@ class Engram(nn.Module):
                         gate_basis=gate_basis,
                     )
                 )
+
+            super_chunk_walk(plan, _band)
             return x
-        out = None
-        for lo, hi, _child_fb in plan:
-            tok = slice(lo, hi)
-            seg = self._forward_rows(
-                x[tok],
-                hash_ids[tok],
+        return super_chunk_collect(
+            plan,
+            lambda band: self._forward_rows(
+                x[band.as_slice()],
+                hash_ids[band.as_slice()],
                 forward_batch,
-                input_ids=input_ids[tok],
+                input_ids=input_ids[band.as_slice()],
                 gate_basis=gate_basis,
-            )
-            if out is None:
-                out = torch.empty(
-                    (x.shape[0], *seg.shape[1:]), dtype=seg.dtype, device=seg.device
-                )
-            out[tok] = seg
-        return out
+            ),
+        )
 
     def _forward_rows(
         self,

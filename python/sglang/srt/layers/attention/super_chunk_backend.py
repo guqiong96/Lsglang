@@ -153,6 +153,43 @@ class SuperChunkBand(NamedTuple):
     def rows(self) -> int:
         return self.hi - self.lo
 
+    def as_slice(self) -> slice:
+        """The band's rows as a token-axis slice, the form every loop indexes with."""
+        return slice(self.lo, self.hi)
+
+
+class SuperChunkPlan(tuple):
+    """The bands of one forward, in token order. Iterating yields SuperChunkBand."""
+
+    @property
+    def widest_rows(self) -> int:
+        """The widest band's rows: the one number every per-band scratch is sized by."""
+        return super_chunk_widest_rows(self)
+
+    def tiles(self, rows: int) -> bool:
+        """Whether the bands cover [0, rows) with no gap and no overlap.
+
+        A loop that writes bands into a `torch.empty` buffer leaves an uncovered row
+        holding whatever the allocator left there, so trusting the last bound alone
+        lets a gapped plan through.
+        """
+        end = 0
+        for band in self:
+            if band.lo != end or band.hi <= band.lo:
+                return False
+            end = band.hi
+        return end == int(rows)
+
+
+def super_chunk_widest_rows(bands) -> int:
+    """The widest band's rows, for bands laid out in token order.
+
+    A loop's per-band scratch is sized by this, never by the forward's rows.
+    Bands are read as (lo, hi, ...), so a site carrying extra per-band routing
+    beside the range still measures its widest band here rather than at home.
+    """
+    return max((band[1] - band[0] for band in bands), default=0)
+
 
 def _super_chunk_unsupported_reason(
     fb: ForwardBatch,
@@ -694,10 +731,10 @@ class SuperChunkAttnBackend(AttentionBackend):
             return None
         if self._primary_in_late_layer_tail():
             return None
-        return [
+        return SuperChunkPlan(
             SuperChunkBand(lo, hi, self._child_batches[i])
             for i, (lo, hi) in enumerate(self._child_bounds)
-        ]
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         census_arm(int(forward_batch.extend_num_tokens or 0))
@@ -1034,12 +1071,143 @@ def super_chunk_token_plan(forward_batch: ForwardBatch, name: str = ""):
     returned (lo, hi, child_fb) ranges with its per-token math; calls made
     with a child view route back through SuperChunkAttnBackend.forward to the
     matching child backend without any further slicing.
+
+    A component that owns an intermediate calls super_chunk_bands() instead:
+    that adds the guards a loop needs before it slices anything.
     """
     if super_chunk_loop_disabled(name):
         return None
     backend = _super_chunk_backend(forward_batch)
     plan_fn = getattr(backend, "super_chunk_plan", None)
     return plan_fn() if plan_fn is not None else None
+
+
+_SC_REPORTED = set()
+
+
+def _sc_report(site: str, verdict: str, plan, rows: int, why: str = "") -> None:
+    """One line per (site, verdict): a component silently running at CAP rows is
+    otherwise only visible as a CAP-shaped allocation."""
+    if not _SC_DEBUG:
+        return
+    key = (site, verdict)
+    if key in _SC_REPORTED:
+        return
+    _SC_REPORTED.add(key)
+    logger.info(
+        "[sc-dbg] %s %s plan=%s rows=%d widest=%s%s",
+        site,
+        verdict,
+        None if plan is None else len(plan),
+        rows,
+        None if plan is None else plan.widest_rows,
+        f" why={why}" if why else "",
+    )
+
+
+def super_chunk_bands(
+    forward_batch: Optional[ForwardBatch], rows: int, name: str
+) -> Optional[SuperChunkPlan]:
+    """The plan one model-side loop should run, or None to run today's one pass.
+
+    Every guard a loop needs lives here, because slicing by a plan that was not
+    built for these rows is never sound: a component that misses one of them
+    keeps running at CAP rows, which is the shape that OOMs a 32K prefill.
+    `name` only picks the diagnostic off-switch (LK_SUPER_CHUNK_NO_<NAME>, and
+    LK_SUPER_CHUNK_NO_LOOPS for all of them) and the reported line.
+
+    `forward_batch` may be None for a component that only knows the ambient
+    backend; the child-view guard then has no batch to read, and the wrapper's
+    own state is what stops the loop.
+    """
+    from sglang.srt.model_executor.runner import get_is_capture_mode
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        is_in_breakable_cuda_graph,
+    )
+    from sglang.srt.runtime_context import get_forward
+
+    if get_is_capture_mode():
+        return None
+    if is_in_breakable_cuda_graph():
+        # A graph piece replaying the loop must not depend on live-iterator state,
+        # and a piece's fused helper re-reads the ambient batch, not the child view.
+        return None
+    if get_forward().sp_active:
+        # Sequence parallel reduces inside the row-parallel linears, so a cut would
+        # run several collectives where the layer runs one.
+        return None
+    if forward_batch is not None and super_chunk_child_index(forward_batch) is not None:
+        # This call IS one band of a running loop: banding again would nest the plan.
+        return None
+    if super_chunk_loop_disabled("plan"):
+        return None
+    if super_chunk_in_late_tail(forward_batch):
+        # Decoder SWA bounded replay hands the layer tail-gathered rows, which are
+        # not the plan's full extend: an expected stop, not a fallback.
+        return None
+    plan = super_chunk_token_plan(forward_batch, name)
+    if plan is None:
+        return None
+    if len(plan) < 2:
+        return None
+    if not plan.tiles(rows):
+        _sc_report(name, "FALLBACK", plan, rows, why="rows")
+        return None
+    _sc_report(name, "LOOP", plan, rows)
+    return plan
+
+
+def _require_tiling(bands: SuperChunkPlan) -> int:
+    """The row count the bands must cover, raising if they do not tile it.
+
+    Both loop forms check here, because a band loop that skips a row writes a
+    result row nobody produced.
+    """
+    if not bands:
+        raise ValueError("BUG: an empty super-chunk plan runs no rows at all")
+    total = bands[-1].hi
+    if not bands.tiles(total):
+        raise ValueError(
+            f"BUG: super-chunk bands must tile [0, {total}) with no gap or overlap, "
+            "got " + " ".join(f"[{b.lo},{b.hi})" for b in bands)
+        )
+    return total
+
+
+def super_chunk_walk(plan: SuperChunkPlan, run: Callable) -> None:
+    """Run ``run(band)`` for every band, keeping no whole-forward result.
+
+    For the loops whose math already writes where it belongs -- an ``out=``
+    argument or a view of a buffer the caller owns -- so joining results is
+    not on the path. `collect` is the form that returns one buffer; a loop
+    needing neither form still goes through this so the tiling check happens
+    once, before any band is run.
+    """
+    bands = plan if isinstance(plan, SuperChunkPlan) else SuperChunkPlan(plan)
+    _require_tiling(bands)
+    for band in bands:
+        run(band)
+
+
+def super_chunk_child_index(forward_batch) -> Optional[int]:
+    """Which band of the active plan this batch is a view of, or None."""
+    if forward_batch is None:
+        return None
+    return getattr(forward_batch, "super_chunk_child_index", None)
+
+
+def super_chunk_child_backend(forward_batch, backend):
+    """The backend a band's own helper calls must resolve through, or `backend`.
+
+    The wrapper routes a band's .forward call; the pool/indexer helpers a layer
+    calls beside it do not go through .forward, so they need this to land on the
+    same sub-chunk's backend.
+    """
+    index = super_chunk_child_index(forward_batch)
+    if index is None:
+        return backend
+    child_fn = getattr(backend, "super_chunk_child_backend", None)
+    return backend if child_fn is None else child_fn(index)
 
 
 def super_chunk_band_axis(result: torch.Tensor, rows: int) -> int:
@@ -1082,14 +1250,14 @@ def super_chunk_collect(plan, run: Callable):
     loop count. Collecting the bands in a list and torch.cat-ing them costs the whole forward
     width twice at once, which is the width the step exists to keep off the card.
     """
-    bands = list(plan)
+    bands = plan if isinstance(plan, SuperChunkPlan) else SuperChunkPlan(plan)
     if not bands:
         raise ValueError("BUG: an empty super-chunk plan runs no rows at all")
     total = bands[-1].hi
-    if bands[0].lo != 0 or any(a.hi != b.lo for a, b in zip(bands, bands[1:])):
+    if not bands.tiles(total):
         raise ValueError(
-            f"BUG: super-chunk bands must tile [0, {total}) with no gap or overlap, got "
-            + " ".join(f"[{a.lo},{a.hi})" for a in bands)
+            f"BUG: super-chunk bands must tile [0, {total}) with no gap or "
+            "overlap, got " + " ".join(f"[{b.lo},{b.hi})" for b in bands)
         )
     if len(bands) == 1:
         return run(bands[0])

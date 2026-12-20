@@ -68,6 +68,10 @@ from sglang.srt.hardware_backend.npu.utils import (
 )
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
+from sglang.srt.layers.attention.super_chunk_backend import (
+    super_chunk_bands,
+    super_chunk_walk,
+)
 from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
@@ -256,7 +260,6 @@ from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 from sglang.srt.utils.common import is_lk_engram_nvme_enabled
 from sglang.srt.utils.common import (
     is_super_chunk_debug,
-    super_chunk_loop_disabled,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -365,45 +368,14 @@ _HC_PRENORM_DEEPGEMM_MIN_TOKENS = 1024
 
 
 def _super_chunk_hc_bounds(forward_batch, rows: int, name: str = "hc"):
-    """Token-axis [(lo, hi)] slices for row-local hc math while this forward
-    runs inside the super-chunk inner loop, or None for today's monolithic
-    pass. Looping keeps every hc intermediate at chunk-shape (never CAP-shape);
-    every sliced op below is row-local so the per-row kernels are unchanged.
+    """The bands to run row-local hc math over, or None for one monolithic pass.
 
-    Guards: a rows mismatch (e.g. a swa/c4 ring clamp that cut the segment
-    below what the plan was built from, or DP-padded rows) falls back to the
-    monolithic pass — slicing by a stale plan is never sound. Capture forwards
-    never carry a plan (wrapper gate), checked here only as a cheap belt.
-
-    ``name`` only picks the diagnostic off-switch (LK_SUPER_CHUNK_NO_<NAME>); the
-    plan itself is the wrapper's single token plan, shared by every caller.
+    Looping keeps every hc intermediate at chunk-shape instead of CAP-shape;
+    every sliced op in the callers is row-local, so the per-row kernels are
+    unchanged. The guards (capture, child view, late tail, a rows mismatch)
+    are super_chunk_bands', shared by every model-side loop.
     """
-    if forward_batch is None or get_is_capture_mode():
-        return None
-    from sglang.srt.layers.attention.super_chunk_backend import (
-        super_chunk_in_late_tail,
-        super_chunk_token_plan,
-    )
-
-    if super_chunk_in_late_tail(forward_batch):
-        # Decoder SWA bounded replay late layers: rows are the tail gather,
-        # not the plan's full extend (expected, not a fallback).
-        return None
-    plan = super_chunk_token_plan(forward_batch, name)
-    if plan is None or len(plan) < 2 or plan[-1][1] != rows:
-        if _SC_DEBUG and rows > 1024 and not getattr(_super_chunk_hc_bounds, "_dbg", False):
-            _super_chunk_hc_bounds._dbg = True
-            logger.info(
-                "[sc-dbg] %s FALLBACK plan=%s rows=%d",
-                name,
-                None if plan is None else len(plan),
-                rows,
-            )
-        return None
-    if _SC_DEBUG and rows > 1024 and not getattr(_super_chunk_hc_bounds, "_dbg", False):
-        _super_chunk_hc_bounds._dbg = True
-        logger.info("[sc-dbg] %s LOOP active plan=%d rows=%d", name, len(plan), rows)
-    return [(lo, hi) for lo, hi, _ in plan]
+    return super_chunk_bands(forward_batch, rows, name)
 
 
 def _super_chunk_aux_bounds(forward_batch, rows: int):
@@ -456,11 +428,14 @@ def _dspark_capture(
             "DSPARK capture lost its super-chunk plan mid-forward; refusing to "
             "pack band-shaped captures into a CAP-shaped buffer"
         )
-    for lo, hi in bounds:
+
+    def _capture_band(band):
         # slot() does the tiling bookkeeping and hands back the destination, so
         # the fused mean writes the band straight into the capture's column.
-        band = values[lo:hi]
-        mhc_stream_mean(band, out=collector.slot(band[:, 0], rows=(lo, hi)))
+        rows = values[band.as_slice()]
+        mhc_stream_mean(rows, out=collector.slot(rows[:, 0], rows=(band.lo, band.hi)))
+
+    super_chunk_walk(bounds, _capture_band)
 
 
 def _super_chunk_attn_plan(forward_batch, rows: int, x_quant=None):
@@ -478,49 +453,12 @@ def _super_chunk_attn_plan(forward_batch, rows: int, x_quant=None):
     x whose tensors are not row-major (e.g. a transposed fp8 scale) cannot
     be sliced on axis 0, so it keeps the monolithic path.
     """
-    if forward_batch is None or get_is_capture_mode():
+    plan = super_chunk_bands(forward_batch, rows, "attn")
+    if plan is None or x_quant is None:
+        return plan
+    values = x_quant if isinstance(x_quant, tuple) else (x_quant,)
+    if any(not torch.is_tensor(v) or v.shape[0] != rows for v in values):
         return None
-    if is_in_breakable_cuda_graph():
-        return None
-    if super_chunk_loop_disabled("plan"):
-        # Diagnostic: keep the attention wrapper's own sub-chunk loop but run
-        # this model's projection/compressor loops monolithically, to tell the
-        # two layers apart.
-        return None
-    from sglang.srt.layers.attention.super_chunk_backend import (
-        super_chunk_in_late_tail,
-        super_chunk_token_plan,
-    )
-
-    if super_chunk_in_late_tail(forward_batch):
-        # Decoder SWA bounded replay late layers (see _super_chunk_hc_bounds).
-        return None
-    plan = super_chunk_token_plan(forward_batch, "attn")
-    if plan is None or len(plan) < 2 or plan[-1][1] != rows:
-        if _SC_DEBUG and rows > 1024 and not getattr(_super_chunk_attn_plan, "_dbg", False):
-            _super_chunk_attn_plan._dbg = True
-            logger.info(
-                "[sc-dbg] attn-plan FALLBACK(plan) plan=%s rows=%d",
-                None if plan is None else len(plan),
-                rows,
-            )
-        return None
-    if x_quant is not None:
-        values = x_quant if isinstance(x_quant, tuple) else (x_quant,)
-        if any(
-            not torch.is_tensor(v) or v.shape[0] != rows for v in values
-        ):
-            if _SC_DEBUG and rows > 1024 and not getattr(_super_chunk_attn_plan, "_dbg", False):
-                _super_chunk_attn_plan._dbg = True
-                logger.info(
-                    "[sc-dbg] attn-plan FALLBACK(x_quant) shapes=%s rows=%d",
-                    [tuple(v.shape) if torch.is_tensor(v) else type(v) for v in values],
-                    rows,
-                )
-            return None
-    if _SC_DEBUG and rows > 1024 and not getattr(_super_chunk_attn_plan, "_dbg", False):
-        _super_chunk_attn_plan._dbg = True
-        logger.info("[sc-dbg] attn-plan LOOP active plan=%d rows=%d", len(plan), rows)
     return plan
 
 
@@ -3201,36 +3139,34 @@ class MQALayer(MqaAttentionBase):
             # (peak = stream + one chunk).
             out = None
             deferred = defer_all_reduce
-            pos_is_2d = positions.ndim == 2
-            for lo, hi, child_fb in plan:
-                tok = slice(lo, hi)
+
+            def _band(band):
+                nonlocal out, deferred
+                tok = band.as_slice()
                 o_seg = self.forward(
                     x[tok],
-                    positions[:, tok] if pos_is_2d else positions[tok],
-                    child_fb,
+                    positions[:, tok] if positions.ndim == 2 else positions[tok],
+                    band.child_fb,
                     x_quant=_super_chunk_slice_token_arg(x_quant, tok),
-                    # Hand the TP reduction over exactly as the caller asked:
-                    # the decoder layer passes True and its post runs the fused
-                    # all-reduce. Dropping it here made every sub-chunk reduce
-                    # eagerly and the layer take the non-collective post, i.e.
-                    # the whole model ran a different reduction path whenever
-                    # the batch was cut (measured: mean |dlogprob| 2.28 vs 0.17
-                    # on the same 1861-token text at chunked-prefill 1024).
+                    # Hand the TP reduction over as the caller asked: dropping it made every
+                    # sub-chunk reduce eagerly on a different path (|dlogprob| 2.28 vs 0.17).
                     defer_all_reduce=defer_all_reduce,
                 )
-                # The attention may decline the handover even when asked (its
-                # own gate), and the type is the ground truth for the post.
+                # The attention may decline the handover even when asked (its own
+                # gate), and the type is the ground truth for the post.
                 if isinstance(o_seg, mhc.AttnOutput):
                     o_seg = o_seg.partial
                 else:
                     deferred = False
                 if out is None:
                     out = torch.empty(
-                        (plan[-1][1], *o_seg.shape[1:]),
+                        (plan[-1].hi, *o_seg.shape[1:]),
                         dtype=o_seg.dtype,
                         device=o_seg.device,
                     )
-                out[lo:hi] = o_seg
+                out[tok] = o_seg
+
+            super_chunk_walk(plan, _band)
             return mhc.AttnOutput(out) if deferred else out
 
         enable_multi_stream = (
@@ -4219,7 +4155,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             rsqrt = torch.rsqrt(s_out / k + self.rms_norm_eps)
             mixes = (d_out * rsqrt.unsqueeze(1)).unsqueeze(1)
         else:
-            hc_bounds = _super_chunk_hc_bounds(forward_batch, x.shape[0])
+            hc_bounds = super_chunk_bands(forward_batch, x.shape[0], "hc")
             if hc_bounds is None:
                 x_flat, mixes = hc_pre_torch_impl(x, hc_fn)
             else:
@@ -4232,12 +4168,14 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 )
                 x_flat = None
                 xf = x.flatten(1)
-                for lo, hi in hc_bounds:
-                    xc = xf[lo:hi].float()
+                def _mix_band(band):
+                    xc = xf[band.as_slice()].float()
                     rsqrt = torch.rsqrt(
                         xc.square().mean(-1, keepdim=True) + self.rms_norm_eps
                     )
-                    mixes[lo:hi, 0] = F.linear(xc, hc_fn) * rsqrt
+                    mixes[band.as_slice(), 0] = F.linear(xc, hc_fn) * rsqrt
+
+                super_chunk_walk(hc_bounds, _mix_band)
 
         pre, post, comb = get_mhc_ops().hc_split_sinkhorn(
             mixes,
@@ -4268,14 +4206,11 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                     (x.shape[0], x.shape[-1]), dtype=dtype, device=x.device
                 )
                 pre_rows = pre.squeeze(1)
-                for lo, hi in hc_bounds:
-                    mhc_combine(
-                        xf[lo:hi],
-                        pre_rows[lo:hi],
-                        self.hc_mult,
-                        dtype,
-                        out=y[lo:hi],
-                    )
+                def _combine_band(band):
+                    tok = band.as_slice()
+                    mhc_combine(xf[tok], pre_rows[tok], self.hc_mult, dtype, out=y[tok])
+
+                super_chunk_walk(hc_bounds, _combine_band)
         return y, post.squeeze(1), comb.squeeze(1), False
 
     def hc_post(
@@ -5577,16 +5512,9 @@ class DeepseekV4Model(nn.Module):
 
         pre_hc_head = hidden_states.flatten(1)
 
-        from sglang.srt.layers.attention.super_chunk_backend import (
-            super_chunk_in_late_tail,
-            super_chunk_token_plan,
+        plan = super_chunk_bands(
+            forward_batch, pre_hc_head.shape[0], "hc"
         )
-
-        plan = None
-        if not super_chunk_in_late_tail(forward_batch):
-            plan = super_chunk_token_plan(forward_batch, "hc")
-        if plan is not None and (len(plan) < 2 or plan[-1][1] != pre_hc_head.shape[0]):
-            plan = None
         if self.hc_pre_from_prev_sublayer:
             from sglang.kernels.ops.layernorm.mhc import mhc_combine
 
@@ -5600,31 +5528,26 @@ class DeepseekV4Model(nn.Module):
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
-            for lo, hi, _child_fb in plan:
+            def _head_band(band):
+                tok = band.as_slice()
                 if self.hc_pre_from_prev_sublayer:
                     mhc_combine(
-                        pre_hc_head[lo:hi],
-                        last_pre[lo:hi],
+                        pre_hc_head[tok],
+                        last_pre[tok],
                         self.hc_mult,
                         hidden_states.dtype,
-                        out=out[lo:hi],
+                        out=out[tok],
                     )
                 else:
-                    out[lo:hi] = self.hc_head(
-                        hidden_states[lo:hi],
+                    out[tok] = self.hc_head(
+                        hidden_states[tok],
                         self.hc_head_fn,
                         self.hc_head_scale,
                         self.hc_head_base,
                     )
+
+            super_chunk_walk(plan, _head_band)
             hidden_states = out
-            if _SC_DEBUG and not getattr(self, "_hc_head_sc_logged", False):
-                self._hc_head_sc_logged = True
-                logger.info(
-                    "[sc-dbg] hc-head LOOP active plan=%d rows=%d chunk_max=%d",
-                    len(plan),
-                    pre_hc_head.shape[0],
-                    max(hi - lo for lo, hi, _ in plan),
-                )
         elif self.hc_pre_from_prev_sublayer:
             # The kernel widens each element to fp32 as it loads it.
             hidden_states = mhc_combine(
