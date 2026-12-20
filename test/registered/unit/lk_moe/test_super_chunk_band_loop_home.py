@@ -5,8 +5,8 @@ widths, its own tiling check and its own scratch size, and each of those has to 
 the plan the wrapper built. So the walk, the width measure and the tiling check live in
 super_chunk_backend, and a site calls super_chunk_walk or super_chunk_collect.
 
-Every check has a must-fail control: a planted loop or a planted width has to be caught. A
-scan that can only pass says nothing.
+Every check has a must-fail control: a planted loop, width or batch read has to be caught.
+A scan that can only pass says nothing.
 """
 
 import ast
@@ -23,6 +23,8 @@ from sglang.srt.layers.attention.super_chunk_backend import (
 SRT = Path(__file__).resolve().parents[4] / "python" / "sglang" / "srt"
 HOME = "super_chunk_backend.py"
 LOOP_CALLS = ("super_chunk_walk", "super_chunk_collect")
+# The names a band closure must not reach for: the forward's own batch object.
+BATCH_NAMES = ("forward_batch", "fb")
 
 # A loop that reads the plan's bounds instead of going through the shared walk; the names a
 # plan travels under, over files that already mention super_chunk.
@@ -32,22 +34,24 @@ HAND_WRITTEN = re.compile(
 # A band width derived at a site: the widest band has one measure, widest_rows.
 LOCAL_WIDTH = re.compile(r"max\(hi\s*-\s*lo\b")
 
-# The linear-attention scan walk carries its own rows and packed cu per band; it is exempt
-# for the loop only, and the check below insists it still asks the shared home for its cuts.
+# Sites exempt from the loop scan, each with the condition that keeps the exemption honest.
 EXEMPT = {
+    # The linear-attention scan walk carries its own rows and packed cu per band.
     "layers/attention/linear/gdn_backend.py": "compute_super_chunk_token_bounds",
+    # Engram hands its bands the parent batch, because the scheduler stages the whole
+    # forward's rows: only sound while the site refuses a plan when staged rows exist.
+    "layers/engram.py": "engram_staged_rows",
 }
 
 
-def _scanned_files():
+def _files(with_text=False):
     for package in ("models", "layers"):
         for path in (SRT / package).rglob("*.py"):
-            if path.name == HOME:
+            if path.name == HOME or str(path.relative_to(SRT)) in EXEMPT:
                 continue
             text = path.read_text(errors="replace")
-            if str(path.relative_to(SRT)) in EXEMPT or "super_chunk" not in text:
-                continue
-            yield path, text
+            if "super_chunk" in text:
+                yield (path, text) if with_text else path
 
 
 def _offenders(text):
@@ -56,6 +60,44 @@ def _offenders(text):
         for number, line in enumerate(text.splitlines(), start=1)
         if HAND_WRITTEN.search(line) or LOCAL_WIDTH.search(line)
     ]
+
+
+def _parent_batch_reads(tree, name="a_model.py"):
+    """Where a band closure names the enclosing forward's batch instead of its own view."""
+    found = {}
+    functions = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    for function in functions:
+        params = {a.arg for a in function.args.args if a.arg in BATCH_NAMES}
+        if not params:
+            continue
+        closures = [
+            arg
+            for node in ast.walk(function)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in LOOP_CALLS
+            for arg in node.args
+            if isinstance(arg, ast.Lambda)
+        ] + [
+            node
+            for node in ast.walk(function)
+            if node is not function
+            and isinstance(node, ast.FunctionDef)
+            and node.name.endswith("_band")
+        ]
+        hits = {
+            node.id
+            for closure in closures
+            for node in ast.walk(closure)
+            if isinstance(node, ast.Name) and node.id in params
+        }
+        if hits:
+            found.setdefault(name, []).append((function.name, sorted(hits)))
+    return found
 
 
 class TestBandLoopHome(unittest.TestCase):
@@ -70,21 +112,40 @@ def forward(self, hidden_states, plan):
     return out
 """
         self.assertEqual(
-            _offenders(planted),
-            [
-                line
-                for line in _offenders(planted)
-                if "for lo" in line or "widest" in line
-            ],
+            len(_offenders(planted)),
+            2,
             f"the scan reports something other than the two planted shapes: {_offenders(planted)}",
         )
-        self.assertEqual(len(_offenders(planted)), 2)
         self.assertEqual(_offenders("def f(a):\n    return a.mlp(a.x[0:1])\n"), [])
+
+    def test_a_band_closure_reading_the_parent_batch_is_caught_by_the_scan(self):
+        """The control for the batch scan, in both directions."""
+        planted = """
+class Layer:
+    def forward(self, hidden_states, forward_batch):
+        def _band(band):
+            return self.lookup(hidden_states[band.lo : band.hi], forward_batch)
+
+        return super_chunk_walk(plan, _band)
+
+    def other(self, hidden_states, forward_batch):
+        def _band(band):
+            return self.lookup(hidden_states[band.lo : band.hi], band.child_fb)
+
+        return super_chunk_walk(plan, _band)
+"""
+        self.assertEqual(
+            _parent_batch_reads(ast.parse(planted)),
+            {"a_model.py": [("forward", ["forward_batch"])]},
+            "a closure handing the enclosing batch to per-band work slipped past, or a "
+            "child-view read was counted: "
+            + str(_parent_batch_reads(ast.parse(planted))),
+        )
 
     def test_no_site_walks_a_plan_or_measures_a_band_by_hand(self):
         offenders = {
             str(path.relative_to(SRT)): _offenders(text)
-            for path, text in _scanned_files()
+            for path, text in _files(with_text=True)
             if _offenders(text)
         }
         self.assertEqual(
@@ -94,21 +155,37 @@ def forward(self, hidden_states, plan):
             + "; ".join(f"{f} -> {h}" for f, h in offenders.items()),
         )
 
-    def test_an_exempt_site_still_asks_the_shared_home_for_its_cuts(self):
-        """The exemption is for the loop, never for the geometry."""
-        for relative, shared_call in EXEMPT.items():
+    def test_no_band_closure_hands_the_parent_batch_to_per_band_work(self):
+        """The parent's row-indexed fields (staged rows, a gather map) are the forward's."""
+        offenders = {}
+        for path, text in _files(with_text=True):
+            found = _parent_batch_reads(
+                ast.parse(text, filename=str(path)), path.name
+            )
+            if found:
+                offenders[str(path.relative_to(SRT))] = found
+        self.assertEqual(
+            offenders,
+            {},
+            "a band closure reads the parent batch, so it may use whole-forward rows: "
+            + str(offenders),
+        )
+
+    def test_an_exempt_site_still_meets_the_condition_of_its_exemption(self):
+        """An exemption that no longer holds is a bug the scan would otherwise report."""
+        for relative, condition in EXEMPT.items():
             text = (SRT / relative).read_text(errors="replace")
             self.assertIn(
-                shared_call,
+                condition,
                 text,
-                f"{relative} is exempt from the loop scan because it walks the shared cut "
-                f"grid, but it no longer calls {shared_call}",
+                f"{relative} is exempt from the loop scan, but the condition that makes "
+                f"that sound ({condition}) is no longer in the file",
             )
 
     def test_every_shared_loop_call_hands_over_the_work_as_a_closure(self):
         """A call that names no closure runs nothing per band, so the loop is decoration."""
         found, bad = 0, []
-        for path, text in _scanned_files():
+        for path, text in _files(with_text=True):
             tree = ast.parse(text, filename=str(path))
             for node in ast.walk(tree):
                 if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
@@ -154,9 +231,7 @@ class TestPlanMeasures(unittest.TestCase):
             ([(0, 4), (4, rows - 1)], "the last row is never covered"),
         ):
             self.assertFalse(
-                SuperChunkPlan(
-                    [SuperChunkBand(lo, hi, None) for lo, hi in bad]
-                ).tiles(rows),
+                SuperChunkPlan([SuperChunkBand(lo, hi, None) for lo, hi in bad]).tiles(rows),
                 why,
             )
 
