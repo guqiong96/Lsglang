@@ -358,7 +358,7 @@ Machine-level notes:
 | [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 3090 x2, triton indexer | **1002 t/s** | **985 t/s** | **897 t/s** | 28-32 t/s | — | [triton](launch/sglang_serve_dsv41_tp2_3090_triton.sh) |
 | [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 3090 x2, DSPARK + triton | **990 t/s** | **978 t/s** | — | — | — | [triton](launch/sglang_serve_dsv41_tp2_3090_dspark_triton.sh) |
 | [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 3090 x2, PLE on NVMe | **826 t/s** | **997 t/s** | **1093 t/s** | 26-31 t/s | — | [NVMe](launch/sglang_serve_dsv41_tp2_3090_nvme.sh) |
-| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 5060Ti x2 | **1312 t/s** | **1402 t/s** | **1405 t/s** | 27-28 t/s | — | [plain](launch/sglang_serve_dsv41_tp2_5060ti.sh) |
+| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 5060Ti x2 | **1312 t/s** | **1402 t/s** | **1405 t/s** | 33 t/s | — | [plain](launch/sglang_serve_dsv41_tp2_5060ti.sh) |
 | [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 3090 x2 + 5060Ti x2 (TP4) | **914 t/s** | **889 t/s** | **818 t/s** | 19-21 t/s | — | [plain](launch/sglang_serve_dsv41_tp4.sh) |
 | [DeepSeek-V4-Flash-0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | 3090 x2 | **1160 t/s** | **941 t/s** | **745 t/s** | 28-34 t/s | 44-51 t/s | [plain](launch/sglang_serve_0731_tp2_3090.sh) · [DSPARK](launch/sglang_serve_0731_dspark_tp2_3090.sh) |
 | [DeepSeek-V4-Flash-0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | 5060Ti x2 | **792 t/s** | **862 t/s** | — | — | 56-69 t/s | [DSPARK](launch/sglang_serve_0731_dspark_tp2_5060ti.sh) |
@@ -370,7 +370,9 @@ Machine-level notes:
 | [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | 3090 x2 + 5060Ti x2 (TP4) | **825 t/s** | — | **818 t/s** | 27-29 t/s | — | [plain](launch/sglang_serve_glm53_tp4_3090.sh) |
 | [Gemma-4-26B-A4B-NVFP4](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4) | 5060Ti x2 | — | — | — | 80-82 t/s | — | [plain](launch/sglang_serve_gemma4_tp2_5060ti.sh) |
 | [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | 3090 x2 | — | — | — | — | — | [PLE in RAM](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_3090.sh) |
-| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | 5060Ti x2 | — | — | — | — | — | [PLE in RAM](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti.sh) · [PLE on NVMe](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti_nvme.sh) |
+| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | 5060Ti x2 | **3158 t/s** | **3146 t/s** | — | — | 122-141 t/s | [NEXTN, PLE in RAM](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti.sh) · [PLE on NVMe](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti_nvme.sh) |
+| Qwen4-35B-A3B-NVFP4 | 5060Ti x2 | **3231 t/s** | **3179 t/s** | **3066 t/s** | — | 139-153 t/s | [NEXTN](launch/sglang_serve_qwen4_35b_a3b_nvfp4_tp2_5060ti.sh) |
+| Qwen4-35B-A3B-NVFP4 | 5060Ti x2 | **3354 t/s** | **3248 t/s** | **3157 t/s** | — | 145-226 t/s | [DFLASH](launch/sglang_serve_qwen4_35b_a3b_nvfp4_dflash2_tp2_5060ti.sh) |
 
 Read as **median-peak**. **Prefill** = client wall time of one request of that input
 length (the 256K column is a ~250K-token prompt). **Decode / Spec. decode** = the first
@@ -385,44 +387,12 @@ which is why its accept length is 4.6 rather than the ~2.3 a synthetic prompt ge
 `—` = not measured for that configuration, not a failure. A DSPARK prefill is within ~3% of
 its plain twin.
 
-All rows measured on one machine with **lsglang 1.7.4 + lk_moe 2.8.4**: 2x AMD EPYC 7642
-(96 cores / 192 threads, AVX2 only), 16-channel DDR4-3200, 1 TB, CUDA 13.0 / torch 2.14.1 /
-driver 610.57.04.
-
-Two rows are not from this round: the Qwen3.8 TP4 and TP4/NVMe numbers were measured
-earlier on the same recipes and were not re-run. The GLM-5.3 TP4 row was measured with a
-local lk_moe build that carries the nvfp4 wave pipeline (not part of 2.8.4).
+All rows measured on one machine: 2x AMD EPYC 7642 (96 cores / 192 threads, AVX2 only),
+16-channel DDR4-3200, 1 TB, CUDA 13.0 / torch 2.14.1 / driver 610.57.04.
 
 Experimental DeepSeek-V4.1 storage option: exact NVMe Engram lookup (`LK_ENGRAM_NVME=1`; host-table fallback `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE`; budgets `LK_ENGRAM_NVME_CACHE_MB` (default 1024) / `LK_ENGRAM_NVME_STAGING_MB` (default 128)).
 
-### Supported models & quant formats
-
-Models:
-
-Legend: ✅ tested · `ok` supported, not yet tested · blank = to be filled.
-
-| Model | sm80 | sm86 | sm89 | sm90 | sm100 | sm120+ | Launch | NVMe |
-|-------|:----:|:----:|:----:|:----:|:-----:|:------:|--------|------|
-| [Qwen4-35B-A3B-FP8](https://modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) | ok | ok | ok | ok | ok | ✅ | [3090](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_3090.sh) · [5060Ti](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti.sh) | [PLE ON NVME](launch/sglang_serve_qwen4_35b_a3b_fp8_tp2_5060ti_nvme.sh) |
-| [Qwen3.8-Flash-Next](https://huggingface.co/lovedheart/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4) | ok | ✅ | ok | ok | ok | ✅ | [launch](launch/sglang_serve_qwen38_tp2_3090.sh)  | [PLE ON NVME](launch/sglang_serve_qwen38_mtp_tp4_nvme.sh) |
-| [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | ok | ✅ | ok | ok | ok | ✅ | [launch](launch/sglang_serve_dsv41_tp2_3090.sh) · | [ENGRAM ON NVME](launch/sglang_serve_dsv41_tp2_3090_nvme.sh) |
-| [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | ok | ✅ | ok | ok | ok | ✅ | [3090](launch/sglang_serve_dsv41_tp2_3090.sh) · [5060Ti](launch/sglang_serve_dsv41_tp2_5060ti.sh) | [ENGRAM ON NVME](launch/sglang_serve_dsv41_tp2_3090_nvme.sh) |
-| [DeepSeek-V4-Flash-0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | ok | ✅ | ok | ok | ok | ✅ | [launch](launch/sglang_serve_0731_tp2_3090.sh) | — |
-| [GLM-5.3-Flash-NVFP4](https://huggingface.co/nvidia/GLM-5.3-Flash-NVFP4) | ok | ✅ | ok | ok | ok | ✅ | [launch](launch/sglang_serve_glm53_tp2_3090.sh) | — |
-| Qwen3-Coder-Next / 30B-A3B | | | | | | | | |
-| [Gemma-4-26B-A4B](https://huggingface.co/nvidia/Gemma-4-26B-A4B-NVFP4) | | | | | | ✅ | [5060Ti](launch/sglang_serve_gemma4_tp2_5060ti.sh) | — |
-| NVIDIA-Nemotron-3-Super-120B-A12B-BF16 | | | | | | | | |
-| Qwen3.5-35B-A3B | | | | | | | | |
-| Qwen3.5-122B-A10B | | | | | | | | |
-| Qwen3.5-397B-A17B | | | | | | | | |
-| Qwen3-VL-30B | | | | | | | | |
-| MiniMax-M2.7 / 2.5 / 2.1 | | | | | | | | |
-| GLM-5.2-NVFP4 | | | | | | | | |
-| GLM-5.1 / 5.0-FP8 | | | | | | | | |
-| GLM-4.7(-Flash) / 4.6V | | | | | | | | |
-| Kimi k2.6 / k2.5 | | | | | | | | |
-
-Quant formats:
+### Supported quant formats
 
 | Format | Status |
 |--------|--------|
