@@ -59,9 +59,36 @@ _ARMED = [0]
 # How deep a value is opened for the tensors it carries: pool, its buffer list, the tensor.
 _STREAM_DEPTH = 3
 
+# The room one step gets, in bytes, read once by the audit that priced the promise. A component
+# sizing itself against the room asks here; 0 means no step has been priced yet.
+_STEP_ROOM = [0]
+
+
+def step_stream_room_bytes() -> int:
+    """The room one step gets, or 0 while nothing has priced a step in this process."""
+    return _STEP_ROOM[0]
+
+
+def room_left_after(*names) -> int:
+    """What the room leaves a component once every OTHER promise is paid.
+
+    One expression for the whole engine: a component that caps itself by bytes subtracts the
+    terms it does not own from the room, so two components never divide the room by hand. 0
+    before the audit means no step has been priced: a component keeps its own default rather
+    than pricing rows no server has published.
+    """
+    if not _STEP_ROOM[0]:
+        return 0
+    owned = set(names)
+    others = sum(
+        value for name, value in step_stream_terms() if name not in owned
+    )
+    return max(0, _STEP_ROOM[0] - others)
+
 
 def reset_step_streams() -> None:
     """Forget every declaration; the tests that need a clean engine ask for it."""
+    _STEP_ROOM[0] = 0
     _HELD_REFS.clear()
     _HELD_COSTS.clear()
     _COSTS.clear()
@@ -450,6 +477,7 @@ def audit_boot(room_bytes: int, inner: int, cover=()) -> None:
     promise asserts.
     """
     peak = step_stream_peak_bytes()
+    _STEP_ROOM[0] = int(room_bytes)
     if peak > int(room_bytes):
         raise ValueError(
             f"BUG: a step promises {peak / GIB:.2f} GiB of whole-width streams but the boot "
@@ -513,6 +541,8 @@ __all__ = [
     "report_site_width",
     "published_step_rows",
     "reset_step_streams",
+    "room_left_after",
+    "step_stream_room_bytes",
     "step_rows",
     "step_stream_peak_bytes",
     "step_stream_terms",

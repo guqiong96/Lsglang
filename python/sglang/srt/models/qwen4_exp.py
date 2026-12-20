@@ -146,6 +146,19 @@ from sglang.srt.utils import (
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import lk_nvme_cache_bytes, lk_nvme_direct
 from sglang.srt.utils.common import get_ple_block_mb
+from sglang.srt.model_executor.step_streams import (
+    GIB,
+    declare_step_stream_cap,
+    room_left_after,
+    step_stream_peak_bytes,
+    step_stream_room_bytes,
+)
+
+# The step-stream name for one padded-conv block's temporaries, and whether the room-driven
+# block size has been reported yet (once per process, like every other step-stream line).
+_PLE_CONV_TERM = "ple_conv"
+_PLE_BLOCK_BYTES_PER_CHANNEL = 6
+_PLE_ROOM_LOGGED = [False]
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -746,6 +759,29 @@ def _ple_track_targets(
     return dst, aligned[:rows].clamp(min=0).minimum(batch.lengths)
 
 
+def ple_conv_bytes_per_token(conv_channels: int) -> int:
+    """What one token of a padded-conv block costs PER SEQUENCE ROW: the [rows, width, C]
+    scatter, its [rows, C, state + width] conv input and the conv output, all bf16. One
+    constant prices the block -- the MB override, the promise and the room check read this."""
+    return _PLE_BLOCK_BYTES_PER_CHANNEL * max(1, int(conv_channels))
+
+
+def _declare_ple_conv_block(rows: int, width: int, conv_channels: int) -> int:
+    """Say what one pass of the blocked conv holds, and return its bytes.
+
+    The staging is [rows, width, C]: the block's width and the step's sequence count both
+    scale it, so a price that names only the width understates a crowded batch by that count.
+    Both blocked convs call this; no second copy of the product exists.
+    """
+    bytes_ = (
+        max(1, int(rows))
+        * max(1, int(width))
+        * ple_conv_bytes_per_token(conv_channels)
+    )
+    declare_step_stream_cap(_PLE_CONV_TERM, bytes_)
+    return bytes_
+
+
 def _ple_conv_block_tokens(conv_channels: int) -> int:
     """Token budget for one padded-conv pass. A super-chunk forward keeps the
     dense [rows, row_width, C] intermediates at the inner chunk size instead
@@ -756,22 +792,42 @@ def _ple_conv_block_tokens(conv_channels: int) -> int:
     the attention inner size without touching any other component (the pass
     is row-parallel; bit-parity is block-size independent).
 
-    LK_PLE_BLOCK_MB overrides with a TEMPORARY-MEMORY budget (bf16 temporaries
-    are ~6 bytes per token per channel: padded_seq + conv_input + conv_output).
+    LK_PLE_BLOCK_MB overrides with a TEMPORARY-MEMORY budget priced by
+    ple_conv_bytes_per_token, and an override is taken as asked. Otherwise the block pays
+    for itself out of the room a step gets: what a crowded boot would have died on in the
+    middle of a prefill now shows up as a narrower block, logged once with both numbers.
 
     A caller with no conv geometry passes 0: the channel count only matters for that
     override, where 0 makes the block large enough to keep the blocked path off --
     the right answer for a layer whose geometry is unknown."""
+    per_token = ple_conv_bytes_per_token(conv_channels)
     mb = get_ple_block_mb()
     if mb > 0:
-        return max(1, (mb << 20) // (6 * max(1, conv_channels)))
+        tokens = max(1, (mb << 20) // per_token)
+        _declare_ple_conv_block(1, tokens, conv_channels)
+        return tokens
     try:
         size = get_schedule().chunked_prefill_size or 0
     except ValueError:  # config namespace 'schedule' not published
         # Only a layer built outside a booted server gets here; the scheduler's own
         # default is the answer, which is what the line below falls back to.
         size = 0
-    return size if size > 0 else 8192
+    tokens = size if size > 0 else 8192
+    if step_stream_room_bytes():
+        left = room_left_after(_PLE_CONV_TERM)
+        tokens = max(1, min(tokens, left // per_token))
+        if not _PLE_ROOM_LOGGED[0]:
+            _PLE_ROOM_LOGGED[0] = True
+            logger.info(
+                "[ple] conv block %d tokens (%.2f GiB of block temporaries) inside the %.2f "
+                "GiB left of the room a step gets, everything else a step promises %.2f GiB",
+                tokens,
+                tokens * per_token / GIB,
+                left / GIB,
+                step_stream_peak_bytes() / GIB,
+            )
+    _declare_ple_conv_block(1, tokens, conv_channels)
+    return tokens
 
 
 def _pad_token_rows(
@@ -2010,6 +2066,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 .clamp_(min=0)
                 .clamp_(max=width - 1)
             )
+            _declare_ple_conv_block(rows, width, channels)
             seq_block[req_block, col_block] = x[lo:hi]
             conv_input = x.new_empty((rows, channels, state_len + width))
             conv_input[:, :, :state_len].copy_(_tokens_before(window_lo))
@@ -2347,6 +2404,7 @@ class Qwen4ExpPLELayer(nn.Module):
         # (causal depthwise window, carry/track gathers), so stale bytes in
         # the reused tail can never reach an output column.
         w_max = min(block, total)
+        _declare_ple_conv_block(rows, w_max, channels)
         seq_buf = hidden_states.new_zeros((rows, w_max, channels))
         conv_buf = hidden_states.new_empty((rows, channels, state_len + w_max))
 
