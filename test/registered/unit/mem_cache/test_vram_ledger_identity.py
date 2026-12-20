@@ -38,6 +38,22 @@ SPEND = re.compile(
 
 TOL_GIB = 0.02
 
+# free memory minus slack is the KV budget, and it has one expression, in vram_ledger. The
+# left side is whatever the reading is called; two slacks subtracted are not a budget.
+BUDGET_TERM = re.compile(r"(\w+)\s*-\s*\w*slack_gb\b")
+
+
+def _budget_term_hits(code: str) -> bool:
+    found = BUDGET_TERM.search(code)
+    return found is not None and not found.group(1).endswith("slack_gb")
+
+
+def _normalized_for_slack_scan(code: str) -> str:
+    """One reading of the slack expression however the fraction is spelled."""
+    code = re.sub(r"\s+", "", code)
+    code = re.sub(r"\b[a-z_]+\(\)\.?", "", code)
+    return code.replace("self.", "")
+
 
 def terms(**over):
     """A boot that adds up: frac 0.8 of a 22.00 GiB reading, and every GiB accounted for."""
@@ -321,6 +337,39 @@ class TestVramLedgerIdentity(unittest.TestCase):
                 if "*(1-mem_fraction_static)" in code or "*(1.0-mem_fraction_static)" in code:
                     offenders.append(f"{path.relative_to(root)}:{number}: {text.strip()}")
         self.assertEqual([], offenders, f"a second home for the slack term: {offenders}")
+
+    def test_the_slack_scan_would_see_a_second_copy(self):
+        """The control for the scan above: a planted copy has to be reported."""
+        planted = "budget = 1024.0 * (1 - get_schedule().mem_fraction_static)"
+        self.assertIn("*(1-mem_fraction_static)", _normalized_for_slack_scan(planted))
+        self.assertNotIn(
+            "*(1-mem_fraction_static)", _normalized_for_slack_scan("x = a - slack_gb")
+        )
+
+    def test_the_budget_subtraction_has_one_home_in_the_tree(self):
+        """Only kv_budget_gb takes free memory minus slack; a second copy drifts."""
+        from pathlib import Path
+
+        self.assertEqual(
+            len([s for s in ["rest = available_gpu_memory - slack_gb - mm_gb"] if _budget_term_hits(s)]),
+            1,
+            "the scan does not see a planted second home for the budget",
+        )
+        self.assertEqual(
+            [s for s in ["raise_gb = raised_slack_gb - slack_gb"] if _budget_term_hits(s)],
+            [],
+            "the scan counts a difference of two slack figures, which is not the budget",
+        )
+
+        root = Path(vram_ledger.__file__).resolve().parents[1]
+        offenders = []
+        for path in root.rglob("*.py"):
+            if path.name == "vram_ledger.py":
+                continue
+            for number, text in enumerate(path.read_text().splitlines(), start=1):
+                if _budget_term_hits(text.split("#")[0]):
+                    offenders.append(f"{path.relative_to(root)}:{number}: {text.strip()}")
+        self.assertEqual([], offenders, f"a second home for the KV budget: {offenders}")
 
 
 if __name__ == "__main__":

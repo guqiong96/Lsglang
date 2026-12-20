@@ -50,22 +50,55 @@ def static_budget_gb(pre_model_load_gb: float, mem_fraction_static: float) -> fl
 
 
 def kv_budget_gb(
-    *, free_now_gb: float, pre_model_load_gb: float, mm_gb: float = 0.0,
+    *,
+    free_now_gb: float,
+    slack_gb: float,
+    mm_gb: float = 0.0,
+    lk_reserved_gb: float = 0.0,
     dflash_ring_gb: float = 0.0,
 ) -> float:
     """The KV budget, in the one way this fork computes it.
+
+    ``slack_gb`` is an argument because a caller may have had to keep more for the runtime
+    than the fraction implies (``BootTerms.slack_gb`` says by how much); the arithmetic that
+    derives it from a fraction stays in runtime_slack_gb.
 
     ``lk_arena`` is deliberately NOT a parameter: the expert region is cudaMalloc'ed in the
     layer constructors before the reading that becomes ``free_now_gb``, so it is already
     absent from it. Subtracting it again is the double charge this signature refuses to
     express -- and the reason ``undeclared`` is where the region shows up instead.
     """
-    return (
-        free_now_gb
-        - runtime_slack_gb(pre_model_load_gb)
-        - mm_gb
-        - dflash_ring_gb
-    )
+    return free_now_gb - slack_gb - mm_gb - lk_reserved_gb - dflash_ring_gb
+
+
+def record_lk_arena_gb() -> None:
+    """Book the expert region's resident bytes in the account, and say so once.
+
+    Normally no KV reservation comes with them: the region is allocated in the layer
+    constructors, so it is already gone from the free-memory reading. A region that grew is
+    still visible here, as a term of ``resident``, instead of only in the KV number it
+    pushed down.
+    """
+    from sglang.srt.utils.common import is_lk_moe_feature_enabled
+
+    if not is_lk_moe_feature_enabled():
+        return
+    reported_gb = -1.0
+    try:
+        import lk_moe
+
+        report = getattr(lk_moe, "get_device_mem_usage", None)
+        if report is not None:
+            reported_gb = float(report()) / GIB
+    except Exception:
+        reported_gb = -1.0
+    if reported_gb > 0.0:
+        logger.info(
+            "lk_moe static device arena: %.2f GB already resident (allocated in MOE "
+            "ctors, excluded from free memory); no additional KV reservation.",
+            reported_gb,
+        )
+        record(lk_arena_gb=reported_gb)
 
 
 @dataclass

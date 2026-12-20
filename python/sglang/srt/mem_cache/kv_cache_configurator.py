@@ -330,35 +330,6 @@ def mm_runtime_reservation_gb(
     return reserved_mb / 1024
 
 
-def _lk_moe_device_reservation_gb() -> float:
-    """A KV-budget reservation for the expert region: normally none, because it is already
-    gone from the free-memory reading. The reported size is still booked, as a term of
-    ``resident``, so a region that grew is visible in the account instead of only in the
-    KV number it pushed down."""
-    from sglang.srt.utils.common import is_lk_moe_feature_enabled
-
-    if not is_lk_moe_feature_enabled():
-        return 0.0
-    reported_gb = -1.0
-    try:
-        import lk_moe
-
-        report = getattr(lk_moe, "get_device_mem_usage", None)
-        if report is not None:
-            reported_gb = float(report()) / (1 << 30)
-    except Exception:
-        reported_gb = -1.0
-    if reported_gb > 0.0:
-        logger.info(
-            "lk_moe static device arena: %.2f GB already resident "
-            "(allocated in MOE ctors, excluded from free memory); no "
-            "additional KV reservation.",
-            reported_gb,
-        )
-        vram_ledger.record(lk_arena_gb=reported_gb)
-    return 0.0
-
-
 # base ratio of mamba pool size to max_running_requests. Under
 # SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK the decode-time skip frees one resident slot
 # per running request, so the base drops by 1 (overlap 5->4, lazy 4->3). no_buffer
@@ -3819,11 +3790,11 @@ class KVCacheConfigurator:
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
-        # The region is already gone from available_gpu_memory (allocated in the layer
-        # ctors); lk_reserved_gb is only for a reservation on top of that.
-        lk_reserved_gb = _lk_moe_device_reservation_gb()
-        rest_memory = (
-            available_gpu_memory - slack_gb - mm_reservation_gb - lk_reserved_gb
+        vram_ledger.record_lk_arena_gb()
+        rest_memory = vram_ledger.kv_budget_gb(
+            free_now_gb=available_gpu_memory,
+            slack_gb=slack_gb,
+            mm_gb=mm_reservation_gb,
         )
         reason = None
         mamba_charge_gb = 0.0
@@ -3844,7 +3815,6 @@ class KVCacheConfigurator:
                 free_at_budget_gb=available_gpu_memory,
                 slack_gb=slack_gb,
                 mm_reserved_gb=mm_reservation_gb,
-                lk_reserved_gb=lk_reserved_gb,
                 mamba_charge_gb=mamba_charge_gb,
                 dflash_ring_gb=dflash_ring_gb,
                 budget_gb=rest_memory,

@@ -76,7 +76,7 @@ def static_budget_bytes(kv_configurator, pre_model_load_memory: float) -> int:
     somebody else spent.
     """
     from sglang.srt.mem_cache.kv_cache_configurator import mm_runtime_reservation_gb
-    from sglang.srt.mem_cache.vram_ledger import runtime_slack_gb
+    from sglang.srt.mem_cache.vram_ledger import kv_budget_gb, runtime_slack_gb
     from sglang.srt.utils.device import get_available_gpu_memory
 
     gc.collect()
@@ -88,7 +88,9 @@ def static_budget_bytes(kv_configurator, pre_model_load_memory: float) -> int:
         is_multimodal=kv_configurator.model_config.is_multimodal,
         mm_feature_transport=get_mm().mm_feature_transport,
     )
-    return int((free_gb - slack_gb - mm_gb) * _GIB)
+    return int(
+        kv_budget_gb(free_now_gb=free_gb, slack_gb=slack_gb, mm_gb=mm_gb) * _GIB
+    )
 
 
 def _mamba_charge(slots: int, per_slot: int) -> int:
