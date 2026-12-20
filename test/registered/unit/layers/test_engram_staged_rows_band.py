@@ -12,6 +12,8 @@ Each check carries the control that makes it mean something:
   * the staged forward must run one whole-width pass, and the same forward with the staged
     field cleared must run the band loop (so "one pass" is staging's doing, not a broken
     harness);
+  * both arms of the site must answer the same way, and the in-place one must come back with
+    no NaN left in x (so every band's rows were written where they were read);
   * the kernel's row check must accept the forward's own row count and refuse a narrower
     one (so the refusal is about the count, not about the call).
 """
@@ -65,10 +67,11 @@ class _RecordingEngram:
 
 
 class TestStagedRowsRunMonolithically(unittest.TestCase):
-    def _run(self, staged, plan):
+    def _run(self, staged, plan, inplace=False):
         host = _RecordingEngram()
         fb = SimpleNamespace(engram_staged_rows=staged)
-        x = torch.zeros(FORWARD_ROWS, 1, DIM)
+        # NaN marks an unwritten row: the in-place arm that misses a band leaves it NaN.
+        x = torch.full((FORWARD_ROWS, 1, DIM), float("nan"))
         bands = SuperChunkPlan(
             [
                 SuperChunkBand(0, BAND_ROWS, None),
@@ -78,18 +81,19 @@ class TestStagedRowsRunMonolithically(unittest.TestCase):
         with unittest.mock.patch.object(
             engram_module, "super_chunk_bands", return_value=plan or bands
         ):
-            Engram.forward(
+            out = Engram.forward(
                 host,
                 x,
                 torch.zeros(FORWARD_ROWS, HASH_COLS, dtype=torch.long),
                 fb,
                 input_ids=torch.zeros(FORWARD_ROWS, dtype=torch.long),
+                inplace=inplace,
             )
-        return host.passes
+        return host.passes, out
 
     def test_a_staged_forward_runs_one_whole_width_pass(self):
         self.assertEqual(
-            self._run(_staged_cpu(), None),
+            self._run(_staged_cpu(), None)[0],
             [FORWARD_ROWS],
             "a forward with staged rows ran the band loop, whose lookup cannot address a "
             "band inside the forward's staged set",
@@ -98,10 +102,30 @@ class TestStagedRowsRunMonolithically(unittest.TestCase):
     def test_the_same_forward_without_staged_rows_runs_the_band_loop(self):
         """The control: the one-pass answer above comes from the staged field."""
         self.assertEqual(
-            self._run(None, None),
+            self._run(None, None)[0],
             [BAND_ROWS, BAND_ROWS],
             "the band loop is gone even where the lookup is per band's own rows",
         )
+
+    def test_the_in_place_arm_runs_the_band_loop_and_writes_every_row(self):
+        """The arm the caller takes when it replaces its residual, which is dsv4's.
+
+        It walks the plan and copies each band back over x, so unlike the collecting arm it
+        reaches super_chunk_walk -- the name that was missing its import until the first boot.
+        """
+        passes, out = self._run(None, None, inplace=True)
+        self.assertEqual(
+            passes,
+            [BAND_ROWS, BAND_ROWS],
+            "the in-place arm ran at something other than the band widths",
+        )
+        self.assertFalse(torch.isnan(out).any(), "a band left its rows of x unwritten")
+
+    def test_the_in_place_arm_still_refuses_a_staged_forward(self):
+        """The guard is in front of both arms, not only the collecting one."""
+        passes, out = self._run(_staged_cpu(), None, inplace=True)
+        self.assertEqual(passes, [FORWARD_ROWS])
+        self.assertFalse(torch.isnan(out).any())
 
 
 def _staged_cpu():

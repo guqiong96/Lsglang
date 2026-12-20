@@ -100,6 +100,46 @@ def _parent_batch_reads(tree, name="a_model.py"):
     return found
 
 
+def _home_names():
+    """The names the shared home exports; a site may only use one it imported."""
+    home = SRT / "layers" / "attention" / HOME
+    return {
+        node.name
+        for node in ast.parse(home.read_text()).body
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+        and not node.name.startswith("_")
+    }
+
+
+def _missing_imports(tree, names, name="a_site.py"):
+    """Shared-home names a file calls without importing -- a NameError on an untested path."""
+    imported = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.endswith(HOME[:-3])
+        for alias in node.names
+    }
+    bound = {
+        target.id
+        for node in ast.walk(tree)
+        for target in getattr(node, "targets", [])
+        if isinstance(target, ast.Name)
+    }
+    used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id in names}
+    missing = sorted(used - imported - bound)
+    return {name: missing} if missing else {}
+
+
+def _every_site_file():
+    """Every file that mentions the shared home, including the ones exempt from the loop scan."""
+    for path in SRT.rglob("*.py"):
+        if path.name == HOME:
+            continue
+        text = path.read_text(errors="replace")
+        if "super_chunk" in text:
+            yield path, text
+
+
 class TestBandLoopHome(unittest.TestCase):
     def test_a_hand_written_band_loop_and_width_are_caught_by_the_scan(self):
         """The control: both planted shapes have to be reported, or the scan is vacuous."""
@@ -140,6 +180,38 @@ class Layer:
             "a closure handing the enclosing batch to per-band work slipped past, or a "
             "child-view read was counted: "
             + str(_parent_batch_reads(ast.parse(planted))),
+        )
+
+    def test_every_shared_home_name_a_site_calls_is_imported_there(self):
+        """A name that resolves only where an import ran is a NameError on the rest.
+
+        The boot that proved it: engram called super_chunk_walk with only super_chunk_bands
+        and super_chunk_collect imported, so every offline gate passed and the first real
+        prefill died in the arm no gate had entered.
+        """
+        names = _home_names()
+        planted = (
+            "from sglang.srt.layers.attention.super_chunk_backend import super_chunk_bands\n"
+            "def forward(hidden_states, plan):\n"
+            "    return super_chunk_walk(plan, lambda band: band)\n"
+        )
+        self.assertEqual(
+            _missing_imports(ast.parse(planted), names),
+            {"a_site.py": ["super_chunk_walk"]},
+            "a call into the shared home without its import slipped past, or an imported "
+            "name was counted: " + str(_missing_imports(ast.parse(planted), names)),
+        )
+        offenders = {}
+        for path, text in _every_site_file():
+            offenders.update(
+                _missing_imports(
+                    ast.parse(text, filename=str(path)), names, str(path.relative_to(SRT))
+                )
+            )
+        self.assertEqual(
+            offenders,
+            {},
+            "a site calls the shared home through a name it never imported: " + str(offenders),
         )
 
     def test_no_site_walks_a_plan_or_measures_a_band_by_hand(self):

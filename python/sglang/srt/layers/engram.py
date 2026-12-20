@@ -59,6 +59,7 @@ from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 from sglang.srt.layers.attention.super_chunk_backend import (
     super_chunk_bands,
     super_chunk_collect,
+    super_chunk_walk,
 )
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
@@ -94,7 +95,6 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
 from sglang.srt.utils.common import (
-    is_super_chunk_debug,
     get_lk_engram_nvme_cache_bytes,
     get_lk_engram_nvme_staging_bytes,
     is_lk_engram_nvme_enabled,
