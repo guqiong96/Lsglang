@@ -397,65 +397,65 @@ def record_draft_pool_end(free_after_pools_gb: float) -> bool:
     return True
 
 
-# Rounding and the free-mem-vs-reserved family gap sit below this.
-_WARM_END_HOLDBACK_WARN_GIB = 0.25
+# The room a fresh allocation can get, and the promise it is checked against, are both
+# readings; rounding sits below this.
+_WARM_END_ROOM_WARN_GIB = 0.25
 
 
 def log_warm_end(source: str = "warmups") -> int:
-    """Measure what the runtime room is actually holding once the warmups are done.
+    """Say how much room a deep prefill can actually get once the warmups are done.
 
-    The boot line promises that slack + the budget the pools did not spend + the step-stream
-    declarations cover everything the card holds beyond the named terms; nothing read that
-    promise back until the warmups ended, which is where the deep-prefill OOMs' missing
-    GiB lives. First strike after a start wins, later ones are no-ops, so any number of
-    triggers (the boot ladder, a probe, a test) is safe.
+    Measured with the instrument every other ``avail mem=`` line uses, so it is a reading
+    rather than a subtraction across families: what the card gives a fresh allocation is
+    its free memory plus what torch is already holding without a tensor in it, which the
+    next allocation reuses instead of asking the driver. The promise it is checked against
+    is the two unallocated terms of the boot line -- the runtime's fraction and whatever
+    the pools were given and did not take. What a step will claim from the same room is
+    printed as a claim, never as room.
 
-    torch is touched only here: the arithmetic above stays device-free on purpose.
+    First strike after a start wins, so any number of triggers is safe; nothing is printed
+    before the pools' reading exists. Reclaiming the cache would measure a different
+    moment than the one being priced, so the reading passes empty_cache=False.
     """
     global _warm_end_logged
     if _warm_end_logged:
         return 0
     t = terms()
-    spent = t.spent_gb()
-    if spent is None:
+    if t.spent_gb() is None:
         return 0
     _warm_end_logged = True
     import torch
 
-    reserved = int(torch.cuda.memory_reserved()) / GIB
-    live = int(torch.cuda.memory_allocated()) / GIB
-    # The torch-facing part of what the boot line names: the arena was cudaMalloc'ed, so
-    # torch's counters never saw it and must not be charged against them.
-    named = max(t.resident_gb() - t.lk_arena_gb, 0.0) + spent
-    holdback = reserved - named
-    from sglang.srt.model_executor.step_streams import step_stream_terms
+    from sglang.srt.model_executor.step_streams import step_stream_peak_bytes
+    from sglang.srt.utils.device import get_available_gpu_memory
 
-    declared = sum(value for _, value in step_stream_terms()) / GIB
-    promised = (
-        (t.slack_effective_gb() or 0.0)
-        + max(t.unaccounted_gb() or 0.0, 0.0)
-        + declared
-    )
+    gpu_id = torch.cuda.current_device()
+    free = get_available_gpu_memory("cuda", gpu_id, empty_cache=False)
+    cache = (
+        int(torch.cuda.memory_reserved(gpu_id)) - int(torch.cuda.memory_allocated(gpu_id))
+    ) / GIB
+    slack = t.slack_effective_gb() or 0.0
+    unspent = max(t.unaccounted_gb() or 0.0, 0.0)
+    room, promised = free + cache, slack + unspent
     logger.info(
-        "[vram] warm end (%s): reserved=%.2f live=%.2f cache=%.2f | boot named=%.2f "
-        "holdback=%.2f promised=%.2f (slack+unspent+declared=%.2f+%.2f+%.2f) (GiB)",
+        "[vram] warm end (%s): free=%.2f cache=%.2f room=%.2f | promised=%.2f "
+        "(slack+unspent=%.2f+%.2f) step claims=%.2f reserved=%.2f (GiB)",
         source,
-        reserved,
-        live,
-        reserved - live,
-        named,
-        holdback,
+        free,
+        cache,
+        room,
         promised,
-        t.slack_effective_gb() or 0.0,
-        max(t.unaccounted_gb() or 0.0, 0.0),
-        declared,
+        slack,
+        unspent,
+        step_stream_peak_bytes() / GIB,
+        int(torch.cuda.memory_reserved(gpu_id)) / GIB,
     )
-    if holdback > promised + _WARM_END_HOLDBACK_WARN_GIB:
+    if promised > room + _WARM_END_ROOM_WARN_GIB:
         logger.warning(
-            "[vram] warm end: the warmups hold %.2f GiB more than the runtime room "
-            "promises; that much less is free for a deep prefill to fail in. "
-            "[step-streams] names a step's blocks, not a start's keeps: the surplus is "
-            "boot-time tensors that were never priced.",
-            holdback - promised,
+            "[vram] warm end: the boot promised %.2f GiB of unallocated room and %.2f GiB "
+            "is left, so a deep prefill has that much less than this account predicts -- "
+            "the warmups keep it and no term of this account names it.",
+            promised,
+            room,
         )
     return 1

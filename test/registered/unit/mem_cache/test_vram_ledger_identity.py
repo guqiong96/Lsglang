@@ -374,23 +374,22 @@ class TestVramLedgerIdentity(unittest.TestCase):
 
 
 WARM_END = re.compile(
-    r"\[vram\] warm end \(\w+\): reserved=(?P<reserved>-?[\d.]+) "
-    r"live=(?P<live>-?[\d.]+) cache=(?P<cache>-?[\d.]+) "
-    r"\| boot named=(?P<named>-?[\d.]+) holdback=(?P<holdback>-?[\d.]+) "
-    r"promised=(?P<promised>-?[\d.]+) "
-    r"\(slack\+unspent\+declared=(?P<slack>-?[\d.]+)\+(?P<unspent>-?[\d.]+)"
-    r"\+(?P<declared>-?[\d.]+)\) \(GiB\)"
+    r"\[vram\] warm end \(\w+\): free=(?P<free>-?[\d.]+) cache=(?P<cache>-?[\d.]+) "
+    r"room=(?P<room>-?[\d.]+) \| promised=(?P<promised>-?[\d.]+) "
+    r"\(slack\+unspent=(?P<slack>-?[\d.]+)\+(?P<unspent>-?[\d.]+)\) "
+    r"step claims=(?P<claims>-?[\d.]+) reserved=(?P<reserved>-?[\d.]+) \(GiB\)"
 )
 
 
-class TestWarmEndLine(unittest.TestCase):
-    """The line that measures what the boot line's slack promised to cover."""
+class TestWarmEndRoom(unittest.TestCase):
+    """What a deep prefill can get is read off the card, not derived from the account.
+
+    The fixture is a boot that prices 5.60 GiB of unallocated room: slack 4.40 plus the
+    1.20 of KV budget the pools' window left over.
+    """
 
     def setUp(self):
         vram_ledger.reset()
-        self._install()
-
-    def _install(self):
         vram_ledger.record(
             pre_model_load_gb=22.0,
             mem_fraction_static=0.8,
@@ -398,22 +397,28 @@ class TestWarmEndLine(unittest.TestCase):
             lk_arena_gb=3.0,
             slack_gb=4.4,
             budget_gb=5.2,
-            free_after_pools_gb=4.9,
-            max_total_num_tokens=430000,
+            free_after_pools_gb=5.6,
+            max_total_num_tokens=524288,
         )
         vram_ledger.add_weights_gb(int(9.4 * vram_ledger.GIB))
 
     def tearDown(self):
         vram_ledger.reset()
 
-    def _strike(self, reserved_gib: float, live_gib: float = 18.0):
+    def _strike(self, free_gib=5.40, reserved_gib=15.46, live_gib=14.46, claims=1.31):
         import torch
 
         from sglang.srt.model_executor import step_streams
+        from sglang.srt.utils import device as device_utils
 
         gib = float(vram_ledger.GIB)
+        seen: dict = {}
         logger = logging.getLogger("sglang.srt.mem_cache.vram_ledger")
         records: list = []
+
+        def available(dev, gpu_id, **over):
+            seen.update(over)
+            return free_gib
 
         class _Collect(logging.Handler):
             def emit(self, record):
@@ -425,85 +430,83 @@ class TestWarmEndLine(unittest.TestCase):
         logger.addHandler(handler)
         try:
             with (
+                patch.object(device_utils, "get_available_gpu_memory", available),
+                patch.object(torch.cuda, "current_device", return_value=0),
                 patch.object(
                     torch.cuda, "memory_reserved", return_value=int(reserved_gib * gib)
                 ),
                 patch.object(
                     torch.cuda, "memory_allocated", return_value=int(live_gib * gib)
                 ),
-                patch.object(step_streams, "step_stream_terms", return_value=()),
+                patch.object(
+                    step_streams,
+                    "step_stream_peak_bytes",
+                    return_value=int(claims * gib),
+                ),
             ):
                 struck = vram_ledger.log_warm_end()
         finally:
             logger.removeHandler(handler)
             logger.setLevel(previous_level)
-        return struck, records
+        return struck, records, seen
 
-    def test_the_warm_end_line_names_what_the_boot_line_only_promised(self):
-        # resident 12.40 - arena 3.00 + pools 4.70 = 14.10 torch-facing; a 19.00 GiB
-        # reservation therefore holds 4.90 back, which slack 4.40 + unspent 0.50 covers.
-        struck, records = self._strike(19.0)
+    def test_the_room_a_deep_prefill_gets_is_read_off_the_card_not_derived(self):
+        # The reading is the instrument every `avail mem=` line uses, so terms that
+        # disagree with the card cannot move the number a deep prefill prices.
+        struck, records, _ = self._strike(free_gib=2.31, reserved_gib=21.0, live_gib=9.0)
         self.assertEqual(1, struck)
         head = WARM_END.fullmatch(records[0].getMessage())
         self.assertIsNotNone(head, f"the warm-end line no longer matches: {records[0]}")
+        self.assertAlmostEqual(float(head["free"]), 2.31, delta=TOL_GIB)
+        self.assertAlmostEqual(float(head["cache"]), 21.0 - 9.0, delta=TOL_GIB)
         self.assertAlmostEqual(
-            float(head["named"]), 12.40 - 3.00 + 4.70, delta=TOL_GIB
-        )
-        self.assertAlmostEqual(
-            float(head["holdback"]), float(head["reserved"]) - float(head["named"]),
-            delta=TOL_GIB,
-        )
-        self.assertAlmostEqual(
-            float(head["promised"]),
-            float(head["slack"]) + float(head["unspent"]) + float(head["declared"]),
-            delta=TOL_GIB,
+            float(head["room"]), float(head["free"]) + float(head["cache"]), delta=TOL_GIB
         )
         self.assertFalse([r for r in records if r.levelno >= logging.WARNING])
 
-    def test_a_cuda_only_region_is_not_charged_against_the_allocators_counters(self):
-        # The region is cudaMalloc'ed, so torch's counters never saw it: charging
-        # resident whole would move holdback by the arena's 3.00 GiB.
-        moved = vram_ledger.terms()
-        moved.weights_gb = 12.4
-        moved.lk_arena_gb = 0.0
-        struck, records = self._strike(22.0)
-        self.assertEqual(1, struck)
+    def test_the_reading_does_not_reclaim_the_cache_it_is_measuring(self):
+        # empty_cache() would hand the cache back to the driver and price a moment that
+        # never existed while the warmups ran.
+        _, _, seen = self._strike()
+        self.assertIs(False, seen["empty_cache"])
+
+    def test_what_a_step_claims_is_a_claim_on_the_room_not_more_room(self):
+        _, records, _ = self._strike(claims=1.31)
         head = WARM_END.fullmatch(records[0].getMessage())
         self.assertIsNotNone(head)
-        self.assertAlmostEqual(float(head["holdback"]), 4.90, delta=TOL_GIB)
-        self.assertFalse([r for r in records if r.levelno >= logging.WARNING])
+        self.assertAlmostEqual(float(head["promised"]), 4.40 + 1.20, delta=TOL_GIB)
+        self.assertAlmostEqual(float(head["claims"]), 1.31, delta=TOL_GIB)
+        self.assertGreater(float(head["room"]), float(head["promised"]))
 
-    def test_a_warmup_that_keeps_more_than_the_room_holds_is_named(self):
-        # The 1214/3090 shape: capture's line said 4.58 GiB free, the steady card said
-        # 2.1. Nothing between them was ever read, so the deep prefill's OOM had no name.
-        struck, records = self._strike(20.5)
+    def test_a_boot_that_ate_its_own_runtime_room_is_named(self):
+        # The dsv41/3090 shape: the account's unallocated terms said ~3 GiB while the card
+        # was down to a few hundred MiB, and the deep prefill failed in that gap.
+        struck, records, _ = self._strike(free_gib=0.11, reserved_gib=15.0, live_gib=14.9)
         self.assertEqual(1, struck)
         warning = [r for r in records if r.levelno >= logging.WARNING]
-        self.assertTrue(warning, "a surplus beyond the room printed nothing")
+        self.assertTrue(warning, "a room thinner than the promise printed nothing")
         self.assertRegex(
-            warning[0].getMessage(), r"hold 1\.[45]\d GiB more than the runtime room"
+            warning[0].getMessage(), r"promised 5\.6\d GiB of unallocated room and 0\."
         )
 
-    def test_the_survivable_surplus_costs_no_complaint(self):
-        # The other side of that control: rounding and the counters-vs-free-memory gap sit
-        # inside the tolerance, and a boot that fits must print one line and no warning.
-        struck, records = self._strike(19.0 + vram_ledger._WARM_END_HOLDBACK_WARN_GIB / 2)
+    def test_room_above_the_promise_costs_no_complaint_however_thin_it_looks(self):
+        # The other side of that control: this boot prices 5.60 GiB of slack plus unspent
+        # budget, and a card above that must not be called out.
+        struck, records, _ = self._strike(free_gib=5.40)
         self.assertEqual(1, struck)
         self.assertFalse([r for r in records if r.levelno >= logging.WARNING])
 
     def test_one_line_per_start_and_a_reset_arms_it_again(self):
-        # Several triggers exist on purpose (the boot ladder, a probe, a test); the card
-        # state a reader prices is the one at the END of the first of them.
-        struck, _ = self._strike(19.0)
+        struck, _, _ = self._strike()
         self.assertEqual(1, struck)
-        again, _ = self._strike(19.0)
+        again, _, _ = self._strike()
         self.assertEqual(0, again)
         vram_ledger.reset()
         # A strike before the pools' reading exists is not a line: it would report the
         # boot half-done and burn the one strike a start gets.
         self.assertEqual(0, vram_ledger.log_warm_end())
-        self._install()
-        rearmed, _ = self._strike(19.0)
+        self.setUp()
+        rearmed, _, _ = self._strike()
         self.assertEqual(1, rearmed)
 
 
