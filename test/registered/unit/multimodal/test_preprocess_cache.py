@@ -22,8 +22,8 @@ from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
-register_cpu_ci(est_time=1, suite="base-a-test-cpu")
-register_cuda_ci(est_time=7, stage="base-b", runner_config="1-gpu-small")
+register_cpu_ci(est_time=0, suite="base-a-test-cpu")
+register_cuda_ci(est_time=8, stage="base-b", runner_config="1-gpu-small")
 
 
 class TestMediaIdentity(unittest.TestCase):

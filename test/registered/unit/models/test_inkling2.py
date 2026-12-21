@@ -42,8 +42,8 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
 from sglang.test.parallel_groups import publish
 
-register_cpu_ci(est_time=22, suite="base-a-test-cpu")
-register_cuda_ci(est_time=37, stage="base-c", runner_config="4-gpu-gb300")
+register_cpu_ci(est_time=21, suite="base-a-test-cpu")
+register_cuda_ci(est_time=13, stage="base-c", runner_config="4-gpu-gb300")
 
 # The released checkpoint's config.json.
 _RELEASE_CONFIG = {
