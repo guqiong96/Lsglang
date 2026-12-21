@@ -735,6 +735,10 @@ class KVCacheConfigurator:
                 pool_bytes=config.unified_total_bytes,
             )
             vram_ledger.log_boot()
+        else:
+            # The draft model's own KV pool closes the window the line above measured, so
+            # it belongs in that spend rather than in the account's remainder.
+            vram_ledger.record_draft_pool_end(free_after_pools)
 
         # One entry per request slot, before graph capture so draft graphs can
         # read its table; a draft runner is handed the target's.

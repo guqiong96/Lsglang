@@ -370,6 +370,33 @@ def log_boot() -> BootTerms:
     return t
 
 
+def record_draft_pool_end(free_after_pools_gb: float) -> bool:
+    """Re-read the pool window's end when a draft worker's pool closes it.
+
+    A spec-decode boot allocates the draft model's KV pool after the target booked this
+    account, so the remainder in that line is bytes the draft worker has already spent. The
+    window's end is one measured reading, so the fix is to read it again where the window
+    actually ends -- not another term for the same bytes. Nothing is booked when the draft
+    pass took no bytes (it can share the target's allocator): a reason string has to
+    describe bytes that exist.
+
+    False, and nothing printed, when no earlier reading exists: a draft worker that ran
+    before the target's pool pass has no window to close.
+    """
+    earlier = terms().free_after_pools_gb
+    if earlier is None:
+        return False
+    spent_by_draft = earlier - free_after_pools_gb
+    if spent_by_draft <= 0.0:
+        return False
+    record(free_after_pools_gb=free_after_pools_gb)
+    note_reason(
+        f"the draft worker's own KV pool cost {spent_by_draft:.2f} GiB after the reading above"
+    )
+    log_boot()
+    return True
+
+
 # Rounding and the free-mem-vs-reserved family gap sit below this.
 _WARM_END_HOLDBACK_WARN_GIB = 0.25
 

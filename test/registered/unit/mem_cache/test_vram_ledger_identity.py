@@ -507,5 +507,90 @@ class TestWarmEndLine(unittest.TestCase):
         self.assertEqual(1, rearmed)
 
 
+DRAFT_POOL_GIB = 0.54
+
+
+def boot(**over):
+    """A boot mid-flight: the pools' window measured, the draft worker not yet paid."""
+    base = dict(
+        pre_model_load_gb=22.0,
+        mem_fraction_static=0.8,
+        free_at_budget_gb=9.6,
+        weights_gb=9.4,
+        lk_arena_gb=3.0,
+        slack_gb=4.4,
+        budget_gb=5.2,
+        free_after_pools_gb=5.6,
+        max_total_num_tokens=524288,
+    )
+    base.update(over)
+    installed = vram_ledger.terms()
+    for name, value in base.items():
+        setattr(installed, name, value)
+    return installed
+
+
+class TestDraftPoolEnd(unittest.TestCase):
+    """The draft model's KV pool is part of the spend the pool line measured, not of its
+    remainder: the window ends when the last pool is allocated, whoever allocated it."""
+
+    def setUp(self):
+        vram_ledger.reset()
+
+    def tearDown(self):
+        vram_ledger.reset()
+
+    def test_the_draft_workers_pool_moves_the_window_end_it_was_never_in(self):
+        t = boot()
+        spent_before = t.spent_gb()
+        remainder_before = t.unaccounted_gb()
+        self.assertTrue(vram_ledger.record_draft_pool_end(5.6 - DRAFT_POOL_GIB))
+        self.assertAlmostEqual(t.spent_gb(), spent_before + DRAFT_POOL_GIB, delta=0.01)
+        self.assertAlmostEqual(
+            t.unaccounted_gb(), remainder_before - DRAFT_POOL_GIB, delta=0.01
+        )
+        self.assertIn(f"{DRAFT_POOL_GIB:.2f} GiB", t.reason or "")
+        # The line re-printed, and the static identity it claims still closes.
+        self.assertAlmostEqual(t.identity_gaps()["static_minus_spending"], 0.0, delta=0.01)
+
+    def test_the_draft_pool_is_the_whole_difference_between_spent_and_declared(self):
+        # The reading's window ended before the draft worker paid, so its pool came back
+        # as a remainder: the two instruments below stop agreeing without this booking.
+        t = boot(
+            pre_model_load_gb=23.08,
+            mem_fraction_static=0.95,
+            free_at_budget_gb=10.12,
+            weights_gb=7.29,
+            lk_arena_gb=5.36,
+            slack_gb=1.15,
+            mm_reserved_gb=0.10,
+            mamba_charge_gb=0.66,
+            budget_gb=8.21,
+            free_after_pools_gb=3.07,
+            pool_bytes=14444 * 524288,
+        )
+        declared_gb = t.pool_bytes / vram_ledger.GIB
+        # Two instruments, one amount, for the target's own pools.
+        self.assertAlmostEqual(t.spent_gb(), declared_gb, delta=0.02)
+        self.assertAlmostEqual(t.unaccounted_gb(), 1.82, delta=0.02)
+        self.assertTrue(vram_ledger.record_draft_pool_end(2.53))
+        self.assertAlmostEqual(t.spent_gb() - declared_gb, DRAFT_POOL_GIB, delta=0.02)
+        self.assertAlmostEqual(t.unaccounted_gb(), 1.28, delta=0.02)
+        self.assertAlmostEqual(t.identity_gaps()["static_minus_spending"], 0.0, delta=0.02)
+
+    def test_a_draft_pass_that_took_no_bytes_books_nothing(self):
+        # A draft worker can share the target's allocator. Booking the unchanged reading a
+        # second time would invent a draft pool this boot does not have.
+        t = boot()
+        self.assertFalse(vram_ledger.record_draft_pool_end(5.6))
+        self.assertAlmostEqual(t.spent_gb(), 4.0, delta=0.01)
+        self.assertIsNone(t.reason)
+
+    def test_a_draft_pool_before_any_pool_reading_books_nothing(self):
+        t = boot(free_after_pools_gb=None)
+        self.assertFalse(vram_ledger.record_draft_pool_end(2.53))
+        self.assertIsNone(t.spent_gb())
+
+
 if __name__ == "__main__":
     unittest.main()
