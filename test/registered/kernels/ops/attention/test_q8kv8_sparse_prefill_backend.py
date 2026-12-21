@@ -189,7 +189,9 @@ def _make_backend(
         sparse_prefill_cache=None, late_layer_tail=None
     )
     backend.req_to_token = req_to_token
-    backend.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(device)
+    backend.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(
+        device, "sparse_prefill_workspace"
+    )
     backend.softmax_scale = 512**-0.5
     backend.head_dim_v = 512
     backend.dsv4_prefill_backend = dsv4_prefill_backend

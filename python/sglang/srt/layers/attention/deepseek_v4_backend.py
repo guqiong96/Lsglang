@@ -1621,10 +1621,15 @@ class DeepseekV4AttnBackend(
             DSV4RawDecodeMetadata,
         ] = None
         self.online_c128_mtp = OnlineC128MTPController(self)
-        self.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(self.device)
+        self.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(
+            self.device, "sparse_prefill_workspace"
+        )
         # Keep CP low-ratio prefixes intact across interleaved ratio/SWA layers.
         self.shared_compressed_prefill_workspaces = {
-            ratio: SparsePrefillKVBuffer(self.device) for ratio in (1, 2)
+            ratio: SparsePrefillKVBuffer(
+                self.device, f"sparse_prefill_workspace_c{ratio}"
+            )
+            for ratio in (1, 2)
         }
         spec_alg = model_runner.spec_algorithm
         self.needs_cpu_seq_lens = not spec_alg.is_dspark() and (

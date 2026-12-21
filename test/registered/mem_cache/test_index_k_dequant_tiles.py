@@ -1,15 +1,16 @@
 """The fp4 index-K dequant reads a request's whole compressed context.
 
 Untiled, one context row costs ~10x its output in wide temporaries, so the read is
-the allocation a long prefill dies on. It is bounded by the indexer's logits budget.
+the allocation a long prefill dies on. It is bounded by one fixed budget, and the
+step census quotes the same constant.
 """
 
+import contextlib
 import unittest
 from unittest.mock import patch
 
 import torch
 
-from sglang.srt.layers.attention import mqa_logits_utils
 from sglang.srt.mem_cache import deepseek_v4_memory_pool as pool_module
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4IndexerPool,
@@ -124,9 +125,7 @@ class TestIndexKDequantTiles(CustomTestCase):
                         got = _Pool(buffer).dequant(slots)
                     else:
                         with patch.object(
-                            mqa_logits_utils,
-                            "mqa_logits_budget_bytes",
-                            return_value=budget,
+                            pool_module, "INDEX_K_DEQUANT_BUDGET_BYTES", budget
                         ):
                             got = _Pool(buffer).dequant(slots)
                     self.assertTrue(torch.equal(got, _untiled(buffer, slots)))
@@ -142,20 +141,30 @@ class TestIndexKDequantTiles(CustomTestCase):
         shuffled = pool.dequant(torch.randperm(4096, device="cuda"))
         self.assertFalse(torch.equal(in_order, shuffled))
 
-    def test_tile_rows_follow_the_logits_budget(self):
+    def test_tile_rows_follow_the_fixed_budget(self):
         rows = 100_000
-        for budget in (1 << 20, 8 << 20, 1 << 40):
-            with self.subTest(budget=budget):
-                with patch.object(
-                    mqa_logits_utils, "mqa_logits_budget_bytes", return_value=budget
-                ):
-                    tile = index_k_dequant_tile_rows(rows, torch.device("cuda:0"))
-                self.assertGreater(tile, 0)
-                self.assertLessEqual(
-                    tile * pool_module.INDEX_K_DEQUANT_ROW_BYTES, budget
-                )
-                if budget > rows * pool_module.INDEX_K_DEQUANT_ROW_BYTES:
-                    self.assertEqual(tile, rows)
+        tile = index_k_dequant_tile_rows(rows)
+        self.assertGreater(tile, 0)
+        self.assertLessEqual(
+            tile * pool_module.INDEX_K_DEQUANT_ROW_BYTES,
+            pool_module.INDEX_K_DEQUANT_BUDGET_BYTES,
+        )
+        fits = (
+            pool_module.INDEX_K_DEQUANT_BUDGET_BYTES
+            // pool_module.INDEX_K_DEQUANT_ROW_BYTES
+            - 1
+        )
+        self.assertEqual(index_k_dequant_tile_rows(fits), fits)
+
+    def test_the_tile_decision_asks_the_device_for_nothing(self):
+        # The must-fail control for the fixed budget: a free-memory query would
+        # both sync every scoring site and retile the context when memory moves.
+        rows = 100_000
+        tile = index_k_dequant_tile_rows(rows)
+        with patch.object(
+            torch.cuda, "mem_get_info", side_effect=AssertionError("synced")
+        ):
+            self.assertEqual(index_k_dequant_tile_rows(rows), tile)
 
     def test_reads_no_rows_without_a_tile(self):
         # A request with nothing visible asks for zero rows; sizing a tile of zero
@@ -163,20 +172,22 @@ class TestIndexKDequantTiles(CustomTestCase):
         buffer = _buffer(256, seed=5, scale_lo=1, scale_hi=255)
         out = _Pool(buffer).dequant(torch.arange(0, device="cuda"))
         self.assertEqual(out.shape, (0, pool_module.INDEX_K_DIM))
-        with patch.object(
-            mqa_logits_utils, "mqa_logits_budget_bytes", return_value=1 << 20
-        ):
-            self.assertGreater(index_k_dequant_tile_rows(0, torch.device("cuda:0")), 0)
+        self.assertGreater(index_k_dequant_tile_rows(0), 0)
 
     def test_peak_bytes_follow_the_budget_not_the_context(self):
-        rows, budget = 100_000, 8 << 20
+        rows = 100_000
         buffer = _buffer(rows, seed=31, scale_lo=1, scale_hi=255)
         slots = torch.arange(rows, device="cuda")
 
-        def peak_with(forced):
-            with patch.object(
-                mqa_logits_utils, "mqa_logits_budget_bytes", return_value=forced
-            ):
+        def peak_with(forced_budget):
+            cm = (
+                contextlib.nullcontext()
+                if forced_budget is None
+                else patch.object(
+                    pool_module, "INDEX_K_DEQUANT_BUDGET_BYTES", forced_budget
+                )
+            )
+            with cm:
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
                 base = torch.cuda.memory_allocated()
@@ -190,23 +201,21 @@ class TestIndexKDequantTiles(CustomTestCase):
 
         out_bytes = rows * pool_module.INDEX_K_DIM * 2
         self.assertGreater(out_bytes, 0)
-        tiled = peak_with(budget)
-        self.assertLessEqual(tiled, out_bytes + 2 * budget)
+        tiled = peak_with(None)
+        self.assertLessEqual(
+            tiled, out_bytes + 2 * pool_module.INDEX_K_DEQUANT_BUDGET_BYTES
+        )
         # The regression this guards: an untiled read prices itself by the context.
         untiled = peak_with(1 << 34)
-        self.assertGreater(untiled, out_bytes + 2 * budget)
+        self.assertGreater(untiled, tiled)
 
-    def test_the_tile_budget_is_declared_to_the_step_census(self):
-        budget = 8 << 20
-        with patch.object(
-            mqa_logits_utils, "mqa_logits_budget_bytes", return_value=budget
-        ):
-            index_k_dequant_tile_rows(100_000, torch.device("cuda:0"))
-        # step_stream_terms() prices a cap by the step width, which a process with
-        # no published schedule does not have; the declared term is what is checked.
-        declared = step_streams._CAPS["index_k_dequant"]
-        self.assertGreater(declared, 0)
-        self.assertLessEqual(declared, budget)
+    def test_the_declared_cap_is_the_enforced_constant(self):
+        index_k_dequant_tile_rows(100_000)
+        index_k_dequant_tile_rows(8)
+        self.assertEqual(
+            step_streams._CAPS["index_k_dequant"],
+            pool_module.INDEX_K_DEQUANT_BUDGET_BYTES,
+        )
 
 
 if __name__ == "__main__":

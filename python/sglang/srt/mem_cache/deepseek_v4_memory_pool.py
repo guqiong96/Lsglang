@@ -579,6 +579,9 @@ INDEX_K_SCALE_BYTES = INDEX_K_DIM // INDEX_K_SCALE_BLOCK_CODES
 INDEX_K_DEQUANT_ROW_BYTES = (
     8 + INDEX_K_PAYLOAD_BYTES * (8 + 1 + 2) + INDEX_K_DIM * (8 + 4 + 4)
 )
+# The cap get_index_k_dequant enforces and declare_step_stream_cap quotes, one
+# constant for both; a free-memory budget would move the promise mid-prefill.
+INDEX_K_DEQUANT_BUDGET_BYTES = 128 << 20
 
 
 def index_k_columns(slots: torch.Tensor, page_size: int):
@@ -595,30 +598,23 @@ def index_k_columns(slots: torch.Tensor, page_size: int):
     return page, payload, scale
 
 
-def index_k_dequant_tile_rows(rows: int, device: torch.device) -> int:
-    """Context rows to dequantize at once: all of them when the indexer's logits
-    budget covers the whole context, one budget's worth otherwise.
+def index_k_dequant_tile_rows(rows: int) -> int:
+    """Context rows to dequantize at once: one INDEX_K_DEQUANT_BUDGET_BYTES tile,
+    all of them when the whole context costs less than that.
 
     The dequantized context K is the other transient a prefill's indexer allocates
-    outside every pool that ``mem_fraction_static`` sizes, so it is priced by the
-    same rule as the indexer's logits tiles (mqa_logits_utils).
+    outside every pool that ``mem_fraction_static`` sizes, so it carries its own
+    byte cap: a constant holds the same promise during capture and at every point
+    of a growing context.
     """
-    from sglang.srt.layers.attention.mqa_logits_utils import (
-        mqa_logits_budget_bytes,
-        mqa_logits_rows_per_chunk,
-        mqa_logits_static_budget_bytes,
-    )
+    from sglang.srt.layers.attention.mqa_logits_utils import mqa_logits_rows_per_chunk
     from sglang.srt.model_executor.step_streams import declare_step_stream_cap
 
-    index = device.index if device.index is not None else torch.cuda.current_device()
-    if torch.cuda.is_current_stream_capturing():
-        # Capture cannot query free memory; its tile count is fixed with the shape.
-        budget = mqa_logits_static_budget_bytes(device_index=index)
-    else:
-        budget = mqa_logits_budget_bytes(device_index=index, allow_sync=True)
-    declare_step_stream_cap("index_k_dequant", budget)
+    declare_step_stream_cap("index_k_dequant", INDEX_K_DEQUANT_BUDGET_BYTES)
     tile = mqa_logits_rows_per_chunk(
-        num_rows=rows, row_bytes=INDEX_K_DEQUANT_ROW_BYTES, budget_bytes=budget
+        num_rows=rows,
+        row_bytes=INDEX_K_DEQUANT_ROW_BYTES,
+        budget_bytes=INDEX_K_DEQUANT_BUDGET_BYTES,
     )
     if tile is not None:
         logger.debug(
@@ -627,7 +623,7 @@ def index_k_dequant_tile_rows(rows: int, device: torch.device) -> int:
             rows,
             INDEX_K_DEQUANT_ROW_BYTES,
             tile,
-            budget,
+            INDEX_K_DEQUANT_BUDGET_BYTES,
         )
         return tile
     # An empty read has no tile to size, and a loop step of 0 rows is not a range.
@@ -900,8 +896,8 @@ class DeepSeekV4IndexerPool(KVCache):
         out = torch.empty((rows, INDEX_K_DIM), dtype=torch.bfloat16, device=buf.device)
         table = DSV4_DEQUANT_FP4_TABLE.to(buf.device)
         # A whole context costs ~10x its output in wide temporaries, the allocation
-        # a long prefill dies on; the indexer's logits budget bounds a tile of it.
-        tile_rows = index_k_dequant_tile_rows(rows, buf.device)
+        # a long prefill dies on; the dequant budget bounds a tile of it.
+        tile_rows = index_k_dequant_tile_rows(rows)
         for start in range(0, rows, tile_rows):
             part = slots[start : start + tile_rows]
             # Page layout: see index_k_columns.

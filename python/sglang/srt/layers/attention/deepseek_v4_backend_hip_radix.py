@@ -1125,9 +1125,14 @@ class DeepseekV4HipRadixBackend(
             DSV4RawVerifyMetadata,
             DSV4RawDecodeMetadata,
         ] = None
-        self.opus_prefill_workspace = SparsePrefillKVBuffer(self.device)
+        self.opus_prefill_workspace = SparsePrefillKVBuffer(
+            self.device, "opus_prefill_workspace"
+        )
         self.opus_compressed_workspaces = {
-            ratio: SparsePrefillKVBuffer(self.device) for ratio in (1, 2)
+            ratio: SparsePrefillKVBuffer(
+                self.device, f"opus_prefill_workspace_c{ratio}"
+            )
+            for ratio in (1, 2)
         }
         # Reset with the metadata: its inputs belong to one prefill forward.
         self._opus_prefill_state: Optional[_OpusPrefillState] = None

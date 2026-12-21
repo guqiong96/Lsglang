@@ -26,9 +26,14 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-s
 def test_shared_compressed_dequant_lifetime():
     device = "cuda"
     obj = object.__new__(backend.DeepseekV4AttnBackend)
-    obj.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(device)
+    obj.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(
+        device, "sparse_prefill_workspace"
+    )
     obj.shared_compressed_prefill_workspaces = {
-        ratio: SparsePrefillKVBuffer(device) for ratio in (1, 2)
+        ratio: SparsePrefillKVBuffer(
+            device, f"sparse_prefill_workspace_c{ratio}"
+        )
+        for ratio in (1, 2)
     }
     obj.softmax_scale = 0.1
     obj.head_dim_v = WORKSPACE_DIM
@@ -253,7 +258,9 @@ def test_h200_cp_sparse_gate_keeps_unsupported_combinations_paged(unsupported):
 def test_cp_cache_uses_local_queries_and_global_prefix_positions(cp, rank):
     device = "cuda"
     obj = object.__new__(backend.DeepseekV4AttnBackend)
-    obj.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(device)
+    obj.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(
+        device, "sparse_prefill_workspace"
+    )
     obj.forward_metadata = NS(late_layer_tail=None)
     obj.req_to_token = torch.arange(6 * 64, device=device, dtype=torch.int32).view(
         6, 64

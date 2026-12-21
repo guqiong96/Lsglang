@@ -14,6 +14,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.layers.attention.dsv4 import sparse_prefill_utils as spu
+from sglang.srt.model_executor import step_streams
 
 ROW_BYTES = spu.WORKSPACE_DIM * torch.bfloat16.itemsize
 BUCKET_ROWS = spu._WORKSPACE_BUCKET_BYTES // ROW_BYTES
@@ -21,7 +22,7 @@ BUCKET_ROWS = spu._WORKSPACE_BUCKET_BYTES // ROW_BYTES
 
 class TestWorkspaceBuckets(unittest.TestCase):
     def setUp(self):
-        self.buf = spu.SparsePrefillKVBuffer(torch.device("cpu"))
+        self.buf = spu.SparsePrefillKVBuffer(torch.device("cpu"), "workspace_buckets")
 
     def _allocs(self):
         """Count the workspace allocations made inside the test's with-block."""
@@ -71,7 +72,9 @@ class TestWorkspaceBuckets(unittest.TestCase):
         )
         # Must-fail control: with the bucket folded to one row the same ladder
         # reallocates at EVERY step, which is the churn that fragmented the pool.
-        self.buf = spu.SparsePrefillKVBuffer(torch.device("cpu"))
+        self.buf = spu.SparsePrefillKVBuffer(
+            torch.device("cpu"), "workspace_buckets_control"
+        )
         calls2, cm2 = self._allocs()
         with cm2, mock.patch.object(spu, "_WORKSPACE_BUCKET_BYTES", ROW_BYTES):
             for n in rows:
@@ -96,6 +99,37 @@ class TestWorkspaceBuckets(unittest.TestCase):
         # Same row count, new dtype: the dtype rule must allocate even though the
         # bucket (in bytes) says the capacity already fits.
         self.assertEqual(cap32 * 2048 // ROW_BYTES, self.buf._buffer.shape[0])
+
+
+class TestWorkspacePromise(unittest.TestCase):
+    def setUp(self):
+        step_streams.reset_step_streams()
+
+    def tearDown(self):
+        step_streams.reset_step_streams()
+
+    def test_growth_prices_the_capacity_it_just_allocated(self):
+        buf = spu.SparsePrefillKVBuffer(torch.device("cpu"), "probe_workspace")
+        buf.get(1)
+        self.assertEqual(
+            step_streams._CAPS["probe_workspace"], BUCKET_ROWS * ROW_BYTES
+        )
+        buf.get(3 * BUCKET_ROWS)
+        self.assertEqual(
+            step_streams._CAPS["probe_workspace"], 3 * BUCKET_ROWS * ROW_BYTES
+        )
+        buf.get(10)
+        self.assertEqual(
+            step_streams._CAPS["probe_workspace"],
+            3 * BUCKET_ROWS * ROW_BYTES,
+            "a smaller request must not reprice the stream",
+        )
+
+    def test_an_unallocated_workspace_promises_nothing(self):
+        # The must-fail control: a declaration at construction would price bytes
+        # that were never allocated.
+        spu.SparsePrefillKVBuffer(torch.device("cpu"), "quiet_workspace")
+        self.assertNotIn("quiet_workspace", step_streams._CAPS)
 
 
 if __name__ == "__main__":

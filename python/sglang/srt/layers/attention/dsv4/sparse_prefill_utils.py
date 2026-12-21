@@ -39,6 +39,7 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
+from sglang.srt.model_executor.step_streams import declare_step_stream_cap
 from sglang.srt.utils.device import async_h2d
 
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
@@ -88,8 +89,9 @@ class SparsePrefillKVBuffer:
     extent is needed.
     """
 
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, name: str):
         self.device = device
+        self.name = name
         self._buffer: Optional[torch.Tensor] = None
         self._head_source: Optional[tuple] = None
 
@@ -124,6 +126,8 @@ class SparsePrefillKVBuffer:
         current_capacity = self._buffer.shape[0] if self._buffer is not None else 0
         current_dtype = self._buffer.dtype if self._buffer is not None else None
         if capacity > current_capacity or dtype != current_dtype:
+            # The census term follows the footprint this buffer actually holds.
+            declare_step_stream_cap(self.name, capacity * row_bytes)
             self._buffer = torch.empty(
                 (capacity, 1, WORKSPACE_DIM),
                 dtype=dtype,

@@ -852,7 +852,9 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         bucket_rows = _WORKSPACE_BUCKET_BYTES // (
             WORKSPACE_DIM * torch.bfloat16.itemsize
         )
-        workspace = SparsePrefillKVBuffer(torch.device("cpu"))
+        workspace = SparsePrefillKVBuffer(
+            torch.device("cpu"), "sparse_prefill_workspace"
+        )
         first = workspace.get(3)
         reused = workspace.get(2)
         grown = workspace.get(7)

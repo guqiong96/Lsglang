@@ -26,6 +26,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_q_rope_pack
 from sglang.kernels.ops.attention.dsv4.index_logits import flat_index_logits_tiles
 from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.step_streams import declare_step_stream_cap
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import async_h2d
 
@@ -346,7 +347,9 @@ def score_tiles(
         starts=data.request_starts,
         lengths=data.compress_lens,
         context_lengths=data.lens_per_request,
-        budget_bytes=_prefill_score_budget_bytes(_score_budget_bytes()),
+        budget_bytes=_declared_score_budget(
+            "v41_deepgemm_score_tiles", _score_budget_bytes()
+        ),
     )
 
 
@@ -418,6 +421,13 @@ def _prefill_score_budget_bytes(default: int) -> int:
     if envs.SGLANG_OPT_DSV41_LARGE_PREFILL_SCORE_BUDGET.get():
         return 2 << 30
     return default
+
+
+def _declared_score_budget(name: str, default: int) -> int:
+    """The budget this tile chunks by, added to the step census under `name`."""
+    budget = _prefill_score_budget_bytes(default)
+    declare_step_stream_cap(name, budget)
+    return budget
 
 
 class RequestScores(msgspec.Struct, frozen=True):
@@ -542,7 +552,7 @@ def _score_chunks(
     # long prompt while the same shape fits at the start of it.
     rows_per_chunk = max(
         1,
-        _prefill_score_budget_bytes(_torch_score_budget_bytes())
+        _declared_score_budget("v41_torch_score_tiles", _torch_score_budget_bytes())
         // (q.shape[1] * score_width * 2 * _SCORE_BUDGET_TO_TILE_DIVISOR),
     )
     for start in range(0, request.tok.numel(), rows_per_chunk):
