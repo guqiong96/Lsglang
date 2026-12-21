@@ -144,7 +144,7 @@ def run_fused_mtp(
     )
 
 
-def _make_triton_gdn_dispatcher(architecture):
+def _make_triton_gdn_dispatcher(architecture, state_dtype):
     from types import SimpleNamespace
 
     from transformers import PretrainedConfig
@@ -161,6 +161,13 @@ def _make_triton_gdn_dispatcher(architecture):
     backend._model_runner = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=config)
     )
+    # The dispatcher reads the bound state pool for one thing: the dtype states are kept
+    # in. Here that is the state the test itself runs on, so bind exactly that.
+    backend.state_pool = SimpleNamespace(
+        mamba_cache=SimpleNamespace(
+            temporal=torch.empty(0, dtype=state_dtype, device="cuda")
+        )
+    )
     triton = LinearAttnKernelBackend.TRITON
     with get_context().override_server_args(
         enable_linear_replayssm=False, enable_linear_replayssm_spec=False
@@ -176,9 +183,9 @@ def _make_triton_gdn_dispatcher(architecture):
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_qwen4_chain_verify_matches_packed_decode(state_dtype):
     """Every candidate must match serial decode, including the state we can commit."""
-    kernels = _make_triton_gdn_dispatcher("Qwen4ExpForConditionalGeneration")
+    kernels = _make_triton_gdn_dispatcher("Qwen4ExpForConditionalGeneration", state_dtype)
     width, h, hv, kdim, vdim = 3, 16, 32, 128, 128
-    logs, bias, a, b, q, k, v, source, row, starts = _make_tensors(
+    (logs, bias, q, k, v, a, b), source, row, starts = _make_tensors(
         1, width, h, hv, kdim, vdim
     )
     state = source.to(state_dtype)
@@ -227,13 +234,11 @@ def test_qwen4_chain_verify_matches_packed_decode(state_dtype):
 )
 def test_qwen3_next_chain_verify_keeps_default_precision():
     """Keep the existing recurrent precision for models sharing the GDN backend."""
-    kernels = _make_triton_gdn_dispatcher("Qwen3NextForCausalLM")
+    state_dtype = torch.bfloat16
+    kernels = _make_triton_gdn_dispatcher("Qwen3NextForCausalLM", state_dtype)
     width = 3
-    logs, bias, a, b, q, k, v, source, row, starts = _make_tensors(
-        1, width, 16, 32, 128, 128
-    )
-    inputs = logs, bias, q, k, v, a, b
-    state = source.bfloat16()
+    inputs, source, row, starts = _make_tensors(1, width, 16, 32, 128, 128)
+    state = source.to(state_dtype)
     snapshots = state.new_empty(1, width, *state.shape[1:])
     reference_snapshots = torch.empty_like(snapshots)
     expected = run_fused_mtp(

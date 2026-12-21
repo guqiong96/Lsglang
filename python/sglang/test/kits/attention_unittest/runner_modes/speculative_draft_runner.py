@@ -144,6 +144,8 @@ class EagleDraftCudaGraphRunnerAdapter:
 
 @dataclass(frozen=True)
 class _DummyTpGroup:
+    # One rank, so a reader that sizes a per-rank list or short-circuits agrees with us.
+    world_size = 1
     ca_comm = None
 
     def barrier(self) -> None:

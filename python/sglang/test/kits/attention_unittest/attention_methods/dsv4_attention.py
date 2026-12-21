@@ -1699,7 +1699,12 @@ def run_dsv4_compress_attention_case(
         # Only `_forward_prefill_sparse` populates `sparse_prefill_cache`;
         # verify the intended path ran before the reference rebuilds metadata.
         sparse_cache = fixture.backend.forward_metadata.sparse_prefill_cache
-        if sparse_prefill:
+        # Which path this card may take is the backend gate's business, not the kit's:
+        # it turns sparse prefill off entirely on SM120, where dense extend is correct.
+        takes_sparse = sparse_prefill and fixture.backend._use_sparse_prefill(
+            fixture.forward_batch, num_qo_tokens=q_input.shape[0]
+        )
+        if takes_sparse:
             testcase.assertIsNotNone(
                 sparse_cache, f"{case.name} did not take _forward_prefill_sparse"
             )
