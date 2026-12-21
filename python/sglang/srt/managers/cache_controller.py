@@ -494,6 +494,9 @@ class HiCacheController:
                 # Preserve the historical error shape on init for unknown backends.
                 raise ValueError(f"Failed to create storage backend: {e}") from e
 
+    def prewarm_load_kernel(self, device_pool, io_backend) -> str:
+        return self.mem_pool_host.prewarm_load_kernel(device_pool, io_backend)
+
     def prewarm_load_kernel_on_idle(self) -> None:
         """Pay the copy kernel's cold module load on an idle tick, where it costs what
         the idle device costs. CUDA loads a module at its first launch and waits for the
@@ -503,7 +506,7 @@ class HiCacheController:
             return
         self.load_kernel_prewarm_pending = False
         tic = time.perf_counter()
-        verdict = self.mem_pool_host.prewarm_load_kernel(self.mem_pool_device.device)
+        verdict = self.prewarm_load_kernel(self.mem_pool_device, self.io_backend)
         logger.info(
             "HiCache %s in %.1f ms", verdict, 1e3 * (time.perf_counter() - tic)
         )

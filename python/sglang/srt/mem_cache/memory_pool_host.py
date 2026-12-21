@@ -623,6 +623,24 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 f"Unsupported V4 paged host layout/backend: {self.layout}/{io_backend}"
             )
 
+    def prewarm_load_kernel(self, device_pool, io_backend) -> str:
+        # Through the real load, so the io backend and layout pick the kernel in one
+        # place, with a scratch row of ours as the only thing that write can reach.
+        scratch = torch.zeros_like(self.device_buffers[0][0:1])
+        page = torch.zeros(
+            self.slot_page_size, dtype=torch.int64, device=device_pool.device
+        )
+        device_buffers = self.device_buffers
+        try:
+            self.device_buffers = [scratch] * self.layer_num
+            self.load_to_device_per_layer(device_pool, page, page, 0, io_backend)
+        finally:
+            self.device_buffers = device_buffers
+        return (
+            f"{type(self).__name__} loaded its h2d copy kernel "
+            f"(layout={self.layout}, io={io_backend})"
+        )
+
     def load_to_device_per_layer(
         self,
         device_pool,

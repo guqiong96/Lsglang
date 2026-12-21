@@ -556,10 +556,11 @@ class MHATokenToKVPoolHost(HostKVCache):
         )
         return quota
 
-    def prewarm_load_kernel(self, device) -> str:
+    def prewarm_load_kernel(self, device_pool, io_backend) -> str:
         if not self.can_use_jit:
-            return f"{type(self).__name__} uses no jit copy kernel (io={self.io_backend})"
+            return f"{type(self).__name__} uses no jit copy kernel (io={io_backend})"
         # A page of our own scratch rows: page 0 of buffers no one else can address.
+        device = device_pool.device
         rows = max(1, self.page_size)
         scratch = torch.zeros(
             2 * rows, self.element_dim, dtype=self.dtype, device=device
