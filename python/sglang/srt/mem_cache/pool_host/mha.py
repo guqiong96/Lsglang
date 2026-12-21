@@ -556,6 +556,29 @@ class MHATokenToKVPoolHost(HostKVCache):
         )
         return quota
 
+    def prewarm_load_kernel(self, device) -> str:
+        if not self.can_use_jit:
+            return f"{type(self).__name__} uses no jit copy kernel (io={self.io_backend})"
+        # A page of our own scratch rows: page 0 of buffers no one else can address.
+        rows = max(1, self.page_size)
+        scratch = torch.zeros(
+            2 * rows, self.element_dim, dtype=self.dtype, device=device
+        )
+        host = torch.zeros(2 * rows, self.element_dim, dtype=self.dtype, pin_memory=True)
+        page = torch.arange(rows, dtype=torch.int64, device=device)
+        jit_transfer_hicache_one_layer(
+            page_size=self.page_size,
+            k_cache_dst=scratch[:rows],
+            v_cache_dst=scratch[rows:],
+            k_cache_src=host[:rows],
+            v_cache_src=host[rows:],
+            indices_dst=page,
+            indices_src=page,
+            element_dim=self.element_dim,
+            block_quota=self.load_block_quota,
+        )
+        return f"{type(self).__name__} loaded its h2d copy kernel (layout={self.layout})"
+
     def load_to_device_per_layer(
         self,
         device_pool,

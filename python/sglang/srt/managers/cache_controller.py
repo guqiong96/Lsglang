@@ -476,6 +476,9 @@ class HiCacheController:
         self.ack_write_queue: List[HiCacheAck] = []
 
         self.l2_transfer_engine = L2TransferEngine(io_backend)
+        # The first launch of a copy kernel's module makes CUDA wait for the device to
+        # drain; the scheduler's first idle tick pays that fee there instead.
+        self.load_kernel_prewarm_pending = True
 
         # If a storage backend is provided at startup, treat it as an implicit attach,
         # so init/runtime share the same lifecycle semantics and code paths.
@@ -490,6 +493,20 @@ class HiCacheController:
             except ValueError as e:
                 # Preserve the historical error shape on init for unknown backends.
                 raise ValueError(f"Failed to create storage backend: {e}") from e
+
+    def prewarm_load_kernel_on_idle(self) -> None:
+        """Pay the copy kernel's cold module load on an idle tick, where it costs what
+        the idle device costs. CUDA loads a module at its first launch and waits for the
+        device to drain, and a load-back is normally that first launch: on a busy device
+        the wait equals the in-flight work, on the thread that submits it."""
+        if not self.load_kernel_prewarm_pending:
+            return
+        self.load_kernel_prewarm_pending = False
+        tic = time.perf_counter()
+        verdict = self.mem_pool_host.prewarm_load_kernel(self.mem_pool_device.device)
+        logger.info(
+            "HiCache %s in %.1f ms", verdict, 1e3 * (time.perf_counter() - tic)
+        )
 
     def get_attn_cp_rank_and_size(self) -> tuple[int, int]:
         """Derive CP rank/size from the attn_cp process group."""

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Callable, NamedTuple, Optional
@@ -98,6 +99,9 @@ class L2TransferEngine:
         # Index preparation runs here, never queued behind earlier copies: the
         # direct backend reads the device indices back on the host.
         self.index_stream = device_module.Stream()
+        # Directions whose first submission has been reported: that one pays CUDA's cold
+        # module load, so its cost is worth having in the log for the rest of the run.
+        self._first_use_reported: set[str] = set()
         # Set inside `on_current_stream`: host-to-device submissions then run on
         # the caller's current stream instead of the engine's streams.
         self._h2d_on_current_stream = False
@@ -208,10 +212,23 @@ class L2TransferEngine:
                     ack_finish if finish_recorded else None, layout_key
                 )
 
+    def _report_first_use(self, direction: str, tic: float) -> None:
+        """Report what the first submission of a direction cost: that one loads the copy
+        kernel's module, and the load waits for the device to drain."""
+        if direction in self._first_use_reported:
+            return
+        self._first_use_reported.add(direction)
+        logger.info(
+            "HiCache first %s submit took %.1f ms",
+            direction,
+            1e3 * (time.perf_counter() - tic),
+        )
+
     def submit_device_to_host(
         self, transfers: list[L2Transfer], after_stream=None
     ) -> TransferCompletion:
         """Copy device rows to host slots, behind ``after_stream`` if given."""
+        tic = time.perf_counter()
         stream, transfer_key = self.device_to_host_stream, "device_to_host"
         if after_stream is not None:
             # A staged write-back reuses its pool's staging buffer: it keeps one stream.
@@ -230,6 +247,7 @@ class L2TransferEngine:
                     transfer.device_indices,
                     self.io_backend,
                 )
+        self._report_first_use("device_to_host", tic)
         return completion
 
     def submit_host_to_device(
@@ -240,6 +258,7 @@ class L2TransferEngine:
         start_event=None,
         on_layer_done=None,
     ) -> TransferCompletion:
+        tic = time.perf_counter()
         stream = (
             device_module.current_stream()
             if self._h2d_on_current_stream
@@ -276,6 +295,7 @@ class L2TransferEngine:
                     )
                 if on_layer_done is not None:
                     on_layer_done(layer_id)
+        self._report_first_use("host_to_device", tic)
         return completion
 
     @staticmethod

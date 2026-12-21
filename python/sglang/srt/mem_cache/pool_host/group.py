@@ -236,6 +236,15 @@ class HostPoolGroup:
     def free(self, indices: torch.Tensor, *, pool: HostPoolName | None = None) -> int:
         return self.get_entry(pool).host_pool.free(indices)
 
+    def prewarm_load_kernel(self, device) -> str:
+        """Each pool moves rows on its own load, so each one's kernel is warmed against
+        its own device pool; a member that cannot be warmed is named, not skipped."""
+        return "; ".join(
+            f"{entry.name}: "
+            f"{entry.host_pool.prewarm_load_kernel(entry.device_pool.device)}"
+            for entry in self.entries
+        )
+
     def resolve_host_transfers(
         self,
         transfers: list[PoolTransfer] | None,

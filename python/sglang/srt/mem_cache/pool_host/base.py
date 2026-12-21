@@ -759,6 +759,12 @@ class HostKVCache(abc.ABC):
         """
         raise NotImplementedError()
 
+    def prewarm_load_kernel(self, device) -> str:
+        """Launch this pool's host->device copy kernel once on scratch rows of our own,
+        so a load-back is not the first thing to load its module. A pool that has not
+        implemented this says so, and its first real load still pays the fee."""
+        return f"{type(self).__name__} has no load-kernel prewarm"
+
     def get_page_buffer_element_size(self, split_factor: int = 1) -> Optional[int]:
         """Byte size of one storage element, or None for a logical anchor."""
         indices = torch.zeros(self.page_size, dtype=torch.int64)

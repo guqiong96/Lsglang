@@ -7061,6 +7061,9 @@ class Scheduler(
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
         triton_load_watch.maybe_preload_on_idle()
+        cache_controller = self.tree_cache.cache_controller
+        if cache_controller is not None:
+            cache_controller.prewarm_load_kernel_on_idle()
         self.dp_attn_adapter.drop_sync_wait_carry()
         self.deferred_responses.stream_released()
         # Flush any health-check signal deferred while the engine was busy.
