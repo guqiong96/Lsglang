@@ -7,6 +7,7 @@ Every check has a must-fail control: a term is nudged and the sum has to notice.
 can only pass says nothing.
 """
 
+import logging
 import re
 import unittest
 from unittest.mock import patch
@@ -370,6 +371,140 @@ class TestVramLedgerIdentity(unittest.TestCase):
                 if _budget_term_hits(text.split("#")[0]):
                     offenders.append(f"{path.relative_to(root)}:{number}: {text.strip()}")
         self.assertEqual([], offenders, f"a second home for the KV budget: {offenders}")
+
+
+WARM_END = re.compile(
+    r"\[vram\] warm end \(\w+\): reserved=(?P<reserved>-?[\d.]+) "
+    r"live=(?P<live>-?[\d.]+) cache=(?P<cache>-?[\d.]+) "
+    r"\| boot named=(?P<named>-?[\d.]+) holdback=(?P<holdback>-?[\d.]+) "
+    r"promised=(?P<promised>-?[\d.]+) "
+    r"\(slack\+unspent\+declared=(?P<slack>-?[\d.]+)\+(?P<unspent>-?[\d.]+)"
+    r"\+(?P<declared>-?[\d.]+)\) \(GiB\)"
+)
+
+
+class TestWarmEndLine(unittest.TestCase):
+    """The line that measures what the boot line's slack promised to cover."""
+
+    def setUp(self):
+        vram_ledger.reset()
+        self._install()
+
+    def _install(self):
+        vram_ledger.record(
+            pre_model_load_gb=22.0,
+            mem_fraction_static=0.8,
+            free_at_budget_gb=9.6,
+            lk_arena_gb=3.0,
+            slack_gb=4.4,
+            budget_gb=5.2,
+            free_after_pools_gb=4.9,
+            max_total_num_tokens=430000,
+        )
+        vram_ledger.add_weights_gb(int(9.4 * vram_ledger.GIB))
+
+    def tearDown(self):
+        vram_ledger.reset()
+
+    def _strike(self, reserved_gib: float, live_gib: float = 18.0):
+        import torch
+
+        from sglang.srt.model_executor import step_streams
+
+        gib = float(vram_ledger.GIB)
+        logger = logging.getLogger("sglang.srt.mem_cache.vram_ledger")
+        records: list = []
+
+        class _Collect(logging.Handler):
+            def emit(self, record):
+                records.append(record)
+
+        handler = _Collect()
+        previous_level = logger.level
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        try:
+            with (
+                patch.object(
+                    torch.cuda, "memory_reserved", return_value=int(reserved_gib * gib)
+                ),
+                patch.object(
+                    torch.cuda, "memory_allocated", return_value=int(live_gib * gib)
+                ),
+                patch.object(step_streams, "step_stream_terms", return_value=()),
+            ):
+                struck = vram_ledger.log_warm_end()
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(previous_level)
+        return struck, records
+
+    def test_the_warm_end_line_names_what_the_boot_line_only_promised(self):
+        # resident 12.40 - arena 3.00 + pools 4.70 = 14.10 torch-facing; a 19.00 GiB
+        # reservation therefore holds 4.90 back, which slack 4.40 + unspent 0.50 covers.
+        struck, records = self._strike(19.0)
+        self.assertEqual(1, struck)
+        head = WARM_END.fullmatch(records[0].getMessage())
+        self.assertIsNotNone(head, f"the warm-end line no longer matches: {records[0]}")
+        self.assertAlmostEqual(
+            float(head["named"]), 12.40 - 3.00 + 4.70, delta=TOL_GIB
+        )
+        self.assertAlmostEqual(
+            float(head["holdback"]), float(head["reserved"]) - float(head["named"]),
+            delta=TOL_GIB,
+        )
+        self.assertAlmostEqual(
+            float(head["promised"]),
+            float(head["slack"]) + float(head["unspent"]) + float(head["declared"]),
+            delta=TOL_GIB,
+        )
+        self.assertFalse([r for r in records if r.levelno >= logging.WARNING])
+
+    def test_a_cuda_only_region_is_not_charged_against_the_allocators_counters(self):
+        # The region is cudaMalloc'ed, so torch's counters never saw it: charging
+        # resident whole would move holdback by the arena's 3.00 GiB.
+        moved = vram_ledger.terms()
+        moved.weights_gb = 12.4
+        moved.lk_arena_gb = 0.0
+        struck, records = self._strike(22.0)
+        self.assertEqual(1, struck)
+        head = WARM_END.fullmatch(records[0].getMessage())
+        self.assertIsNotNone(head)
+        self.assertAlmostEqual(float(head["holdback"]), 4.90, delta=TOL_GIB)
+        self.assertFalse([r for r in records if r.levelno >= logging.WARNING])
+
+    def test_a_warmup_that_keeps_more_than_the_room_holds_is_named(self):
+        # The 1214/3090 shape: capture's line said 4.58 GiB free, the steady card said
+        # 2.1. Nothing between them was ever read, so the deep prefill's OOM had no name.
+        struck, records = self._strike(20.5)
+        self.assertEqual(1, struck)
+        warning = [r for r in records if r.levelno >= logging.WARNING]
+        self.assertTrue(warning, "a surplus beyond the room printed nothing")
+        self.assertRegex(
+            warning[0].getMessage(), r"hold 1\.[45]\d GiB more than the runtime room"
+        )
+
+    def test_the_survivable_surplus_costs_no_complaint(self):
+        # The other side of that control: rounding and the counters-vs-free-memory gap sit
+        # inside the tolerance, and a boot that fits must print one line and no warning.
+        struck, records = self._strike(19.0 + vram_ledger._WARM_END_HOLDBACK_WARN_GIB / 2)
+        self.assertEqual(1, struck)
+        self.assertFalse([r for r in records if r.levelno >= logging.WARNING])
+
+    def test_one_line_per_start_and_a_reset_arms_it_again(self):
+        # Several triggers exist on purpose (the boot ladder, a probe, a test); the card
+        # state a reader prices is the one at the END of the first of them.
+        struck, _ = self._strike(19.0)
+        self.assertEqual(1, struck)
+        again, _ = self._strike(19.0)
+        self.assertEqual(0, again)
+        vram_ledger.reset()
+        # A strike before the pools' reading exists is not a line: it would report the
+        # boot half-done and burn the one strike a start gets.
+        self.assertEqual(0, vram_ledger.log_warm_end())
+        self._install()
+        rearmed, _ = self._strike(19.0)
+        self.assertEqual(1, rearmed)
 
 
 if __name__ == "__main__":

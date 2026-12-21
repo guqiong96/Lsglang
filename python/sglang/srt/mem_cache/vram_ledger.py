@@ -314,6 +314,9 @@ def _num(value: Optional[float], digits: int = 2) -> str:
 
 _TERMS: Optional[BootTerms] = None
 
+# One warm-end line per engine start; reset() clears it with the account.
+_warm_end_logged = False
+
 
 def terms() -> BootTerms:
     global _TERMS
@@ -324,8 +327,9 @@ def terms() -> BootTerms:
 
 def reset() -> None:
     """One account per engine start; a second engine or a test clears it first."""
-    global _TERMS
+    global _TERMS, _warm_end_logged
     _TERMS = None
+    _warm_end_logged = False
 
 
 def note_reason(reason: str) -> BootTerms:
@@ -364,3 +368,67 @@ def log_boot() -> BootTerms:
     for line in t.lines():
         logger.info(line)
     return t
+
+
+# Rounding and the free-mem-vs-reserved family gap sit below this.
+_WARM_END_HOLDBACK_WARN_GIB = 0.25
+
+
+def log_warm_end(source: str = "warmups") -> int:
+    """Measure what the runtime room is actually holding once the warmups are done.
+
+    The boot line promises that slack + the budget the pools did not spend + the step-stream
+    declarations cover everything the card holds beyond the named terms; nothing read that
+    promise back until the warmups ended, which is where the deep-prefill OOMs' missing
+    GiB lives. First strike after a start wins, later ones are no-ops, so any number of
+    triggers (the boot ladder, a probe, a test) is safe.
+
+    torch is touched only here: the arithmetic above stays device-free on purpose.
+    """
+    global _warm_end_logged
+    if _warm_end_logged:
+        return 0
+    t = terms()
+    spent = t.spent_gb()
+    if spent is None:
+        return 0
+    _warm_end_logged = True
+    import torch
+
+    reserved = int(torch.cuda.memory_reserved()) / GIB
+    live = int(torch.cuda.memory_allocated()) / GIB
+    # The torch-facing part of what the boot line names: the arena was cudaMalloc'ed, so
+    # torch's counters never saw it and must not be charged against them.
+    named = max(t.resident_gb() - t.lk_arena_gb, 0.0) + spent
+    holdback = reserved - named
+    from sglang.srt.model_executor.step_streams import step_stream_terms
+
+    declared = sum(value for _, value in step_stream_terms()) / GIB
+    promised = (
+        (t.slack_effective_gb() or 0.0)
+        + max(t.unaccounted_gb() or 0.0, 0.0)
+        + declared
+    )
+    logger.info(
+        "[vram] warm end (%s): reserved=%.2f live=%.2f cache=%.2f | boot named=%.2f "
+        "holdback=%.2f promised=%.2f (slack+unspent+declared=%.2f+%.2f+%.2f) (GiB)",
+        source,
+        reserved,
+        live,
+        reserved - live,
+        named,
+        holdback,
+        promised,
+        t.slack_effective_gb() or 0.0,
+        max(t.unaccounted_gb() or 0.0, 0.0),
+        declared,
+    )
+    if holdback > promised + _WARM_END_HOLDBACK_WARN_GIB:
+        logger.warning(
+            "[vram] warm end: the warmups hold %.2f GiB more than the runtime room "
+            "promises; that much less is free for a deep prefill to fail in. "
+            "[step-streams] names a step's blocks, not a start's keeps: the surplus is "
+            "boot-time tensors that were never priced.",
+            holdback - promised,
+        )
+    return 1

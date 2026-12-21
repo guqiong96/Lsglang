@@ -240,6 +240,8 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
+    VramWarmEndReqInput,
+    VramWarmEndReqOutput,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
@@ -2383,6 +2385,7 @@ class Scheduler(
                 (ConfigureLoggingReq, self.configure_logging),
                 (ScaleElasticEPReqInput, self.handle_scale_elastic_ep),
                 (DumperControlReqInput, self.handle_dumper_control),
+                (VramWarmEndReqInput, self.handle_vram_warm_end),
                 (AddExternalCorpusReqInput, self.add_external_corpus),
                 (
                     RemoveExternalCorpusReqInput,
@@ -8196,6 +8199,20 @@ class Scheduler(
             self.send_control_output(
                 DumperControlReqOutput(success=False, response=[], error=str(e)),
                 recv_req,
+            )
+
+    def handle_vram_warm_end(self, recv_req: VramWarmEndReqInput):
+        from sglang.srt.mem_cache.vram_ledger import log_warm_end
+
+        try:
+            lines = log_warm_end(source=recv_req.source)
+            self.send_control_output(
+                VramWarmEndReqOutput(success=True, lines=lines), recv_req
+            )
+        except Exception as e:
+            print(f"[Scheduler] handle_vram_warm_end error: {e}", flush=True)
+            self.send_control_output(
+                VramWarmEndReqOutput(success=False, lines=0), recv_req
             )
 
     # placeholder for override

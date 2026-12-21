@@ -483,6 +483,9 @@ async def lifespan(fast_api_app: FastAPI):
             _global_state.tokenizer_manager,
         )
         logger.info("Warmup ended")
+        # What the ladder leaves held is what the boot line's slack only promised:
+        # one worker-side reading per start, ignoring later strikes.
+        await _global_state.tokenizer_manager.vram_warm_end(source="warmups")
 
     # Start the warmup inside the try so a failure still runs the finally
     # cleanup below. Native gRPC (--grpc-port / SGLANG_GRPC_PORT) is served by

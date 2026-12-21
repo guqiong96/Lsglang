@@ -100,6 +100,8 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqOutput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
+    VramWarmEndReqInput,
+    VramWarmEndReqOutput,
     unwrap_from_pickle,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
@@ -167,6 +169,7 @@ _COMMUNICATOR_SPECS = [
     ("dumper_control", DumperControlReqOutput),
     ("scale_elastic_ep", ScaleElasticEPReqOutput),
     ("rpc", RpcReqOutput),
+    ("vram_warm_end", VramWarmEndReqOutput),
 ]
 
 
@@ -1111,6 +1114,15 @@ class TokenizerControlMixin:
     ) -> List[DumperControlReqOutput]:
         self.auto_create_handle_loop()
         return await self.dumper_control_communicator(obj)
+
+    async def vram_warm_end(
+        self: TokenizerManager, source: str = "warmups"
+    ) -> List[VramWarmEndReqOutput]:
+        """Strike the post-warmup VRAM line in every worker; once is enough per start."""
+        self.auto_create_handle_loop()
+        return await self.vram_warm_end_communicator(
+            VramWarmEndReqInput(source=source)
+        )
 
     async def get_loads(
         self: TokenizerManager,

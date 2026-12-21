@@ -3146,6 +3146,16 @@ class DumperControlReqOutput(BaseReq, kw_only=True):
     error: str = ""
 
 
+class VramWarmEndReqInput(BaseReq, kw_only=True):
+    # Which boot stage ended; the line says so, and a second trigger needs no new type.
+    source: str = "warmups"
+
+
+class VramWarmEndReqOutput(BaseReq, kw_only=True):
+    success: bool
+    lines: int = 0
+
+
 # The following request types are either defined in other files,
 # or not subclasses of BaseReq/BaseBatchReq, so we skip the check for them.
 _IGNORE_REQ_TYPES_CHECK = (
