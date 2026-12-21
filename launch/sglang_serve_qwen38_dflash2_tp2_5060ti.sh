@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 
 # Qwen3.8-Flash-Next: 2× RTX 5060 Ti (SM120), TP2, DFlash2 speculative decode (DFLASH).
+
+# The draft goes with the RadixArk Qwen3.8-Flash-Next-NVFP4 build; the W4A16-ATTN-FP8-MTP
+# checkpoint pairs with NEXTN, and a mismatch shows up only as a low accept length.
+
 # No comment line goes inside the env chain below: a trailing `\` joins lines before `#` is a comment.
 LOG="${LOG:-/tmp/opencode/serve_logs/sglang_serve_qwen38_dflash2_tp2_5060ti.log}"
 mkdir -p /tmp/opencode/serve_logs
@@ -40,7 +44,7 @@ LK_POOL_SLOTS=16 \
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
 SGLANG_LOGPROB_CHUNK_SIZE=256 \
 sglang serve --sleep-on-idle \
-  --model ~/Models/Qwen3.8-Flash-Next-NVFP4-W4A16-ATTN-FP8-MTP-NVFP4 \
+  --model ~/Models/Qwen3.8-Flash-Next-NVFP4 \
   --served-model-name Qwen3.8-Flash-Next-NVFP4 \
   --host 0.0.0.0 \
   --port 8072 \
