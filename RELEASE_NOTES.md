@@ -22,6 +22,9 @@ that reaches it answers differently.
 The first load of KV back from host memory in a process now pays for its copy kernel on an idle tick
 instead of inside the request that triggers it.
 
+The DeepSeek-V4.1 draft model used to read the whole target checkpoint and keep only the draft
+weights; it now reads the three shards that hold them, 7.4 GiB instead of 475.
+
 And the scratch DeepSeek-V4.1's index scoring and Qwen4's position-embedding convolution take during
 a step is counted in the memory a step keeps, which is where a long prompt ran out of memory; a 250K
 prompt has not been re-run end to end since that change.
