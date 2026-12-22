@@ -1401,6 +1401,65 @@ def _nvfp4_activation_mults(layer):
     return 1.0 / layer.w13_input_scale, 1.0 / layer.w2_input_scale
 
 
+def lk_activation_type(activation, has_gate_proj: bool, clamp_limit=None,
+                       alpha=None, pre_silu_clamp=None) -> int:
+    """lk_moe's activation id for one MoE layer (the list in moe_v2_base.h).
+
+    A gated layer whose name is unknown answers silu there -- the number every
+    layer used before the type existed -- so an unmapped name is a wrong number,
+    not an error. The gate-less layout is not like that: it computes relu(x)^2,
+    or the same with a tanh soft clamp in front of the square (the scale is
+    clamp_limit), and nothing else, so a gate-less layer naming another
+    function cannot be computed here at all.
+
+    alpha is an input because the name does not always say which function the
+    scalars ask for: only ids 1 and 3 read it, so an answer that ignores a
+    scale the checkpoint named would compute a different function quietly.
+
+    The two clamp arguments are two different functions and the name says nothing
+    about which one the checkpoint wants, so the kwarg it arrived in does:
+    clamp_limit is what upstream hands gemm1_limit -- the clamp on silu(gate),
+    after the sigmoid -- and pre_silu_clamp is DeepSeek's swiglu_limit, the clamp
+    on the gate before it.
+    """
+    if activation == "swigluoai":
+        return 1 if has_gate_proj else _no_gate_less_form(activation)
+    if activation == "situ":
+        return 3 if has_gate_proj else _no_gate_less_form(activation)
+    if activation in ("gelu", "gelu_pytorch_tanh"):
+        if alpha is not None:
+            raise ValueError(
+                f"{activation!r} takes no gemm1_alpha, but {alpha!r} was named")
+        return 4 if has_gate_proj else _no_gate_less_form(activation)  # GeGLU
+    if not has_gate_proj:
+        if activation != "relu2":
+            return _no_gate_less_form(activation)
+        return 5 if clamp_limit else 2
+    if activation == "relu2":
+        raise ValueError("lk_moe has no squared ReLU with a gate projection")
+    if alpha is not None:
+        # GPT-OSS and MiniMax M3 name plain silu and put the shape in the scalars,
+        # and upstream's answer for them is lk_moe's type 1 (fused_moe.py:852-866).
+        return 1
+    if activation == "silu" and clamp_limit is not None:
+        # Step3.5 / Step5 / Bailing-MoE-V3 name plain silu and pass the limit as
+        # gemm1_clamp_limit = the clamp on silu(gate) (fused_moe.py:876, 436-441).
+        if pre_silu_clamp is not None:
+            raise ValueError(
+                f"layer named two clamp scales in two places: swiglu_limit "
+                f"{pre_silu_clamp!r} clamps the gate, gemm1_clamp_limit "
+                f"{clamp_limit!r} clamps silu(gate)")
+        return 6
+    return 0
+
+
+def _no_gate_less_form(activation) -> int:
+    # The gate-less layout computes relu(x)^2 and its tanh variant and nothing else;
+    # one of the gated ids would silently square a ReLU instead.
+    raise ValueError(
+        f"gate-less experts are relu(x)^2 in lk_moe, but {activation!r} was named")
+
+
 def _pool_kernel_geometry(H, I, k, caps):
     SB = caps["stride_n"]
     PK = caps["packed_k_per_iter"]
@@ -1898,43 +1957,24 @@ class FusedMoE(torch.nn.Module):
         self._pool_layer_info = None
    
         self.cpu_prefill_group_max_len = self.get_cpu_prefill_group_max_len()
-        # The architecture picks these two, and it is on a ModelConfig only once
-        # something has resolved one: asking before a server has done that would
-        # read the checkpoint, so a layer built without a booted server (a unit
-        # test, or a tool) keeps upstream's behaviour for both.
+        # A ModelConfig only carries an architecture once something has resolved one,
+        # so a layer built without a booted server keeps upstream's default.
         from sglang.srt.arg_groups.model_override_base import memoized_model_config_of
 
         model_config = memoized_model_config_of(server_args)
         hf_config = getattr(model_config, "hf_config", None)
         model_arch = (getattr(hf_config, "architectures", None) or [None])[0]
         self.check_nan_in_output = (model_arch in ["MiniMaxM2ForCausalLM", "Step3p5ForCausalLM", "KimiK25ForConditionalGeneration"])
-        self.has_gate_proj  = not (model_arch == "NemotronHForCausalLM")
-        
-        
-         
-        self.activation_type = 0  # silu
-        if activation == "swigluoai":
-            self.activation_type = 1  # swigluoai
-        elif activation == "situ":
-            self.activation_type = 3  # situ: softcap on gate, soft clip on up
-            if not gemm1_alpha:
-                raise ValueError(
-                    f"situ needs the gate softcap (gemm1_alpha) from the "
-                    f"checkpoint, layer {prefix} got {gemm1_alpha!r}")
-        elif activation in ("gelu", "gelu_pytorch_tanh") and self.has_gate_proj:
-            # GeGLU experts: gelu_tanh(gate) * up, lk_moe's ACTIVATION==4. This
-            # used to fall through to 0 = silu, which is what Gemma-4's
-            # hidden_activation = gelu_pytorch_tanh checkpoints ran as. Type 4
-            # reads neither swiglu_alpha nor swiglu_limit, so nothing else is
-            # plumbed here. (gelu_new is the same function as gelu_pytorch_tanh;
-            # it is not mapped because no path here reports that name. A GATE-LESS
-            # model naming one of these still lands on the relu2 arm below -- lk_moe
-            # has no gelu-of-the-sum type, so that case is unchanged here, not
-            # covered by it.)
-            self.activation_type = 4
-        elif not self.has_gate_proj:
-            self.activation_type = 2  # relu2
-            
+        self.has_gate_proj = is_gated  # the model says so; a name list fell behind
+
+        self.activation_type = lk_activation_type(activation, self.has_gate_proj,
+                                                  gemm1_clamp_limit, gemm1_alpha,
+                                                  swiglu_limit)
+        if self.activation_type == 3 and not gemm1_alpha:
+            raise ValueError(
+                f"situ needs the gate softcap (gemm1_alpha) from the "
+                f"checkpoint, layer {prefix} got {gemm1_alpha!r}")
+
         self.swiglu_limit = swiglu_limit
 
         # Under torch.device("meta") (e.g. structural signatures), keep meta tensors
