@@ -1,3 +1,31 @@
+# lsglang 1.8.7 (from 1.8.6)
+
+Needs lk_moe 2.9.5 -- the two ship as a pair.
+
+```
+pip install lsglang==1.8.7
+```
+
+Follows upstream sglang main at 65c616dda8, 2026-12-18.
+
+A MoE layer used to ask its architecture whether an expert holds one matrix or two, so a checkpoint
+whose experts hold one -- Nemotron Shortcut, and anything else built that way -- was read as if it
+held two and answered from the bytes of the neighbouring expert. The layer's own argument decides
+that now, and such an expert that squares a softly clamped value gets the clamp it names.
+
+GPT-OSS and MiniMax M3 carry their expert function in a slope and a scale rather than in the
+activation's name; the slope never reached the expert and neither did the +1, so those experts
+computed silu(gate) * up. Experts that cap silu's result -- Step3.5, Step5, Bailing-MoE-V3 -- had
+that cap applied to silu's input, so a prompt that never reaches the cap answers the same and one
+that reaches it answers differently.
+
+The first load of KV back from host memory in a process now pays for its copy kernel on an idle tick
+instead of inside the request that triggers it.
+
+And the scratch DeepSeek-V4.1's index scoring and Qwen4's position-embedding convolution take during
+a step is counted in the memory a step keeps, which is where a long prompt ran out of memory; a 250K
+prompt has not been re-run end to end since that change.
+
 # lsglang 1.8.6 (from 1.8.5)
 
 Needs lk_moe 2.9.4 -- the two ship as a pair.
