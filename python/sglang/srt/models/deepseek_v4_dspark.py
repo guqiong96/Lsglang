@@ -92,6 +92,8 @@ logger = logging.getLogger(__name__)
 
 _PAD_NUM_HEADS = 64
 
+_DSPARK_CHECKPOINT_PREFIX = "mtp."
+
 _is_npu = is_npu()
 _model_ops = current_platform.get_dsv4_model_ops()
 _is_gfx1250_supported = is_gfx1250_supported()
@@ -680,6 +682,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         DeepseekV4ForCausalLM.precompile_kernels_after_loading
     )
 
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        return "rotary_emb.inv_freq" in name or not name.startswith(
+            _DSPARK_CHECKPOINT_PREFIX
+        )
+
     @classmethod
     def shared_experts_fusion_disable_reason(
         cls,
@@ -1152,7 +1160,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if "rotary_emb.inv_freq" in name:
             return None
 
-        if not name.startswith("mtp."):
+        if not name.startswith(_DSPARK_CHECKPOINT_PREFIX):
             return None
         parts = name.split(".", 2)
         if len(parts) < 3:

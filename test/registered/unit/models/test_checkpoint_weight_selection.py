@@ -93,6 +93,23 @@ class TestQwenCheckpointSelection(CustomTestCase):
                         draft.is_unused_checkpoint_weight(name), draft_unused
                     )
 
+    def test_deepseek_v4_dspark_keeps_only_bundled_draft_weight_names(self):
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        for name, unused in (
+            ("layers.0.ffn.gate.weight", True),
+            ("embed_tokens.weight", True),
+            ("mtp.0.ffn.experts.0.gate_proj.weight", False),
+            ("mtp.1.attn.wo_a.weight", False),
+            ("mtp.0.attn.wo_a.scale", False),
+            ("mtp.0.rotary_emb.inv_freq", True),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    DeepseekV4ForCausalLMDSpark.is_unused_checkpoint_weight(name),
+                    unused,
+                )
+
     def test_qwen_next_does_not_inherit_qwen35_embedding_exception(self):
         from sglang.srt.models.qwen3_next import Qwen3NextForCausalLM
         from sglang.srt.models.qwen3_next_mtp import Qwen3NextForCausalLMMTP

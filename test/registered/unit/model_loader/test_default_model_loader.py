@@ -156,6 +156,39 @@ class TestDefaultCheckpointSelection(CustomTestCase):
                     resolved = self.loader.resolve_model_weights(self.config, model)
                     self.assertEqual(resolved[0].weight_files, expected)
 
+    def test_deepseek_v4_dspark_selects_only_shards_holding_bundled_draft(self):
+        from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
+
+        with tempfile.TemporaryDirectory() as folder:
+            main = os.path.join(folder, "main.safetensors")
+            mixed = os.path.join(folder, "mixed.safetensors")
+            mtp = os.path.join(folder, "mtp.safetensors")
+            safetensors.torch.save_file(
+                {"layers.0.ffn.gate.weight": torch.tensor([1.0])}, main
+            )
+            safetensors.torch.save_file(
+                {
+                    "layers.1.attn.wo_a.weight": torch.tensor([2.0]),
+                    "mtp.0.attn.wo_a.weight": torch.tensor([3.0]),
+                },
+                mixed,
+            )
+            safetensors.torch.save_file(
+                {"mtp.1.ffn.experts.0.gate_proj.weight": torch.tensor([4.0])}, mtp
+            )
+            config = SimpleNamespace(
+                model_path=folder, revision=None, hf_config=SimpleNamespace()
+            )
+            draft = DeepseekV4ForCausalLMDSpark.__new__(DeepseekV4ForCausalLMDSpark)
+            torch.nn.Module.__init__(draft)
+            resolved = self.loader.resolve_model_weights(config, draft)
+            self.assertEqual(set(resolved[0].weight_files), {mixed, mtp})
+
+            unfiltered = self.loader.resolve_model_weights(config, SimpleNamespace())
+            self.assertEqual(
+                set(unfiltered[0].weight_files), {main, mixed, mtp}
+            )
+
     def test_pt_checkpoint_does_not_apply_safetensors_selection(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "pytorch_model.pt")
