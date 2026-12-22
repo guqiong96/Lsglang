@@ -427,6 +427,10 @@ def synchronized(func):
     return wrapper
 
 
+def no_load_kernel_prewarm(owner) -> str:
+    return f"{type(owner).__name__} has no load-kernel prewarm"
+
+
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
@@ -763,7 +767,7 @@ class HostKVCache(abc.ABC):
         """Launch this pool's host->device copy kernel once on a row of our own, so a
         load-back is not the first thing to load its module. A pool that has not
         implemented this says so, and its first real load still pays the fee."""
-        return f"{type(self).__name__} has no load-kernel prewarm"
+        return no_load_kernel_prewarm(self)
 
     def get_page_buffer_element_size(self, split_factor: int = 1) -> Optional[int]:
         """Byte size of one storage element, or None for a logical anchor."""

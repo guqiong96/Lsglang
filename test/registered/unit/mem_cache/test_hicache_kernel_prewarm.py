@@ -147,6 +147,34 @@ class TestHiCacheIdlePrewarm(unittest.TestCase):
 
         self.assertIn("has no load-kernel prewarm", reported)
 
+    def test_logical_anchor_reports_no_warm_and_side_pools_still_warm(self):
+        from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
+
+        anchor = LogicalHostPool(4, 1, layout="layer_first")
+        side = _Pool("SWA")
+        group = HostPoolGroup(
+            [
+                PoolEntry(
+                    name="KV",
+                    host_pool=anchor,
+                    device_pool=_DevicePool(),
+                    layer_mapper=lambda layer: layer,
+                    is_primary_index_anchor=True,
+                ),
+                PoolEntry(
+                    name="SWA",
+                    host_pool=side,
+                    device_pool=_DevicePool(),
+                    layer_mapper=lambda layer: layer,
+                ),
+            ]
+        )
+        verdict = group.prewarm_load_kernel(_DevicePool(), "kernel")
+
+        self.assertIn("KV: LogicalHostPool has no load-kernel prewarm", verdict)
+        self.assertIn("SWA: SWA warmed on cuda:0", verdict)
+        self.assertEqual(side.calls, 1)
+
     def test_paged_pool_warms_through_its_own_load_on_one_page(self):
         pool = _PagedPool()
         verdict = DeepSeekV4PagedHostPool.prewarm_load_kernel(

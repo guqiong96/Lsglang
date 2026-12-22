@@ -77,6 +77,7 @@ from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
     host_memory_preflight,
+    no_load_kernel_prewarm,
     synchronized,
 )
 from sglang.srt.mem_cache.pool_host.common import (
@@ -136,6 +137,9 @@ class LogicalHostPool:
     def destroy(self) -> None:
         """Logical anchors own no backing buffers or registrations to release."""
         return None
+
+    def prewarm_load_kernel(self, device_pool, io_backend) -> str:
+        return no_load_kernel_prewarm(self)
 
     def available_size(self):
         return len(self.free_slots) + self.num_release_slots
