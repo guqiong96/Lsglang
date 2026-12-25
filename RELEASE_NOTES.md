@@ -20,10 +20,16 @@ that cap applied to silu's input, so a prompt that never reaches the cap answers
 that reaches it answers differently.
 
 The first load of KV back from host memory in a process now pays for its copy kernel on an idle tick
-instead of inside the request that triggers it.
+instead of inside the request that triggers it. Asking a hybrid cache whose anchor is a logical pool
+for that kernel used to end the scheduler at startup; the anchor now says it has none.
 
 The DeepSeek-V4.1 draft model used to read the whole target checkpoint and keep only the draft
 weights; it now reads the three shards that hold them, 7.4 GiB instead of 475.
+
+Filling an expert slot used to stage the expert through pinned scratch and wait for a free slab, a
+wait that could hold the fill a whole step. The launch scripts here now set LK_POOL_NO_STAGE=1, which
+fills the slot straight from the host pages. The library's own default is still the waiting path, so
+a launch that writes its own command line sets that variable to get the fill without the wait.
 
 And the scratch DeepSeek-V4.1's index scoring and Qwen4's position-embedding convolution take during
 a step is counted in the memory a step keeps, which is where a long prompt ran out of memory; a 250K
