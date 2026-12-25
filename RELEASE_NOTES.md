@@ -24,7 +24,7 @@ instead of inside the request that triggers it. Asking a hybrid cache whose anch
 for that kernel used to end the scheduler at startup; the anchor now says it has none.
 
 The DeepSeek-V4.1 draft model used to read the whole target checkpoint and keep only the draft
-weights; it now reads the three shards that hold them, 7.4 GiB instead of 475.
+weights; it now reads only the three shards that hold them.
 
 Filling an expert slot used to stage the expert through pinned scratch and wait for a free slab, a
 wait that could hold the fill a whole step. The launch scripts here now set LK_POOL_NO_STAGE=1, which
